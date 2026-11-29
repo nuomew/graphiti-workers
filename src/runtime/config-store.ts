@@ -1,0 +1,1097 @@
+/**
+ * Persistent runtime configuration store backed by the existing SQLite
+ * Durable Object (`GroupSerialQueueDO`, singleton id `__runtime_config__`).
+ *
+ * Allows configuring MySQL 5.7 credentials, OpenAI-compatible LLM/Embedding
+ * providers, and optional API_AUTH_TOKEN directly from the Web Console without
+ * leaking plaintext secrets back to clients or logs.
+ */
+
+import { z } from 'zod';
+import type { D1DatabaseLike, Env } from '../types/env.js';
+import type { CfSqlStorageLike } from './group-queue.js';
+import {
+  clampPasscodeRememberDays,
+  DEFAULT_PASSCODE_REMEMBER_DAYS,
+  MAX_PASSCODE_REMEMBER_DAYS,
+  MIN_PASSCODE_REMEMBER_DAYS,
+} from './passcode.js';
+
+export const RUNTIME_CONFIG_DO_NAME = '__runtime_config__';
+const SINGLETON_ROW_KEY = 'global';
+
+export interface StoredRuntimeConfig {
+  mysql_host?: string;
+  mysql_port?: number;
+  mysql_user?: string;
+  mysql_password?: string;
+  mysql_database?: string;
+  mysql_ssl?: boolean;
+
+  openai_base_url?: string;
+  openai_api_key?: string;
+  llm_model?: string;
+  llm_small_model?: string;
+  llm_temperature?: string;
+
+  embedder_provider?: 'openai' | 'workers_ai';
+  embedding_base_url?: string;
+  embedding_api_key?: string;
+  embedding_model?: string;
+  embedding_dim?: number;
+
+  reranker_model?: string;
+  default_group_id?: string;
+  max_vector_scan_rows?: number;
+
+  api_auth_token?: string;
+
+  // Console-only access passcode (never echoed; does not affect /mcp)
+  console_passcode_hash?: string;
+  console_passcode_salt?: string;
+  console_passcode_secret?: string;
+  console_passcode_remember_days?: number;
+  console_passcode_updated_at?: string;
+
+  updated_at?: string;
+}
+
+export const RuntimeConfigPatchSchema = z.object({
+  // Optional shorthand URI; if provided, parsed into host/port/user/password/database/ssl
+  mysql_uri: z.string().max(2048).optional(),
+  mysql_host: z.string().max(255).optional(),
+  mysql_port: z.coerce.number().int().min(1).max(65535).optional(),
+  mysql_user: z.string().max(128).optional(),
+  mysql_password: z.string().max(512).optional(),
+  clear_mysql_password: z.boolean().optional(),
+  mysql_database: z.string().max(128).optional(),
+  mysql_ssl: z.boolean().optional(),
+  clear_mysql_config: z.boolean().optional(),
+
+  openai_base_url: z.string().max(512).optional(),
+  openai_api_key: z.string().max(512).optional(),
+  clear_openai_api_key: z.boolean().optional(),
+  llm_model: z.string().max(128).optional(),
+  llm_small_model: z.string().max(128).optional(),
+  llm_temperature: z.string().max(16).optional(),
+
+  embedder_provider: z.enum(['openai', 'workers_ai']).optional(),
+  embedding_base_url: z.string().max(512).optional(),
+  embedding_api_key: z.string().max(512).optional(),
+  clear_embedding_api_key: z.boolean().optional(),
+  embedding_model: z.string().max(128).optional(),
+  embedding_dim: z.coerce.number().int().min(1).max(8192).optional(),
+
+  reranker_model: z.string().max(128).optional(),
+  default_group_id: z.string().max(128).optional(),
+  max_vector_scan_rows: z.coerce.number().int().min(100).max(100000).optional(),
+
+  api_auth_token: z.string().max(512).optional(),
+  clear_api_auth_token: z.boolean().optional(),
+});
+
+export type RuntimeConfigPatch = z.infer<typeof RuntimeConfigPatchSchema>;
+
+/**
+ * Internal-only patch schema used when persisting derived console passcode
+ * hashes/salts/HMAC secrets into the Durable Object store. Never accepted
+ * directly from unverified external `/api/config` payloads.
+ */
+export const PasscodeConfigPatchSchema = z.object({
+  console_passcode_hash: z.string().min(1).max(256).optional(),
+  console_passcode_salt: z.string().min(1).max(128).optional(),
+  console_passcode_secret: z.string().min(1).max(256).optional(),
+  console_passcode_remember_days: z.coerce
+    .number()
+    .int()
+    .min(MIN_PASSCODE_REMEMBER_DAYS)
+    .max(MAX_PASSCODE_REMEMBER_DAYS)
+    .optional(),
+  clear_console_passcode: z.boolean().optional(),
+});
+
+export type PasscodeConfigPatch = z.infer<typeof PasscodeConfigPatchSchema>;
+
+export function mergeStoredPasscodeConfig(
+  current: StoredRuntimeConfig,
+  patch: PasscodeConfigPatch,
+): StoredRuntimeConfig {
+  const next: StoredRuntimeConfig = { ...current };
+  const nowIso = new Date().toISOString();
+
+  if (patch.clear_console_passcode) {
+    delete next.console_passcode_hash;
+    delete next.console_passcode_salt;
+    delete next.console_passcode_secret;
+    next.console_passcode_updated_at = nowIso;
+  } else {
+    if (patch.console_passcode_hash) next.console_passcode_hash = patch.console_passcode_hash;
+    if (patch.console_passcode_salt) next.console_passcode_salt = patch.console_passcode_salt;
+    if (patch.console_passcode_secret) next.console_passcode_secret = patch.console_passcode_secret;
+    if (patch.console_passcode_remember_days !== undefined) {
+      next.console_passcode_remember_days = clampPasscodeRememberDays(
+        patch.console_passcode_remember_days,
+      );
+    }
+    next.console_passcode_updated_at = nowIso;
+  }
+
+  next.updated_at = nowIso;
+  return next;
+}
+
+export interface ParsedMysqlUri {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  ssl: boolean;
+}
+
+export function parseMysqlUri(raw: string): ParsedMysqlUri {
+  const trimmed = raw.trim();
+  if (!/^mysql2?:\/\//i.test(trimmed)) {
+    throw new Error('MySQL 连接串必须以 mysql:// 开头');
+  }
+  const normalized = trimmed.replace(/^mysql2?:\/\//i, 'http://');
+  let url: URL;
+  try {
+    url = new URL(normalized);
+  } catch {
+    throw new Error('MySQL 连接串格式无效，请检查主机、端口或特殊字符编码');
+  }
+
+  const host = url.hostname.trim();
+  if (!host) {
+    throw new Error('MySQL 连接串缺少主机地址 (host)');
+  }
+  const port = url.port ? Number.parseInt(url.port, 10) : 3306;
+  if (!Number.isFinite(port) || port < 1 || port > 65535) {
+    throw new Error('MySQL 端口号无效（应为 1-65535）');
+  }
+
+  const database = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+  const user = decodeURIComponent(url.username);
+  const password = decodeURIComponent(url.password);
+  const sslParam = (
+    url.searchParams.get('ssl') ??
+    url.searchParams.get('ssl-mode') ??
+    url.searchParams.get('sslmode') ??
+    ''
+  ).toLowerCase();
+  const ssl =
+    sslParam === 'true' ||
+    sslParam === '1' ||
+    sslParam === 'required' ||
+    sslParam === 'require' ||
+    sslParam === 'verify_ca' ||
+    sslParam === 'verify_identity';
+
+  return { host, port, user, password, database, ssl };
+}
+
+export function buildMysqlUriFromParts(parts: {
+  host: string;
+  port?: number;
+  user?: string;
+  password?: string;
+  database?: string;
+  ssl?: boolean;
+}): string {
+  const host = parts.host.trim();
+  const port = parts.port && parts.port > 0 ? parts.port : 3306;
+  const user = encodeURIComponent(parts.user ?? '');
+  const password = encodeURIComponent(parts.password ?? '');
+  const auth = user ? (password ? `${user}:${password}@` : `${user}@`) : '';
+  const db = parts.database?.trim() ? `/${encodeURIComponent(parts.database.trim())}` : '';
+  const query = parts.ssl ? '?ssl=true' : '';
+  const hostFormatted = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `mysql://${auth}${hostFormatted}:${port}${db}${query}`;
+}
+
+/**
+ * Redact inline credentials from any error message before returning to clients.
+ */
+export function redactErrorSecrets(message: string): string {
+  return message
+    .replace(/(mysql2?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi, '$1****$3')
+    .replace(/(password\s*[:=]\s*)([^\s,;]+)/gi, '$1****')
+    .replace(/(Bearer\s+)([^\s,;]+)/gi, '$1****')
+    .replace(/\b(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1****');
+}
+
+export function maskSecretHint(secret: string | undefined): string | null {
+  if (!secret || secret.length === 0) return null;
+  if (secret.length <= 4) return '••••';
+  return `••••${secret.slice(-4)}`;
+}
+
+export function mergeStoredConfig(
+  current: StoredRuntimeConfig,
+  patch: RuntimeConfigPatch,
+): StoredRuntimeConfig {
+  const next: StoredRuntimeConfig = { ...current };
+
+  if (patch.clear_mysql_config) {
+    delete next.mysql_host;
+    delete next.mysql_port;
+    delete next.mysql_user;
+    delete next.mysql_password;
+    delete next.mysql_database;
+    delete next.mysql_ssl;
+  }
+
+  if (patch.mysql_uri && patch.mysql_uri.trim().length > 0) {
+    const parsed = parseMysqlUri(patch.mysql_uri);
+    next.mysql_host = parsed.host;
+    next.mysql_port = parsed.port;
+    if (parsed.user) next.mysql_user = parsed.user;
+    if (parsed.password) next.mysql_password = parsed.password;
+    if (parsed.database) next.mysql_database = parsed.database;
+    next.mysql_ssl = parsed.ssl;
+  }
+
+  if (patch.mysql_host !== undefined) {
+    const v = patch.mysql_host.trim();
+    if (v) next.mysql_host = v;
+    else delete next.mysql_host;
+  }
+  if (patch.mysql_port !== undefined) next.mysql_port = patch.mysql_port;
+  if (patch.mysql_user !== undefined) {
+    const v = patch.mysql_user.trim();
+    if (v) next.mysql_user = v;
+    else delete next.mysql_user;
+  }
+  if (patch.clear_mysql_password) {
+    delete next.mysql_password;
+  } else if (patch.mysql_password !== undefined && patch.mysql_password.length > 0) {
+    next.mysql_password = patch.mysql_password;
+  }
+  if (patch.mysql_database !== undefined) {
+    const v = patch.mysql_database.trim();
+    if (v) next.mysql_database = v;
+    else delete next.mysql_database;
+  }
+  if (patch.mysql_ssl !== undefined) next.mysql_ssl = patch.mysql_ssl;
+
+  if (patch.openai_base_url !== undefined) {
+    const v = patch.openai_base_url.trim();
+    if (v) next.openai_base_url = v;
+    else delete next.openai_base_url;
+  }
+  if (patch.clear_openai_api_key) {
+    delete next.openai_api_key;
+  } else if (patch.openai_api_key !== undefined && patch.openai_api_key.trim().length > 0) {
+    next.openai_api_key = patch.openai_api_key.trim();
+  }
+  if (patch.llm_model !== undefined) {
+    const v = patch.llm_model.trim();
+    if (v) next.llm_model = v;
+    else delete next.llm_model;
+  }
+  if (patch.llm_small_model !== undefined) {
+    const v = patch.llm_small_model.trim();
+    if (v) next.llm_small_model = v;
+    else delete next.llm_small_model;
+  }
+  if (patch.llm_temperature !== undefined) {
+    const v = patch.llm_temperature.trim();
+    if (v) next.llm_temperature = v;
+    else delete next.llm_temperature;
+  }
+
+  if (patch.embedder_provider !== undefined) next.embedder_provider = patch.embedder_provider;
+  if (patch.embedding_base_url !== undefined) {
+    const v = patch.embedding_base_url.trim();
+    if (v) next.embedding_base_url = v;
+    else delete next.embedding_base_url;
+  }
+  if (patch.clear_embedding_api_key) {
+    delete next.embedding_api_key;
+  } else if (patch.embedding_api_key !== undefined && patch.embedding_api_key.trim().length > 0) {
+    next.embedding_api_key = patch.embedding_api_key.trim();
+  }
+  if (patch.embedding_model !== undefined) {
+    const v = patch.embedding_model.trim();
+    if (v) next.embedding_model = v;
+    else delete next.embedding_model;
+  }
+  if (patch.embedding_dim !== undefined) next.embedding_dim = patch.embedding_dim;
+
+  if (patch.reranker_model !== undefined) {
+    const v = patch.reranker_model.trim();
+    if (v) next.reranker_model = v;
+    else delete next.reranker_model;
+  }
+  if (patch.default_group_id !== undefined) {
+    const v = patch.default_group_id.trim();
+    if (v) next.default_group_id = v;
+    else delete next.default_group_id;
+  }
+  if (patch.max_vector_scan_rows !== undefined) {
+    next.max_vector_scan_rows = patch.max_vector_scan_rows;
+  }
+
+  if (patch.clear_api_auth_token) {
+    delete next.api_auth_token;
+  } else if (patch.api_auth_token !== undefined && patch.api_auth_token.trim().length > 0) {
+    next.api_auth_token = patch.api_auth_token.trim();
+  }
+
+  next.updated_at = new Date().toISOString();
+  return next;
+}
+
+export const WORKERS_AI_DAILY_FREE_NEURONS = 10_000;
+
+const WORKERS_AI_NEURONS_PER_MILLION_TOKENS: Record<string, number> = {
+  '@cf/baai/bge-m3': 1075,
+  '@cf/baai/bge-small-en-v1.5': 1841,
+  '@cf/baai/bge-base-en-v1.5': 6058,
+  '@cf/baai/bge-large-en-v1.5': 18582,
+};
+
+export function getNeuronsPerMillionTokens(model: string): number {
+  return WORKERS_AI_NEURONS_PER_MILLION_TOKENS[model.trim().toLowerCase()] ?? 1075;
+}
+
+export function getCurrentUtcDate(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Estimate input tokens for embedding texts (CJK ~1.35 tokens/char, Latin/ASCII ~0.28 tokens/char).
+ */
+export function estimateEmbeddingInputTokens(texts: string[]): number {
+  let total = 0;
+  for (const raw of texts) {
+    const s = raw.trim();
+    if (!s) continue;
+    let cjk = 0;
+    let other = 0;
+    for (const ch of s) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (
+        (cp >= 0x4e00 && cp <= 0x9fff) ||
+        (cp >= 0x3400 && cp <= 0x4dbf) ||
+        (cp >= 0x3040 && cp <= 0x30ff) ||
+        (cp >= 0xac00 && cp <= 0xd7af)
+      ) {
+        cjk++;
+      } else {
+        other++;
+      }
+    }
+    total += Math.max(1, Math.ceil(cjk * 1.35 + other * 0.28));
+  }
+  return Math.max(1, total);
+}
+
+export interface WorkersAiDailyUsageRecord {
+  utc_date: string;
+  calls: number;
+  input_tokens: number;
+  neurons_used: number;
+  updated_at: string | null;
+}
+
+export interface WorkersAiQuotaSnapshot {
+  enabled: boolean;
+  ai_bound: boolean;
+  model: string;
+  utc_date: string;
+  daily_limit_neurons: number;
+  used_neurons: number;
+  remaining_neurons: number;
+  remaining_percent: number;
+  used_tokens: number;
+  calls: number;
+  neurons_per_million_tokens: number;
+  tracking_mode: 'worker-estimated';
+}
+
+export const AiUsageDeltaSchema = z.object({
+  utc_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  calls: z.number().int().min(0).max(10000),
+  input_tokens: z.number().int().min(0).max(10_000_000),
+  neurons_used: z.number().min(0).max(1_000_000),
+});
+
+export interface RuntimeConfigStore {
+  get(): Promise<StoredRuntimeConfig>;
+  save(patch: RuntimeConfigPatch): Promise<StoredRuntimeConfig>;
+  savePasscode?(patch: PasscodeConfigPatch): Promise<StoredRuntimeConfig>;
+  getAiUsage?(utcDate: string): Promise<WorkersAiDailyUsageRecord>;
+  recordAiUsage?(delta: {
+    utc_date: string;
+    calls: number;
+    input_tokens: number;
+    neurons_used: number;
+  }): Promise<WorkersAiDailyUsageRecord>;
+}
+
+/**
+ * SQLite Durable Object backing store for runtime configuration & daily Workers AI usage.
+ */
+export class DurableObjectSqlConfigStore {
+  private readonly sql: CfSqlStorageLike;
+
+  constructor(sql: CfSqlStorageLike) {
+    this.sql = sql;
+    this.init();
+  }
+
+  init(): void {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS runtime_config (
+        config_key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS workers_ai_daily_usage (
+        utc_date TEXT PRIMARY KEY,
+        calls INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        neurons_used REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  getSync(): StoredRuntimeConfig {
+    const rows = this.sql
+      .exec(`SELECT value_json FROM runtime_config WHERE config_key = ?`, SINGLETON_ROW_KEY)
+      .toArray();
+    const raw = rows[0]?.value_json;
+    if (typeof raw !== 'string') return {};
+    try {
+      return JSON.parse(raw) as StoredRuntimeConfig;
+    } catch {
+      return {};
+    }
+  }
+
+  saveSync(patch: RuntimeConfigPatch): StoredRuntimeConfig {
+    const current = this.getSync();
+    const next = mergeStoredConfig(current, patch);
+    const updatedAt = next.updated_at ?? new Date().toISOString();
+    this.sql.exec(
+      `INSERT INTO runtime_config (config_key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(config_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      SINGLETON_ROW_KEY,
+      JSON.stringify(next),
+      updatedAt,
+    );
+    return next;
+  }
+
+  savePasscodeSync(patch: PasscodeConfigPatch): StoredRuntimeConfig {
+    const current = this.getSync();
+    const next = mergeStoredPasscodeConfig(current, patch);
+    const updatedAt = next.updated_at ?? new Date().toISOString();
+    this.sql.exec(
+      `INSERT INTO runtime_config (config_key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(config_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      SINGLETON_ROW_KEY,
+      JSON.stringify(next),
+      updatedAt,
+    );
+    return next;
+  }
+
+  getAiUsageSync(utcDate: string): WorkersAiDailyUsageRecord {
+    const rows = this.sql
+      .exec(
+        `SELECT utc_date, calls, input_tokens, neurons_used, updated_at
+         FROM workers_ai_daily_usage WHERE utc_date = ?`,
+        utcDate,
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) {
+      return { utc_date: utcDate, calls: 0, input_tokens: 0, neurons_used: 0, updated_at: null };
+    }
+    return {
+      utc_date: String(row.utc_date),
+      calls: Number(row.calls ?? 0),
+      input_tokens: Number(row.input_tokens ?? 0),
+      neurons_used: Number(row.neurons_used ?? 0),
+      updated_at: row.updated_at ? String(row.updated_at) : null,
+    };
+  }
+
+  recordAiUsageSync(delta: {
+    utc_date: string;
+    calls: number;
+    input_tokens: number;
+    neurons_used: number;
+  }): WorkersAiDailyUsageRecord {
+    const now = new Date().toISOString();
+    this.sql.exec(
+      `INSERT INTO workers_ai_daily_usage (utc_date, calls, input_tokens, neurons_used, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(utc_date) DO UPDATE SET
+         calls = calls + excluded.calls,
+         input_tokens = input_tokens + excluded.input_tokens,
+         neurons_used = neurons_used + excluded.neurons_used,
+         updated_at = excluded.updated_at`,
+      delta.utc_date,
+      delta.calls,
+      delta.input_tokens,
+      delta.neurons_used,
+      now,
+    );
+    return this.getAiUsageSync(delta.utc_date);
+  }
+}
+
+/**
+ * In-memory runtime config store for Vitest tests.
+ */
+export class InMemoryRuntimeConfigStore implements RuntimeConfigStore {
+  private config: StoredRuntimeConfig = {};
+  private aiUsage = new Map<string, WorkersAiDailyUsageRecord>();
+
+  async get(): Promise<StoredRuntimeConfig> {
+    return { ...this.config };
+  }
+
+  async save(patch: RuntimeConfigPatch): Promise<StoredRuntimeConfig> {
+    this.config = mergeStoredConfig(this.config, patch);
+    return { ...this.config };
+  }
+
+  async savePasscode(patch: PasscodeConfigPatch): Promise<StoredRuntimeConfig> {
+    this.config = mergeStoredPasscodeConfig(this.config, patch);
+    return { ...this.config };
+  }
+
+  async getAiUsage(utcDate: string): Promise<WorkersAiDailyUsageRecord> {
+    return (
+      this.aiUsage.get(utcDate) ?? {
+        utc_date: utcDate,
+        calls: 0,
+        input_tokens: 0,
+        neurons_used: 0,
+        updated_at: null,
+      }
+    );
+  }
+
+  async recordAiUsage(delta: {
+    utc_date: string;
+    calls: number;
+    input_tokens: number;
+    neurons_used: number;
+  }): Promise<WorkersAiDailyUsageRecord> {
+    const prev = await this.getAiUsage(delta.utc_date);
+    const next: WorkersAiDailyUsageRecord = {
+      utc_date: delta.utc_date,
+      calls: prev.calls + delta.calls,
+      input_tokens: prev.input_tokens + delta.input_tokens,
+      neurons_used: prev.neurons_used + delta.neurons_used,
+      updated_at: new Date().toISOString(),
+    };
+    this.aiUsage.set(delta.utc_date, next);
+    return next;
+  }
+}
+
+export async function recordWorkersAiUsage(
+  env: Env,
+  model: string,
+  texts: string[],
+  overrideStore?: RuntimeConfigStore,
+): Promise<void> {
+  if (texts.length === 0) return;
+  const utcDate = getCurrentUtcDate();
+  const inputTokens = estimateEmbeddingInputTokens(texts);
+  const rate = getNeuronsPerMillionTokens(model);
+  const neuronsUsed = (inputTokens / 1_000_000) * rate;
+  const delta = {
+    utc_date: utcDate,
+    calls: 1,
+    input_tokens: inputTokens,
+    neurons_used: neuronsUsed,
+  };
+
+  try {
+    if (overrideStore?.recordAiUsage) {
+      await overrideStore.recordAiUsage(delta);
+      return;
+    }
+    if (!env.GROUP_QUEUE_DO) return;
+    const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+    await stub.fetch('https://runtime-config.internal/ai-usage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(delta),
+    });
+  } catch {
+    // Telemetry metering must never fail primary embedding requests
+  }
+}
+
+export async function getWorkersAiQuotaSnapshot(
+  env: Env,
+  overrideStore?: RuntimeConfigStore,
+): Promise<WorkersAiQuotaSnapshot> {
+  const utcDate = getCurrentUtcDate();
+  const enabled = env.EMBEDDER_PROVIDER === 'workers_ai' && Boolean(env.AI);
+  const model =
+    env.EMBEDDER_PROVIDER === 'workers_ai'
+      ? env.EMBEDDING_MODEL?.trim() || '@cf/baai/bge-m3'
+      : '@cf/baai/bge-m3';
+  const rate = getNeuronsPerMillionTokens(model);
+
+  let record: WorkersAiDailyUsageRecord = {
+    utc_date: utcDate,
+    calls: 0,
+    input_tokens: 0,
+    neurons_used: 0,
+    updated_at: null,
+  };
+  try {
+    if (overrideStore?.getAiUsage) {
+      record = await overrideStore.getAiUsage(utcDate);
+    } else if (env.GROUP_QUEUE_DO) {
+      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+      const res = await stub.fetch(
+        `https://runtime-config.internal/ai-usage?date=${encodeURIComponent(utcDate)}`,
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { usage?: WorkersAiDailyUsageRecord };
+        if (data.usage) record = data.usage;
+      }
+    }
+  } catch {
+    // Fallback to zeroed snapshot if DO unreachable
+  }
+
+  const usedNeurons = Math.round(record.neurons_used * 100) / 100;
+  const remainingNeurons = Math.max(
+    0,
+    Math.round((WORKERS_AI_DAILY_FREE_NEURONS - record.neurons_used) * 100) / 100,
+  );
+  const rawPct = ((WORKERS_AI_DAILY_FREE_NEURONS - record.neurons_used) / WORKERS_AI_DAILY_FREE_NEURONS) * 100;
+  const remainingPercent = Math.max(0, Math.min(100, Math.round(rawPct * 10) / 10));
+
+  return {
+    enabled,
+    ai_bound: Boolean(env.AI),
+    model,
+    utc_date: utcDate,
+    daily_limit_neurons: WORKERS_AI_DAILY_FREE_NEURONS,
+    used_neurons: usedNeurons,
+    remaining_neurons: remainingNeurons,
+    remaining_percent: remainingPercent,
+    used_tokens: record.input_tokens,
+    calls: record.calls,
+    neurons_per_million_tokens: rate,
+    tracking_mode: 'worker-estimated',
+  };
+}
+
+export interface EffectiveEnvResolution {
+  env: Env;
+  stored: StoredRuntimeConfig;
+  databaseSource: 'hyperdrive' | 'console' | 'env' | 'none';
+  apiAuthTokenSource: 'env' | 'console' | 'none';
+  configStoreBackend: 'd1' | 'durable_object' | 'memory' | 'none';
+  persistentStoreAvailable: boolean;
+}
+
+const d1Initialized = new WeakSet<D1DatabaseLike>();
+
+async function ensureD1ConfigTable(db: D1DatabaseLike): Promise<void> {
+  if (d1Initialized.has(db)) return;
+  await db.exec(
+    `CREATE TABLE IF NOT EXISTS runtime_config (
+      config_key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  );
+  d1Initialized.add(db);
+}
+
+async function readD1RuntimeConfig(db: D1DatabaseLike): Promise<StoredRuntimeConfig | null> {
+  await ensureD1ConfigTable(db);
+  const row = await db
+    .prepare(`SELECT value_json FROM runtime_config WHERE config_key = ?`)
+    .bind(SINGLETON_ROW_KEY)
+    .first<{ value_json?: string }>();
+  if (!row || typeof row.value_json !== 'string') return null;
+  try {
+    return JSON.parse(row.value_json) as StoredRuntimeConfig;
+  } catch {
+    return null;
+  }
+}
+
+async function writeD1RuntimeConfig(
+  db: D1DatabaseLike,
+  config: StoredRuntimeConfig,
+): Promise<StoredRuntimeConfig> {
+  await ensureD1ConfigTable(db);
+  const updatedAt = config.updated_at ?? new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO runtime_config (config_key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(config_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(SINGLETON_ROW_KEY, JSON.stringify(config), updatedAt)
+    .run();
+  return config;
+}
+
+async function readDoRuntimeConfig(
+  env: Env,
+): Promise<{ stored: StoredRuntimeConfig; available: boolean }> {
+  if (!env.GROUP_QUEUE_DO) return { stored: {}, available: false };
+  try {
+    const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+    const res = await stub.fetch('https://runtime-config.internal/runtime-config');
+    if (!res.ok) return { stored: {}, available: true };
+    const data = (await res.json()) as { config?: StoredRuntimeConfig };
+    return { stored: data.config ?? {}, available: true };
+  } catch {
+    return { stored: {}, available: false };
+  }
+}
+
+export async function readRuntimeConfig(
+  env: Env,
+  overrideStore?: RuntimeConfigStore,
+): Promise<{
+  stored: StoredRuntimeConfig;
+  persistentStoreAvailable: boolean;
+  configStoreBackend: EffectiveEnvResolution['configStoreBackend'];
+}> {
+  if (overrideStore) {
+    return {
+      stored: await overrideStore.get(),
+      persistentStoreAvailable: true,
+      configStoreBackend: 'memory',
+    };
+  }
+
+  // Prefer Cloudflare D1 (`CONFIG_DB`) when bound; auto-migrate legacy DO config on first read
+  if (env.CONFIG_DB) {
+    try {
+      const fromD1 = await readD1RuntimeConfig(env.CONFIG_DB);
+      if (fromD1 !== null) {
+        return { stored: fromD1, persistentStoreAvailable: true, configStoreBackend: 'd1' };
+      }
+      const fromDo = await readDoRuntimeConfig(env);
+      if (Object.keys(fromDo.stored).length > 0) {
+        await writeD1RuntimeConfig(env.CONFIG_DB, fromDo.stored).catch(() => {});
+        return { stored: fromDo.stored, persistentStoreAvailable: true, configStoreBackend: 'd1' };
+      }
+      return { stored: {}, persistentStoreAvailable: true, configStoreBackend: 'd1' };
+    } catch {
+      // Fall back to DO SQLite if D1 is temporarily unreachable
+    }
+  }
+
+  const fromDo = await readDoRuntimeConfig(env);
+  return {
+    stored: fromDo.stored,
+    persistentStoreAvailable: fromDo.available,
+    configStoreBackend: fromDo.available ? 'durable_object' : 'none',
+  };
+}
+
+export async function saveRuntimeConfig(
+  env: Env,
+  patch: RuntimeConfigPatch,
+  overrideStore?: RuntimeConfigStore,
+): Promise<StoredRuntimeConfig> {
+  if (overrideStore) {
+    return overrideStore.save(patch);
+  }
+  if (env.CONFIG_DB) {
+    const current = (await readD1RuntimeConfig(env.CONFIG_DB)) ?? (await readDoRuntimeConfig(env)).stored;
+    const next = mergeStoredConfig(current, patch);
+    await writeD1RuntimeConfig(env.CONFIG_DB, next);
+    // Keep DO mirror in sync when available so workflow workers stay consistent
+    if (env.GROUP_QUEUE_DO) {
+      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+      await stub
+        .fetch('https://runtime-config.internal/runtime-config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        })
+        .catch(() => {});
+    }
+    return next;
+  }
+  if (!env.GROUP_QUEUE_DO) {
+    throw new Error(
+      '当前 Worker 未挂载 CONFIG_DB (D1) 或 GROUP_QUEUE_DO (Durable Object)，无法在控制台持久化配置，请检查 wrangler.jsonc 绑定。',
+    );
+  }
+  const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+  const res = await stub.fetch('https://runtime-config.internal/runtime-config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    config?: StoredRuntimeConfig;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `保存运行时配置失败 (HTTP ${res.status})`);
+  }
+  return data.config ?? {};
+}
+
+export async function savePasscodeConfig(
+  env: Env,
+  patch: PasscodeConfigPatch,
+  overrideStore?: RuntimeConfigStore,
+): Promise<StoredRuntimeConfig> {
+  if (overrideStore?.savePasscode) {
+    return overrideStore.savePasscode(patch);
+  }
+  if (env.CONFIG_DB) {
+    const current = (await readD1RuntimeConfig(env.CONFIG_DB)) ?? (await readDoRuntimeConfig(env)).stored;
+    const next = mergeStoredPasscodeConfig(current, patch);
+    await writeD1RuntimeConfig(env.CONFIG_DB, next);
+    if (env.GROUP_QUEUE_DO) {
+      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+      await stub
+        .fetch('https://runtime-config.internal/passcode-config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        })
+        .catch(() => {});
+    }
+    return next;
+  }
+  if (!env.GROUP_QUEUE_DO) {
+    throw new Error(
+      '当前 Worker 未挂载 CONFIG_DB (D1) 或 GROUP_QUEUE_DO (Durable Object)，无法持久化访问口令，请检查 wrangler.jsonc 绑定。',
+    );
+  }
+  const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+  const res = await stub.fetch('https://runtime-config.internal/passcode-config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    config?: StoredRuntimeConfig;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `保存访问口令配置失败 (HTTP ${res.status})`);
+  }
+  return data.config ?? {};
+}
+
+export function mergeRuntimeConfigWithEnv(
+  baseEnv: Env,
+  stored: StoredRuntimeConfig,
+  persistentStoreAvailable: boolean,
+  configStoreBackend: EffectiveEnvResolution['configStoreBackend'] = persistentStoreAvailable
+    ? 'durable_object'
+    : 'none',
+): EffectiveEnvResolution {
+  const effective: Env = { ...baseEnv };
+
+  // Console-configured MySQL overrides MYSQL_URI secret, while Hyperdrive binding remains top priority if attached
+  const hasConsoleMysql = Boolean(stored.mysql_host?.trim());
+  let databaseSource: EffectiveEnvResolution['databaseSource'] = 'none';
+  if (baseEnv.HYPERDRIVE?.connectionString) {
+    databaseSource = 'hyperdrive';
+  } else if (hasConsoleMysql) {
+    effective.MYSQL_URI = buildMysqlUriFromParts({
+      host: stored.mysql_host!,
+      port: stored.mysql_port ?? 3306,
+      user: stored.mysql_user,
+      password: stored.mysql_password,
+      database: stored.mysql_database,
+      ssl: stored.mysql_ssl,
+    });
+    databaseSource = 'console';
+  } else if (baseEnv.MYSQL_URI?.trim()) {
+    databaseSource = 'env';
+  }
+
+  if (stored.openai_base_url) effective.OPENAI_BASE_URL = stored.openai_base_url;
+  if (stored.openai_api_key) effective.OPENAI_API_KEY = stored.openai_api_key;
+  if (stored.llm_model) effective.LLM_MODEL = stored.llm_model;
+  if (stored.llm_small_model) effective.LLM_SMALL_MODEL = stored.llm_small_model;
+  if (stored.llm_temperature) effective.LLM_TEMPERATURE = stored.llm_temperature;
+
+  if (stored.embedder_provider) effective.EMBEDDER_PROVIDER = stored.embedder_provider;
+  if (stored.embedding_base_url) effective.EMBEDDING_BASE_URL = stored.embedding_base_url;
+  if (stored.embedding_api_key) effective.EMBEDDING_API_KEY = stored.embedding_api_key;
+  if (stored.embedding_model) effective.EMBEDDING_MODEL = stored.embedding_model;
+  if (stored.embedding_dim !== undefined) effective.EMBEDDING_DIM = String(stored.embedding_dim);
+
+  if (stored.reranker_model) effective.RERANKER_MODEL = stored.reranker_model;
+  if (stored.default_group_id) effective.DEFAULT_GROUP_ID = stored.default_group_id;
+  if (stored.max_vector_scan_rows !== undefined) {
+    effective.MAX_VECTOR_SCAN_ROWS = String(stored.max_vector_scan_rows);
+  }
+
+  // Env API_AUTH_TOKEN stays authoritative if set; console token takes effect otherwise
+  let apiAuthTokenSource: EffectiveEnvResolution['apiAuthTokenSource'] = 'none';
+  if (baseEnv.API_AUTH_TOKEN?.trim()) {
+    apiAuthTokenSource = 'env';
+  } else if (stored.api_auth_token?.trim()) {
+    effective.API_AUTH_TOKEN = stored.api_auth_token.trim();
+    apiAuthTokenSource = 'console';
+  }
+
+  return {
+    env: effective,
+    stored,
+    databaseSource,
+    apiAuthTokenSource,
+    configStoreBackend,
+    persistentStoreAvailable,
+  };
+}
+
+export async function resolveEffectiveEnv(
+  baseEnv: Env,
+  overrideStore?: RuntimeConfigStore,
+): Promise<EffectiveEnvResolution> {
+  const { stored, persistentStoreAvailable, configStoreBackend } = await readRuntimeConfig(
+    baseEnv,
+    overrideStore,
+  );
+  return mergeRuntimeConfigWithEnv(baseEnv, stored, persistentStoreAvailable, configStoreBackend);
+}
+
+export interface PublicRuntimeConfigDTO {
+  database_source: 'hyperdrive' | 'console' | 'env' | 'none';
+  database_configured: boolean;
+  hyperdrive_bound: boolean;
+  persistent_store_available: boolean;
+  mysql_host: string;
+  mysql_port: number;
+  mysql_user: string;
+  mysql_database: string;
+  mysql_ssl: boolean;
+  has_mysql_password: boolean;
+
+  openai_base_url: string;
+  has_openai_api_key: boolean;
+  openai_api_key_hint: string | null;
+  llm_model: string;
+  llm_small_model: string;
+  llm_temperature: string;
+
+  embedder_provider: 'openai' | 'workers_ai';
+  workers_ai_bound: boolean;
+  embedding_base_url: string;
+  has_embedding_api_key: boolean;
+  embedding_api_key_hint: string | null;
+  embedding_model: string;
+  embedding_dim: number;
+
+  reranker_model: string;
+  default_group_id: string;
+  max_vector_scan_rows: number;
+
+  has_api_auth_token: boolean;
+  api_auth_token_source: 'env' | 'console' | 'none';
+
+  has_console_passcode: boolean;
+  console_passcode_remember_days: number;
+  console_passcode_updated_at: string | null;
+  config_store_backend: 'd1' | 'durable_object' | 'memory' | 'none';
+
+  updated_at: string | null;
+}
+
+export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntimeConfigDTO {
+  let host = res.stored.mysql_host ?? '';
+  let port = res.stored.mysql_port ?? 3306;
+  let user = res.stored.mysql_user ?? '';
+  let database = res.stored.mysql_database ?? '';
+  let ssl = Boolean(res.stored.mysql_ssl);
+  let hasMysqlPassword = Boolean(res.stored.mysql_password);
+
+  if (!host && res.env.MYSQL_URI) {
+    try {
+      const parsed = parseMysqlUri(res.env.MYSQL_URI);
+      host = parsed.host;
+      port = parsed.port;
+      user = parsed.user;
+      database = parsed.database;
+      ssl = parsed.ssl;
+      hasMysqlPassword = Boolean(parsed.password);
+    } catch {
+      // Ignore unparseable env URI; never return raw URI
+    }
+  }
+
+  return {
+    database_source: res.databaseSource,
+    database_configured: res.databaseSource !== 'none',
+    hyperdrive_bound: Boolean(res.env.HYPERDRIVE?.connectionString),
+    persistent_store_available: res.persistentStoreAvailable,
+    mysql_host: host,
+    mysql_port: port,
+    mysql_user: user,
+    mysql_database: database,
+    mysql_ssl: ssl,
+    has_mysql_password: hasMysqlPassword,
+
+    openai_base_url: res.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
+    has_openai_api_key: Boolean(res.env.OPENAI_API_KEY?.trim()),
+    openai_api_key_hint: maskSecretHint(res.env.OPENAI_API_KEY?.trim()),
+    llm_model: res.env.LLM_MODEL ?? 'gpt-4.1-mini',
+    llm_small_model: res.env.LLM_SMALL_MODEL ?? 'gpt-4.1-nano',
+    llm_temperature: res.env.LLM_TEMPERATURE ?? '0.1',
+
+    embedder_provider: res.env.EMBEDDER_PROVIDER === 'workers_ai' ? 'workers_ai' : 'openai',
+    workers_ai_bound: Boolean(res.env.AI),
+    embedding_base_url: res.env.EMBEDDING_BASE_URL ?? '',
+    has_embedding_api_key: Boolean(res.env.EMBEDDING_API_KEY?.trim()),
+    embedding_api_key_hint: maskSecretHint(res.env.EMBEDDING_API_KEY?.trim()),
+    embedding_model: res.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
+    embedding_dim: Number.parseInt(res.env.EMBEDDING_DIM ?? '1536', 10) || 1536,
+
+    reranker_model: res.env.RERANKER_MODEL ?? '',
+    default_group_id: res.env.DEFAULT_GROUP_ID ?? 'main',
+    max_vector_scan_rows: Number.parseInt(res.env.MAX_VECTOR_SCAN_ROWS ?? '5000', 10) || 5000,
+
+    has_api_auth_token: Boolean(res.env.API_AUTH_TOKEN?.trim()),
+    api_auth_token_source: res.apiAuthTokenSource,
+
+    has_console_passcode: Boolean(
+      res.stored.console_passcode_hash &&
+        res.stored.console_passcode_salt &&
+        res.stored.console_passcode_secret,
+    ),
+    console_passcode_remember_days: clampPasscodeRememberDays(
+      res.stored.console_passcode_remember_days,
+      DEFAULT_PASSCODE_REMEMBER_DAYS,
+    ),
+    console_passcode_updated_at: res.stored.console_passcode_updated_at ?? null,
+    config_store_backend: res.configStoreBackend,
+
+    updated_at: res.stored.updated_at ?? null,
+  };
+}

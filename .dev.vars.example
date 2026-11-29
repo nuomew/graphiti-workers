@@ -1,0 +1,32 @@
+# Cloudflare Workers Secrets Reference (configure via Cloudflare Dashboard or `wrangler secret put`)
+# NEVER commit real credentials.
+
+# MySQL 5.7 connection string (optional if you attach a Cloudflare Hyperdrive binding named HYPERDRIVE)
+MYSQL_URI=mysql://user:password@host:3306/graphiti
+
+# OpenAI-compatible LLM configuration
+OPENAI_API_KEY=sk-replace-me
+OPENAI_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-4.1-mini
+LLM_SMALL_MODEL=gpt-4.1-nano
+LLM_TEMPERATURE=0.1
+
+# OpenAI-compatible Embedder configuration (falls back to OPENAI_* if omitted)
+# Set EMBEDDER_PROVIDER=workers_ai to use Cloudflare Workers AI binding instead
+EMBEDDER_PROVIDER=openai
+EMBEDDING_API_KEY=
+EMBEDDING_BASE_URL=
+EMBEDDING_MODEL=text-embedding-3-small
+EMBEDDING_DIM=1536
+
+# Cross-encoder reranker (uses LLM_* by default)
+RERANKER_MODEL=
+
+# Optional Bearer / X-API-Key protection for /mcp and /api/*
+API_AUTH_TOKEN=
+
+# Default Graphiti namespace
+DEFAULT_GROUP_ID=main
+
+# MySQL 5.7 pure vector scan safety cap per query
+MAX_VECTOR_SCAN_ROWS=5000

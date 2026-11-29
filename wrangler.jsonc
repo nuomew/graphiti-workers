@@ -1,0 +1,72 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "graphiti-workers-mysql57",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "npm run build:web"
+  },
+  "assets": {
+    "directory": "./dist/web",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  // Cloudflare Automatic Resource Provisioning creates this D1 database on deploy
+  // to persist Web Console settings & hashed access passcode across computers.
+  "d1_databases": [
+    {
+      "binding": "CONFIG_DB",
+      "database_name": "graphiti-console-config"
+    }
+  ],
+  "vars": {
+    "DEFAULT_GROUP_ID": "main",
+    "OPENAI_BASE_URL": "https://api.openai.com/v1",
+    "LLM_MODEL": "gpt-4.1-mini",
+    "LLM_SMALL_MODEL": "gpt-4.1-nano",
+    "LLM_TEMPERATURE": "0.1",
+    "EMBEDDER_PROVIDER": "openai",
+    "EMBEDDING_MODEL": "text-embedding-3-small",
+    "EMBEDDING_DIM": "1536",
+    "MAX_VECTOR_SCAN_ROWS": "5000"
+  },
+  // Optional: attach a Cloudflare Hyperdrive config for edge connection pooling
+  // (When omitted, the Worker connects directly using the MYSQL_URI secret.)
+  // "hyperdrive": [
+  //   {
+  //     "binding": "HYPERDRIVE",
+  //     "id": "<YOUR_HYPERDRIVE_CONFIG_ID>"
+  //   }
+  // ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GROUP_QUEUE_DO",
+        "class_name": "GroupSerialQueueDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["GroupSerialQueueDO"]
+    }
+  ],
+  "workflows": [
+    {
+      "name": "graphiti-episode-ingestion",
+      "binding": "EPISODE_WORKFLOW",
+      "class_name": "EpisodeIngestionWorkflow"
+    },
+    {
+      "name": "graphiti-community-build",
+      "binding": "COMMUNITY_WORKFLOW",
+      "class_name": "CommunityBuildWorkflow"
+    }
+  ]
+}
