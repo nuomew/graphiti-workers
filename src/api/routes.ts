@@ -19,9 +19,12 @@ import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../co
 import { MySQL57GraphDriver } from '../driver/mysql57.js';
 import { verifyRequestAuth } from '../runtime/auth.js';
 import {
+  checkPasscodeRateLimit,
+  clearPasscodeRateLimit,
   type EffectiveEnvResolution,
   getWorkersAiQuotaSnapshot,
   parseMysqlUri,
+  recordPasscodeFailure,
   recordWorkersAiUsage,
   redactErrorSecrets,
   resolveEffectiveEnv,
@@ -92,6 +95,7 @@ const IngestEpisodeBodySchema = z.object({
   custom_extraction_instructions: z.string().optional(),
   previous_episode_uuids: z.array(z.string()).optional(),
   update_communities: z.boolean().optional().default(false),
+  strict_edge_types: z.boolean().optional().default(false),
   saga: z.string().optional(),
   saga_previous_episode_uuid: z.string().optional(),
   sync: z.boolean().optional().default(false),
@@ -214,6 +218,19 @@ function dbNotConfiguredResponse(c: Context<ApiAppEnv>) {
 
 export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
   const api = new Hono<ApiAppEnv>();
+  const passcodeLocks = new Map<string, Promise<unknown>>();
+  const withKeyLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = passcodeLocks.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    passcodeLocks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (passcodeLocks.get(key) === run) {
+        passcodeLocks.delete(key);
+      }
+    }
+  };
 
   // ---------------------------------------------------------------------------
   // Runtime configuration endpoints (always available even before DB setup)
@@ -312,31 +329,74 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       });
     }
 
-    const candidate = body.passcode.trim();
-    const matched = await verifyConsolePasscode(candidate, hash, salt);
-    if (!matched) {
-      return c.json(
-        {
-          error: '访问口令错误，请重新输入',
-          code: 'PASSCODE_INVALID',
-        },
-        401,
-      );
-    }
+    // Only trust edge-injected cf-connecting-ip (never trust spoofable client x-forwarded-for), plus a global ceiling
+    const clientIp = c.req.header('cf-connecting-ip')?.trim() || 'no-cf-ip';
+    const GLOBAL_PASSCODE_KEY = '__global_passcode__';
+    const GLOBAL_PASSCODE_MAX = 25;
 
-    const issued = await issuePasscodeSessionToken(secret, rememberDays);
-    c.header(
-      'Set-Cookie',
-      buildPasscodeSetCookieHeader(c.req.raw, issued.token, issued.rememberDays),
-    );
-    return c.json({
-      ok: true,
-      enabled: true,
-      authenticated: true,
-      remember_days: issued.rememberDays,
-      session_token: issued.token,
-      expires_at: issued.expiresAt,
-      message: `验证通过，本机 ${issued.rememberDays} 天内免验证（仅保留本地）`,
+    return withKeyLock(clientIp, async () => {
+      const [ipCheck, globalCheck] = await Promise.all([
+        checkPasscodeRateLimit(c.env, clientIp, overrides?.configStore, 5),
+        checkPasscodeRateLimit(c.env, GLOBAL_PASSCODE_KEY, overrides?.configStore, GLOBAL_PASSCODE_MAX),
+      ]);
+      const blocked = !ipCheck.allowed ? ipCheck : !globalCheck.allowed ? globalCheck : null;
+      if (blocked) {
+        c.header('Retry-After', String(blocked.retryAfterSeconds));
+        return c.json(
+          {
+            error: `口令尝试次数过多，请 ${blocked.retryAfterSeconds} 秒后再试`,
+            code: 'PASSCODE_RATE_LIMITED',
+            retry_after_seconds: blocked.retryAfterSeconds,
+          },
+          429,
+        );
+      }
+
+      const candidate = body.passcode.trim();
+      const matched = await verifyConsolePasscode(candidate, hash, salt);
+      if (!matched) {
+        const [ipFail, globalFail] = await Promise.all([
+          recordPasscodeFailure(c.env, clientIp, overrides?.configStore, 5),
+          recordPasscodeFailure(c.env, GLOBAL_PASSCODE_KEY, overrides?.configStore, GLOBAL_PASSCODE_MAX),
+        ]);
+        const failLock = !ipFail.allowed ? ipFail : !globalFail.allowed ? globalFail : null;
+        if (failLock) {
+          c.header('Retry-After', String(failLock.retryAfterSeconds));
+          return c.json(
+            {
+              error: `连续错误次数过多，已暂时锁定 ${failLock.retryAfterSeconds} 秒`,
+              code: 'PASSCODE_RATE_LIMITED',
+              retry_after_seconds: failLock.retryAfterSeconds,
+              remaining_attempts: 0,
+            },
+            429,
+          );
+        }
+        return c.json(
+          {
+            error: `访问口令错误（还可尝试 ${ipFail.remainingAttempts} 次）`,
+            code: 'PASSCODE_INVALID',
+            remaining_attempts: ipFail.remainingAttempts,
+          },
+          401,
+        );
+      }
+
+      await clearPasscodeRateLimit(c.env, clientIp, overrides?.configStore);
+      const issued = await issuePasscodeSessionToken(secret, rememberDays);
+      c.header(
+        'Set-Cookie',
+        buildPasscodeSetCookieHeader(c.req.raw, issued.token, issued.rememberDays),
+      );
+      return c.json({
+        ok: true,
+        enabled: true,
+        authenticated: true,
+        remember_days: issued.rememberDays,
+        session_token: issued.token,
+        expires_at: issued.expiresAt,
+        message: `验证通过，本机 ${issued.rememberDays} 天内免验证（仅保留本地）`,
+      });
     });
   });
 
@@ -867,14 +927,14 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     });
   });
 
-  // One-click idempotent MySQL 5.7 schema initialization (creates all 14 tables)
+  // One-click idempotent MySQL 5.7 schema initialization (creates all 16 tables)
   api.post('/init-schema', async (c) => {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     await svc.driver.buildIndicesAndConstraints();
     return c.json({
       status: 'ok',
-      message: 'MySQL 5.7 全部 14 张图谱与学习闭环表及索引已初始化完成',
+      message: 'MySQL 5.7 全部 16 张图谱与学习闭环表及索引已初始化完成',
       provider: svc.driver.providerName,
     });
   });
@@ -954,12 +1014,15 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     });
   });
 
-  // Full hybrid search playground across all 15 recipes
+  // Full hybrid search playground across all 16 recipes
   api.post('/search', async (c) => {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = SearchBodySchema.parse(await c.req.json());
-    const groupIds = coerceGroupIds(body.group_ids) ?? [svc.defaultGroupId];
+    const groupIds =
+      body.group_ids === '__all__'
+        ? await svc.driver.listGroupIds()
+        : coerceGroupIds(body.group_ids) ?? [svc.defaultGroupId];
 
     const searchFilter: SearchFilters = buildFactSearchFilters({
       edge_types: body.edge_types ?? null,
@@ -1034,6 +1097,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         custom_extraction_instructions: body.custom_extraction_instructions ?? null,
         previous_episode_uuids: body.previous_episode_uuids ?? null,
         update_communities: body.update_communities,
+        strict_edge_types: body.strict_edge_types,
         saga: body.saga ?? null,
         saga_previous_episode_uuid: body.saga_previous_episode_uuid ?? null,
       });
@@ -1058,6 +1122,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       customExtractionInstructions: body.custom_extraction_instructions ?? null,
       previousEpisodeUuids: body.previous_episode_uuids ?? null,
       updateCommunities: body.update_communities,
+      strictEdgeTypes: body.strict_edge_types,
       saga: body.saga ?? null,
       sagaPreviousEpisodeUuid: body.saga_previous_episode_uuid ?? null,
     });
@@ -1168,14 +1233,87 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     return c.json({ message: `Entity edge ${uuid} deleted` });
   });
 
+  // Delete single entity node (cascade edge/episodic link cleanup)
+  api.delete('/nodes/:uuid', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const uuid = c.req.param('uuid');
+    const groupId = c.req.query('group_id') ?? null;
+    const existing = await svc.driver.getEntityNodeByUuid(uuid);
+    if (!existing || (groupId && existing.group_id !== groupId)) {
+      return c.json({ error: `Entity node '${uuid}' not found` }, 404);
+    }
+    await svc.driver.deleteEntityNodesByUuids([uuid]);
+    return c.json({ message: `Entity node '${existing.name}' (${uuid}) deleted`, uuid });
+  });
+
+  // Batch re-index missing or dimension-mismatched embeddings after model switches
+  api.post('/vectors/reindex', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    if (!svc.engine.embedder) {
+      return c.json({ error: '当前未配置有效的 Embedding 模型，无法重建向量索引' }, 400);
+    }
+
+    const body = z
+      .object({
+        group_ids: z.union([z.string(), z.array(z.string())]).optional(),
+        batch_size: z.coerce.number().int().min(1).max(100).optional().default(25),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+
+    const groupIds = coerceGroupIds(body.group_ids);
+    const resolved = c.get('resolvedEnv');
+    const configuredDim = Number.parseInt(resolved.env.EMBEDDING_DIM ?? '1536', 10) || 1536;
+    // Probe live embedder dimension first so switching models triggers reindex even if EMBEDDING_DIM wasn't updated
+    const probeVec = await svc.engine.embedder.create('graphiti vector dimension probe');
+    const expectedDim = probeVec.length > 0 ? probeVec.length : configuredDim;
+    const scan = await svc.driver.scanVectorsNeedingRefresh(expectedDim, groupIds, body.batch_size);
+
+    if (scan.candidates.length === 0) {
+      return c.json({
+        expected_dim: expectedDim,
+        updated_count: 0,
+        remaining_missing: scan.missing_count,
+        remaining_mismatched: scan.mismatched_count,
+        message: '所有记录的向量维度均已一致，无需重建',
+      });
+    }
+
+    const texts = scan.candidates.map((item) => item.text);
+    const vectors = await svc.engine.embedder.createBatch(texts);
+
+    let updatedCount = 0;
+    let actualDim = expectedDim;
+    for (let i = 0; i < scan.candidates.length; i++) {
+      const candidate = scan.candidates[i];
+      const vec = vectors[i];
+      if (!candidate || !vec || vec.length === 0) continue;
+      actualDim = vec.length;
+      await svc.driver.updateTargetEmbedding(candidate.kind, candidate.uuid, vec);
+      updatedCount++;
+    }
+
+    const after = await svc.driver.scanVectorsNeedingRefresh(actualDim, groupIds, 0);
+    return c.json({
+      expected_dim: actualDim,
+      updated_count: updatedCount,
+      remaining_missing: after.missing_count,
+      remaining_mismatched: after.mismatched_count,
+      message: `已重建 ${updatedCount} 条向量索引（目标维度 ${actualDim}，剩余缺失 ${after.missing_count} / 维度不一致 ${after.mismatched_count}）`,
+    });
+  });
+
   // Build communities (sync or via CommunityBuildWorkflow)
   api.post('/communities/build', async (c) => {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
-    const body = (await c.req.json().catch(() => ({}))) as {
-      group_ids?: string | string[];
-      async?: boolean;
-    };
+    const body = z
+      .object({
+        group_ids: z.union([z.string(), z.array(z.string())]).optional(),
+        async: z.boolean().optional(),
+      })
+      .parse(await c.req.json().catch(() => ({})));
     const groupIds = coerceGroupIds(body.group_ids) ?? [svc.defaultGroupId];
 
     if (body.async && svc.env.COMMUNITY_WORKFLOW) {
@@ -1193,23 +1331,34 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         started_at: null,
         completed_at: null,
       });
-      const inst = await svc.env.COMMUNITY_WORKFLOW.create({
-        id: jobId,
-        params: { jobId, groupIds },
-      });
-      await svc.driver.updateIngestionJob(jobId, {
-        status: 'queued',
-        workflow_instance_id: inst.id,
-      });
-      return c.json(
-        {
-          mode: 'workflow',
-          job_id: jobId,
+      try {
+        const inst = await svc.env.COMMUNITY_WORKFLOW.create({
+          id: jobId,
+          params: { jobId, groupIds },
+        });
+        await svc.driver.updateIngestionJob(jobId, {
+          status: 'queued',
           workflow_instance_id: inst.id,
-          message: `Community build queued for groups: ${groupIds.join(', ')}`,
-        },
-        202,
-      );
+        });
+        return c.json(
+          {
+            mode: 'workflow',
+            job_id: jobId,
+            workflow_instance_id: inst.id,
+            message: `Community build queued for groups: ${groupIds.join(', ')}`,
+          },
+          202,
+        );
+      } catch (dispatchErr) {
+        await svc.driver.updateIngestionJob(jobId, {
+          status: 'failed',
+          error_message: redactErrorSecrets(
+            dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr),
+          ),
+          completed_at: new Date(),
+        });
+        throw dispatchErr;
+      }
     }
 
     const res = await svc.engine.buildCommunities(groupIds);
@@ -1272,11 +1421,58 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     return c.json({
       jobs: jobs.map((j) => ({
         ...j,
+        error_message: j.error_message ? redactErrorSecrets(j.error_message) : null,
         created_at: j.created_at.toISOString(),
         started_at: j.started_at?.toISOString() ?? null,
         completed_at: j.completed_at?.toISOString() ?? null,
       })),
       do_queue_state: doQueueState,
+    });
+  });
+
+  // Emergency DO queue unlock & stuck-job cleanup per group_id
+  api.post('/jobs/reset', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const body = z
+      .object({ group_id: z.string().min(1).max(128).optional() })
+      .parse(await c.req.json().catch(() => ({})));
+    const groupId = body.group_id?.trim() || svc.defaultGroupId;
+
+    let clearedState: unknown = null;
+    if (svc.env.GROUP_QUEUE_DO) {
+      const stub = svc.env.GROUP_QUEUE_DO.get(svc.env.GROUP_QUEUE_DO.idFromName(groupId));
+      const res = await stub.fetch('https://group-queue.internal/reset', { method: 'POST' });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return c.json(
+          { error: `Durable Object 队列重置失败 (${res.status}): ${redactErrorSecrets(text)}` },
+          502,
+        );
+      }
+      clearedState = await res.json();
+    }
+
+    const recent = await svc.driver.listIngestionJobs(groupId, 500);
+    let abortedCount = 0;
+    const now = new Date();
+    for (const job of recent) {
+      if (job.status === 'queued' || job.status === 'running') {
+        await svc.driver.updateIngestionJob(job.job_id, {
+          status: 'failed',
+          error_message: 'Reset manually by administrator',
+          completed_at: now,
+        });
+        abortedCount++;
+      }
+    }
+
+    return c.json({
+      ok: true,
+      group_id: groupId,
+      aborted_jobs: abortedCount,
+      cleared_do_queue: clearedState,
+      message: `已重置分区 '${groupId}' 的队列锁，并终止 ${abortedCount} 个滞留任务`,
     });
   });
 

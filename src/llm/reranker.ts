@@ -52,14 +52,21 @@ export class OpenAICompatibleReranker implements CrossEncoderClient {
       return passages.map((p) => [p, 0.5]);
     }
 
-    // First try upstream logprobs scoring on first passage to detect gateway support
+    // Probe ONLY the first passage for logprobs support to avoid burning Workers subrequests on unsupported proxies
     try {
-      const scored = await Promise.all(
-        passages.map(async (passage) => {
-          const score = await this.scoreSingleLogprob(query, passage);
-          return [passage, score] as [string, number];
-        }),
-      );
+      const firstScore = await this.scoreSingleLogprob(query, passages[0]!);
+      const scored: Array<[string, number]> = [[passages[0]!, firstScore]];
+      const batchSize = 5;
+      for (let i = 1; i < passages.length; i += batchSize) {
+        const slice = passages.slice(i, i + batchSize);
+        const batchRes = await Promise.all(
+          slice.map(async (passage) => {
+            const score = await this.scoreSingleLogprob(query, passage);
+            return [passage, score] as [string, number];
+          }),
+        );
+        scored.push(...batchRes);
+      }
       return scored.sort((a, b) => b[1] - a[1]);
     } catch {
       // Fallback: single batched JSON relevance call (works across DeepSeek, OpenRouter, etc.)
@@ -77,6 +84,7 @@ export class OpenAICompatibleReranker implements CrossEncoderClient {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.apiKey}`,
       },
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         model: this.model,
         temperature: 0,

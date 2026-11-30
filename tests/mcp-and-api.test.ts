@@ -4,9 +4,16 @@ import { InMemoryMySQL57Driver } from '../src/driver/memory.js';
 import type { EmbedderClient, GenerateJsonOptions, LLMClient } from '../src/llm/types.js';
 import {
   buildMysqlUriFromParts,
+  checkPasscodeRateLimit,
+  clearPasscodeRateLimit,
+  DurableObjectSqlConfigStore,
   InMemoryRuntimeConfigStore,
   parseMysqlUri,
+  readRuntimeConfig,
+  recordPasscodeFailure,
+  saveRuntimeConfig,
 } from '../src/runtime/config-store.js';
+import type { CfSqlStorageLike } from '../src/runtime/group-queue.js';
 import {
   issuePasscodeSessionToken,
   PASSCODE_SESSION_HEADER,
@@ -136,7 +143,7 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     const tools = ((listRes.json.result as { tools: Array<{ name: string }> }).tools).map(
       (t) => t.name,
     );
-    const expected24 = [
+    const expected26 = [
       'add_memory',
       'search_nodes',
       'search_memory_facts',
@@ -161,11 +168,13 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       'record_pitfall',
       'record_design_blueprint',
       'recall_guardrails',
+      'get_ingestion_job',
+      'delete_learning_record',
     ];
-    for (const toolName of expected24) {
+    for (const toolName of expected26) {
       expect(tools).toContain(toolName);
     }
-    expect(tools).toHaveLength(24);
+    expect(tools).toHaveLength(26);
 
     // 1b. Stateless MCP endpoint MUST return 405 on GET SSE & DELETE so clients skip standalone SSE retries
     const getSseRes = await app.fetch(
@@ -1312,5 +1321,773 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as { groups: string[] };
     expect(statusJson.groups).toContain('custom-learning-group');
+  });
+
+  it('supports get_ingestion_job, delete_learning_record, recall_guardrails tags, and add_memory bounds via MCP', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
+    const env: Env = { DEFAULT_GROUP_ID: 'proj-ops' };
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await callMcpJsonRpc(app, env, {
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const result = res.json.result as
+        | { isError?: boolean; content: Array<{ text: string }> }
+        | undefined;
+      return { httpStatus: res.status, result, error: res.json.error };
+    };
+
+    const addRes = await callTool('add_memory', {
+      name: 'Deploy Spec',
+      episode_body: 'Zeus manages Olympus cluster.',
+      group_id: 'proj-ops',
+    });
+    const addData = JSON.parse(addRes.result!.content[0]!.text) as { job_id: string };
+    expect(addData.job_id).toBeTruthy();
+
+    const jobRes = await callTool('get_ingestion_job', { job_id: addData.job_id });
+    const jobData = JSON.parse(jobRes.result!.content[0]!.text) as {
+      job_id: string;
+      status: string;
+      job_type: string;
+    };
+    expect(jobData.job_id).toBe(addData.job_id);
+    expect(jobData.status).toBe('completed');
+    expect(jobData.job_type).toBe('episode');
+
+    // Enforce name <= 191 Zod bound on add_memory
+    const oversized = await callTool('add_memory', {
+      name: 'x'.repeat(192),
+      episode_body: 'too long title',
+    });
+    expect(oversized.result?.isError || Boolean(oversized.error)).toBe(true);
+
+    // Tag-filtered recall_guardrails & delete_learning_record
+    await callTool('record_pitfall', {
+      group_id: 'proj-ops',
+      slug: 'tag-pitfall-db',
+      title: 'DB Lock Pitfall',
+      symptom: 'Timeout under concurrency',
+      root_cause: 'Missing connection lock',
+      anti_pattern: 'Duplicate createConnection',
+      correct_pattern: 'Single in-flight promise',
+      tags: ['故障排查'],
+    });
+    await callTool('record_pitfall', {
+      group_id: 'proj-ops',
+      slug: 'tag-pitfall-ui',
+      title: 'UI Glitch',
+      symptom: 'Overflow on narrow screens',
+      root_cause: 'Missing wrap',
+      anti_pattern: 'nowrap toolbar',
+      correct_pattern: 'flex-wrap',
+      tags: ['前端设计'],
+    });
+
+    const filteredRecall = await callTool('recall_guardrails', {
+      task: '',
+      group_ids: ['proj-ops'],
+      tags: ['故障排查'],
+      include_global: false,
+    });
+    const recallJson = JSON.parse(filteredRecall.result!.content[0]!.text) as {
+      pitfalls: Array<{ slug: string }>;
+    };
+    expect(recallJson.pitfalls.map((p) => p.slug)).toEqual(['tag-pitfall-db']);
+
+    const delRes = await callTool('delete_learning_record', {
+      kind: 'pitfall',
+      group_id: 'proj-ops',
+      slug_or_session_id: 'tag-pitfall-ui',
+    });
+    const delJson = JSON.parse(delRes.result!.content[0]!.text) as { deleted: boolean };
+    expect(delJson.deleted).toBe(true);
+
+    const remaining = await driver.listPitfalls(['proj-ops'], 'all', 20);
+    expect(remaining.map((p) => p.slug)).toEqual(['tag-pitfall-db']);
+  });
+
+  it('rate-limits /api/passcode/verify after 5 failures, clears config fields cleanly, and exposes node delete + reindex + jobs reset + 16-table init', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const app = createApp({
+      driver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+    const env: Env = { DEFAULT_GROUP_ID: 'main', EMBEDDING_DIM: '4' };
+
+    // Configure console passcode and save an API auth token
+    await app.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'valid-code-99', remember_days: 7 }),
+      }),
+      env,
+    );
+
+    // 4 wrong attempts -> 401; 5th wrong attempt triggers 429 lockout; 6th blocked immediately
+    for (let i = 0; i < 4; i++) {
+      const bad = await app.fetch(
+        new Request('http://localhost/api/passcode/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+          body: JSON.stringify({ passcode: 'wrong' }),
+        }),
+        env,
+      );
+      expect(bad.status).toBe(401);
+    }
+    const fifth = await app.fetch(
+      new Request('http://localhost/api/passcode/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+        body: JSON.stringify({ passcode: 'wrong' }),
+      }),
+      env,
+    );
+    expect(fifth.status).toBe(429);
+    expect(Number(fifth.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+    // Different client IP succeeds and resets counter
+    const good = await app.fetch(
+      new Request('http://localhost/api/passcode/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.99' },
+        body: JSON.stringify({ passcode: 'valid-code-99' }),
+      }),
+      env,
+    );
+    expect(good.status).toBe(200);
+    const { session_token: sessionToken } = (await good.json()) as { session_token: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      [PASSCODE_SESSION_HEADER]: sessionToken,
+    };
+
+    // Init-schema reports all 16 tables
+    const initRes = await app.fetch(
+      new Request('http://localhost/api/init-schema', { method: 'POST', headers: authHeaders }),
+      env,
+    );
+    const initJson = (await initRes.json()) as { message: string };
+    expect(initJson.message).toContain('16 张');
+
+    // Clear API token & MySQL config via explicit clear flags
+    await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({ api_auth_token: 'temp-tok-123', openai_api_key: 'sk-test-123' }),
+      }),
+      env,
+    );
+    const clearedRes = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({ clear_api_auth_token: true, clear_openai_api_key: true }),
+      }),
+      env,
+    );
+    const clearedCfg = (await clearedRes.json()) as {
+      config: { has_api_auth_token: boolean; has_openai_api_key: boolean };
+    };
+    expect(clearedCfg.config.has_api_auth_token).toBe(false);
+    expect(clearedCfg.config.has_openai_api_key).toBe(false);
+
+    // Insert 8-dim node -> /api/vectors/reindex upgrades it to MockEmbedder's 4-dim -> DELETE /api/nodes/:uuid deletes it
+    const mismatchUuid = crypto.randomUUID();
+    await driver.saveEntityNode({
+      uuid: mismatchUuid,
+      group_id: 'main',
+      name: 'LegacyVectorEntity',
+      labels: ['Entity'],
+      summary: 'Stored with old 8-dim vector',
+      attributes: {},
+      name_embedding: [1, 0, 0, 0, 0, 0, 0, 0],
+      created_at: new Date(),
+    });
+    const reindexRes = await app.fetch(
+      new Request('http://localhost/api/vectors/reindex', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ group_ids: ['main'], batch_size: 10 }),
+      }),
+      env,
+    );
+    expect(reindexRes.status).toBe(200);
+    const reindexJson = (await reindexRes.json()) as { updated_count: number; remaining_mismatched: number };
+    expect(reindexJson.updated_count).toBe(1);
+    expect(reindexJson.remaining_mismatched).toBe(0);
+
+    const delNodeRes = await app.fetch(
+      new Request(`http://localhost/api/nodes/${mismatchUuid}?group_id=main`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(delNodeRes.status).toBe(200);
+    expect(await driver.getEntityNodeByUuid(mismatchUuid)).toBeNull();
+
+    // Stuck job recovery via POST /api/jobs/reset
+    await driver.createIngestionJob({
+      job_id: 'stuck-job-1',
+      group_id: 'main',
+      job_type: 'episode',
+      status: 'running',
+      workflow_instance_id: 'wf-stuck',
+      payload: {},
+      result: null,
+      error_message: null,
+      created_at: new Date(),
+      started_at: new Date(),
+      completed_at: null,
+    });
+    const resetRes = await app.fetch(
+      new Request('http://localhost/api/jobs/reset', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ group_id: 'main' }),
+      }),
+      env,
+    );
+    expect(resetRes.status).toBe(200);
+    const resetJson = (await resetRes.json()) as { aborted_jobs: number };
+    expect(resetJson.aborted_jobs).toBe(1);
+    expect((await driver.getIngestionJob('stuck-job-1'))?.status).toBe('failed');
+  });
+
+  it('syncs full config snapshots to GROUP_QUEUE_DO with retry and enforces DurableObjectSqlConfigStore CAS & dual passcode limits', async () => {
+    // 1. Real SQLite storage double verifying DurableObjectSqlConfigStore monotonic updated_at CAS & passcode rate limits
+    const runtimeConfigRows = new Map<string, { value_json: string; updated_at: string }>();
+    const rateLimitRows = new Map<
+      string,
+      { failures: number; window_started_at: number; locked_until: number }
+    >();
+    const fakeSql: CfSqlStorageLike = {
+      exec(query: string, ...bindings: unknown[]) {
+        const sql = query.trim();
+        if (/^CREATE TABLE/i.test(sql)) {
+          return { toArray: () => [] };
+        }
+        if (sql.includes('SELECT value_json FROM runtime_config')) {
+          const row = runtimeConfigRows.get(String(bindings[0]));
+          return { toArray: () => (row ? [{ value_json: row.value_json }] : []) };
+        }
+        if (sql.includes('INSERT INTO runtime_config')) {
+          runtimeConfigRows.set(String(bindings[0]), {
+            value_json: String(bindings[1]),
+            updated_at: String(bindings[2]),
+          });
+          return { toArray: () => [] };
+        }
+        if (sql.includes('SELECT failures, window_started_at, locked_until FROM passcode_rate_limits')) {
+          const row = rateLimitRows.get(String(bindings[0]));
+          return { toArray: () => (row ? [row] : []) };
+        }
+        if (sql.includes('DELETE FROM passcode_rate_limits')) {
+          rateLimitRows.delete(String(bindings[0]));
+          return { toArray: () => [] };
+        }
+        if (sql.includes('INSERT INTO passcode_rate_limits')) {
+          rateLimitRows.set(String(bindings[0]), {
+            failures: Number(bindings[1]),
+            window_started_at: Number(bindings[2]),
+            locked_until: Number(bindings[3]),
+          });
+          return { toArray: () => [] };
+        }
+        return { toArray: () => [] };
+      },
+    };
+
+    const doStore = new DurableObjectSqlConfigStore(fakeSql);
+    const pastIso = new Date(Date.now() - 86_400_000).toISOString();
+    const newer = doStore.replaceSnapshotSync({
+      mysql_host: 'fresh.db.local',
+      mysql_port: 3307,
+      updated_at: pastIso,
+    });
+    expect(newer.mysql_host).toBe('fresh.db.local');
+    // Stale timestamp snapshot must be rejected so older D1 mirror retries cannot overwrite newer writes
+    const staleIgnored = doStore.replaceSnapshotSync({
+      mysql_host: 'stale.db.local',
+      updated_at: '2025-01-01T00:00:00.000Z',
+    });
+    expect(staleIgnored.mysql_host).toBe('fresh.db.local');
+
+    // Dual passcode limits: 5 attempts per client key, custom 25 attempts globally
+    const baseMs = 1_700_000_000_000;
+    for (let i = 0; i < 4; i++) {
+      expect(doStore.handlePasscodeRateLimitSync('fail', 'ip-1', 5, baseMs).allowed).toBe(true);
+    }
+    const lock5 = doStore.handlePasscodeRateLimitSync('fail', 'ip-1', 5, baseMs);
+    expect(lock5.allowed).toBe(false);
+    expect(lock5.remainingAttempts).toBe(0);
+
+    for (let i = 0; i < 24; i++) {
+      expect(
+        doStore.handlePasscodeRateLimitSync('fail', '__global_passcode__', 25, baseMs).allowed,
+      ).toBe(true);
+    }
+    expect(
+      doStore.handlePasscodeRateLimitSync('fail', '__global_passcode__', 25, baseMs).allowed,
+    ).toBe(false);
+
+    // 2. D1 + DO full-snapshot sync with retry on transient DO error, preserving snapshot if D1 goes unavailable
+    const d1Rows = new Map<string, string>();
+    let d1Unavailable = false;
+    const fakeD1: D1DatabaseLike = {
+      async exec() {
+        return { count: 1 };
+      },
+      prepare(query: string): D1PreparedStatementLike {
+        let bound: unknown[] = [];
+        const stmt: D1PreparedStatementLike = {
+          bind(...values: unknown[]) {
+            bound = values;
+            return stmt;
+          },
+          async first<T = Record<string, unknown>>() {
+            if (d1Unavailable) throw new Error('D1 temporarily unavailable');
+            if (/SELECT\s+value_json/i.test(query)) {
+              const raw = d1Rows.get(String(bound[0] ?? ''));
+              return (raw ? { value_json: raw } : null) as T | null;
+            }
+            return null;
+          },
+          async run() {
+            if (/INSERT\s+INTO\s+runtime_config/i.test(query)) {
+              d1Rows.set(String(bound[0]), String(bound[1]));
+            }
+            return { success: true };
+          },
+        };
+        return stmt;
+      },
+    };
+
+    let snapshotAttempts = 0;
+    const mockDoNamespace = {
+      idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
+      get: () =>
+        ({
+          fetch: async (urlOrReq: string | Request, init?: RequestInit) => {
+            const reqUrl = typeof urlOrReq === 'string' ? urlOrReq : urlOrReq.url;
+            const pathname = new URL(reqUrl).pathname;
+            const method = init?.method ?? (typeof urlOrReq === 'string' ? 'GET' : urlOrReq.method);
+            if (method === 'PUT' && pathname === '/runtime-config-snapshot') {
+              snapshotAttempts++;
+              if (snapshotAttempts === 1) {
+                return new Response('transient mirror failure', { status: 500 });
+              }
+              const body = JSON.parse(String(init?.body ?? '{}'));
+              const saved = doStore.replaceSnapshotSync(body);
+              return Response.json({ ok: true, config: saved });
+            }
+            if (method === 'GET' && pathname === '/runtime-config') {
+              return Response.json({ config: doStore.getSync() });
+            }
+            return Response.json({ ok: true });
+          },
+        }) as unknown as DurableObjectStub,
+    } as unknown as DurableObjectNamespace;
+
+    const env: Env = { DEFAULT_GROUP_ID: 'main', CONFIG_DB: fakeD1, GROUP_QUEUE_DO: mockDoNamespace };
+    await saveRuntimeConfig(env, {
+      mysql_host: 'd1-synced.db.local',
+      mysql_port: 3308,
+      mysql_user: 'admin',
+      mysql_password: 'secret-pw',
+      mysql_database: 'graphiti',
+      openai_api_key: 'sk-mirror-test',
+    });
+    expect(snapshotAttempts).toBe(2); // Retried once and succeeded on full snapshot endpoint
+
+    d1Unavailable = true;
+    const fallbackRead = await readRuntimeConfig(env);
+    expect(fallbackRead.configStoreBackend).toBe('durable_object');
+    expect(fallbackRead.stored.mysql_host).toBe('d1-synced.db.local');
+    expect(fallbackRead.stored.openai_api_key).toBe('sk-mirror-test');
+  });
+
+  it('preserves clear flags over trailing defaults, supports legacy MCP compat & >200 learning delete, and auto-probes Workers AI reindex without double-billing', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const store = new InMemoryRuntimeConfigStore();
+    const aiUsage = { utc_date: new Date().toISOString().slice(0, 10), calls: 0, input_tokens: 0, neurons_used: 0, updated_at: null as string | null };
+    let aiRunCalls = 0;
+
+    const mockDoNamespace = {
+      idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
+      get: (idObj: unknown) => {
+        const name = (idObj as { name?: string })?.name ?? '';
+        return {
+          fetch: async (urlOrReq: string | Request, init?: RequestInit) => {
+            const reqUrl = typeof urlOrReq === 'string' ? urlOrReq : urlOrReq.url;
+            const pathname = new URL(reqUrl).pathname;
+            if (pathname === '/ai-usage' && (init?.method ?? 'GET') === 'POST') {
+              const delta = JSON.parse(String(init?.body ?? '{}')) as {
+                utc_date: string;
+                calls: number;
+                input_tokens: number;
+                neurons_used: number;
+              };
+              aiUsage.utc_date = delta.utc_date;
+              aiUsage.calls += delta.calls;
+              aiUsage.input_tokens += delta.input_tokens;
+              aiUsage.neurons_used += delta.neurons_used;
+              aiUsage.updated_at = new Date().toISOString();
+              return Response.json({ ok: true, usage: aiUsage });
+            }
+            if (pathname === '/ai-usage') {
+              return Response.json({ usage: aiUsage });
+            }
+            if (pathname === '/state' && name === 'compat-g') {
+              return Response.json({
+                runningJobId: 'live-job-99',
+                queuedCount: 2,
+                items: [{ job_id: 'live-job-99', group_id: 'compat-g', status: 'running', workflow_instance_id: 'wf-live', created_at: new Date().toISOString() }],
+              });
+            }
+            return Response.json({});
+          },
+        } as unknown as DurableObjectStub;
+      },
+    } as unknown as DurableObjectNamespace;
+
+    // App 1 (no embedder override so WorkersAIEmbedder runs for real against env.AI)
+    const app = createApp({ driver, llmClient: new MockLLM(), configStore: store });
+    let failCommunityWorkflowOnce = false;
+    const env: Env = {
+      DEFAULT_GROUP_ID: 'main',
+      OPENAI_API_KEY: 'env-openai-key',
+      EMBEDDER_PROVIDER: 'workers_ai',
+      EMBEDDING_MODEL: '@cf/baai/bge-m3',
+      EMBEDDING_DIM: '1536',
+      AI: {
+        run: async (_model: string, input: unknown) => {
+          aiRunCalls++;
+          const texts = ((input as { text?: string[] })?.text ?? []);
+          return { data: texts.map(() => new Array(1024).fill(0.25)) };
+        },
+      },
+      GROUP_QUEUE_DO: mockDoNamespace,
+      COMMUNITY_WORKFLOW: {
+        create: async (opts) => {
+          if (failCommunityWorkflowOnce) {
+            failCommunityWorkflowOnce = false;
+            throw new Error('workflow dispatch unavailable sk-leak-test');
+          }
+          return {
+            id: `wf-comm-${opts?.id ?? 'x'}`,
+            status: async () => ({ status: 'queued' }),
+          };
+        },
+        get: async (id: string) => ({
+          id,
+          status: async () => ({ status: 'queued' }),
+        }),
+      },
+    };
+
+    // 1. clear_mysql_config with trailing mysql_port: 3306, mysql_ssl: false + key source fields + selective key clears
+    const put1 = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mysql_host: 'db.local',
+          mysql_port: 3307,
+          mysql_database: 'app',
+          mysql_user: 'root',
+          mysql_password: 'pw',
+          embedding_api_key: 'sk-emb-console',
+        }),
+      }),
+      env,
+    );
+    const cfg1 = (await put1.json()) as {
+      config: { openai_api_key_source: string; embedding_api_key_source: string; has_mysql_password: boolean };
+    };
+    expect(cfg1.config.openai_api_key_source).toBe('env');
+    expect(cfg1.config.embedding_api_key_source).toBe('console');
+    expect(cfg1.config.has_mysql_password).toBe(true);
+
+    const put2 = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clear_mysql_config: true,
+          mysql_port: 3306,
+          mysql_ssl: false,
+          clear_embedding_api_key: true,
+        }),
+      }),
+      env,
+    );
+    const cfg2 = (await put2.json()) as {
+      config: {
+        mysql_host: string;
+        mysql_port: number;
+        mysql_user: string;
+        has_mysql_password: boolean;
+        has_embedding_api_key: boolean;
+        embedding_api_key_source: string;
+      };
+    };
+    expect(cfg2.config.mysql_host).toBe('');
+    expect(cfg2.config.mysql_user).toBe('');
+    expect(cfg2.config.has_mysql_password).toBe(false);
+    expect(cfg2.config.has_embedding_api_key).toBe(false);
+    expect(cfg2.config.embedding_api_key_source).toBe('none');
+
+    // 2. Auto-probe 1024-dim Workers AI model despite stale EMBEDDING_DIM=1536, with exact 1x billing
+    await driver.saveEntityNode({
+      uuid: 'wai-n1',
+      group_id: 'wai-g',
+      name: 'NodeWaiOne',
+      labels: ['Entity'],
+      summary: 'Old 1536d node',
+      attributes: {},
+      name_embedding: new Array(1536).fill(0.1),
+      created_at: new Date(),
+    });
+    await driver.saveEntityNode({
+      uuid: 'wai-n2',
+      group_id: 'wai-g',
+      name: 'NodeWaiTwo',
+      labels: ['Entity'],
+      summary: 'Old 1536d node 2',
+      attributes: {},
+      name_embedding: new Array(1536).fill(0.1),
+      created_at: new Date(),
+    });
+
+    const reindexRes = await app.fetch(
+      new Request('http://localhost/api/vectors/reindex', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_ids: ['wai-g'], batch_size: 20 }),
+      }),
+      env,
+    );
+    expect(reindexRes.status).toBe(200);
+    const reindexData = (await reindexRes.json()) as {
+      expected_dim: number;
+      updated_count: number;
+      remaining_mismatched: number;
+    };
+    expect(reindexData.expected_dim).toBe(1024);
+    expect(reindexData.updated_count).toBe(2);
+    expect(reindexData.remaining_mismatched).toBe(0);
+    // Exactly 2 calls: 1 dim probe + 1 createBatch (NOT doubled by duplicate recordWorkersAiUsage!)
+    expect(aiRunCalls).toBe(2);
+    expect(aiUsage.calls).toBe(2);
+
+    // 3. POST /api/search with group_ids: '__all__' expands listGroupIds()
+    await driver.saveEntityNode({
+      uuid: 'cross-n1',
+      group_id: 'alpha-g',
+      name: 'AlphaBeacon',
+      labels: ['Entity'],
+      summary: 'Alpha group beacon entity',
+      attributes: {},
+      name_embedding: new Array(1024).fill(0.25),
+      created_at: new Date(),
+    });
+    const allSearchRes = await app.fetch(
+      new Request('http://localhost/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'AlphaBeacon', group_ids: '__all__', limit: 10 }),
+      }),
+      env,
+    );
+    expect(allSearchRes.status).toBe(200);
+    const allSearchJson = (await allSearchRes.json()) as { nodes: Array<{ name: string }> };
+    expect(allSearchJson.nodes.some((n) => n.name === 'AlphaBeacon')).toBe(true);
+
+    // 4. Backward-compatible MCP calls + async build_communities failure rollback + live get_ingestion_job + >200 delete isolation
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await callMcpJsonRpc(app, env, {
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const result = res.json.result as { isError?: boolean; content: Array<{ text: string }> } | undefined;
+      return { result, error: res.json.error };
+    };
+
+    // add_memory accepts legacy capitalized source & empty group_id falling back to defaultGroupId
+    const legacyAdd = await callTool('add_memory', {
+      name: 'LegacyCompat',
+      episode_body: 'Zeus oversees Olympus.',
+      source: 'Text',
+      group_id: '',
+    });
+    expect(legacyAdd.error).toBeUndefined();
+    expect(legacyAdd.result?.isError).not.toBe(true);
+    const legacyEpisodes = await driver.getEpisodicNodesByGroupIds(['main'], 20);
+    const legacyEp = legacyEpisodes.find((e) => e.name === 'LegacyCompat');
+    expect(legacyEp?.source).toBe('text');
+
+    // add_triplet sets labels, temporal bounds, and expired_at === null
+    const tripRes = await callTool('add_triplet', {
+      source_node_name: 'Apollo',
+      target_node_name: 'Delphi',
+      edge_name: 'PATRON_OF',
+      fact: 'Apollo is patron of Delphi',
+      source_labels: ['Deity'],
+      target_labels: ['Sanctuary'],
+      valid_at: '2026-01-01T00:00:00Z',
+      invalid_at: '2026-12-31T00:00:00Z',
+      group_id: 'compat-g',
+    });
+    const tripJson = JSON.parse(tripRes.result!.content[0]!.text) as {
+      edges: Array<{ uuid: string; expired_at: string | null }>;
+    };
+    const storedTripEdge = await driver.getEntityEdgeByUuid(tripJson.edges[0]!.uuid, 'compat-g');
+    expect(storedTripEdge?.expired_at).toBeNull();
+
+    // build_communities({ async: true }) marks job failed if workflow create throws
+    failCommunityWorkflowOnce = true;
+    const failedComm = await callTool('build_communities', { group_ids: ['compat-g'], async: true });
+    expect(failedComm.result?.isError).toBe(true);
+    expect(failedComm.result?.content[0]?.text).not.toContain('sk-leak-test');
+    const failedJobs = await driver.listIngestionJobs('compat-g', 10);
+    expect(failedJobs.some((j) => j.job_type === 'communities' && j.status === 'failed')).toBe(true);
+
+    // get_ingestion_job attaches live DO queue_state
+    await driver.createIngestionJob({
+      job_id: 'live-job-99',
+      group_id: 'compat-g',
+      job_type: 'episode',
+      status: 'running',
+      workflow_instance_id: 'wf-live',
+      payload: {},
+      result: null,
+      error_message: null,
+      created_at: new Date(),
+      started_at: new Date(),
+      completed_at: null,
+    });
+    const liveJobRes = await callTool('get_ingestion_job', { job_id: 'live-job-99' });
+    const liveJobJson = JSON.parse(liveJobRes.result!.content[0]!.text) as {
+      queue_state: { runningJobId: string } | null;
+    };
+    expect(liveJobJson.queue_state?.runningJobId).toBe('live-job-99');
+
+    // >200 learning records delete + strict group_id isolation
+    for (let i = 1; i <= 205; i++) {
+      await driver.upsertPitfall({
+        group_id: 'scale-g',
+        slug: `pit-${String(i).padStart(3, '0')}`,
+        title: `Scale Pitfall ${i}`,
+        symptom: 'S',
+        root_cause: 'R',
+        anti_pattern: 'A',
+        correct_pattern: 'C',
+      });
+    }
+    const crossGroupDel = await callTool('delete_learning_record', {
+      kind: 'pitfall',
+      group_id: 'wrong-g',
+      slug_or_session_id: 'pit-001',
+    });
+    expect(crossGroupDel.result?.isError).toBe(true);
+
+    const oldestDel = await callTool('delete_learning_record', {
+      kind: 'pitfall',
+      group_id: 'scale-g',
+      slug_or_session_id: 'PIT-001',
+    });
+    expect(oldestDel.result?.isError).not.toBe(true);
+    expect(await driver.listPitfalls(['scale-g'], 'all', 300)).toHaveLength(204);
+
+    // 5. POST /api/communities/build validates request body via Zod (returns 400 instead of 500 TypeError)
+    const invalidCommBuild = await app.fetch(
+      new Request('http://localhost/api/communities/build', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_ids: 12345 }),
+      }),
+      env,
+    );
+    expect(invalidCommBuild.status).toBe(400);
+
+    // 6. get_status redacts secrets on ping exception, and DO /enqueue failure redacts DB credentials
+    const leakingPingDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    leakingPingDriver.ping = async () => {
+      throw new Error('Access denied for mysql://root:supersecret123@db.internal:3306/prod');
+    };
+    const leakApp = createApp({ driver: leakingPingDriver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
+    const leakStatusRes = await callMcpJsonRpc(leakApp, env, {
+      jsonrpc: '2.0',
+      id: 7001,
+      method: 'tools/call',
+      params: { name: 'get_status', arguments: {} },
+    });
+    const statusText = (leakStatusRes.json.result as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(statusText).toContain('"status": "error"');
+    expect(statusText).not.toContain('supersecret123');
+    expect(statusText).toContain('****');
+
+    const failEnqueueDo = {
+      idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
+      get: () =>
+        ({
+          fetch: async () =>
+            new Response('enqueue failure mysql://admin:pw_secret_99@h:3306/db', { status: 500 }),
+        }) as unknown as DurableObjectStub,
+    } as unknown as DurableObjectNamespace;
+    const failEnqueueEnv: Env = {
+      DEFAULT_GROUP_ID: 'do-err-g',
+      GROUP_QUEUE_DO: failEnqueueDo,
+      EPISODE_WORKFLOW: {
+        create: async () => ({ id: 'wf-unused', status: async () => ({ status: 'queued' }) }),
+        get: async (id: string) => ({ id, status: async () => ({ status: 'queued' }) }),
+      },
+    };
+    const doErrApp = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
+    const doErrRes = await callMcpJsonRpc(doErrApp, failEnqueueEnv, {
+      jsonrpc: '2.0',
+      id: 7002,
+      method: 'tools/call',
+      params: {
+        name: 'add_memory',
+        arguments: { name: 'DoErr', episode_body: 'Test DO redaction', group_id: 'do-err-g' },
+      },
+    });
+    const doErrText = (doErrRes.json.result as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(doErrText).not.toContain('pw_secret_99');
+    const errJobs = await driver.listIngestionJobs('do-err-g', 5);
+    expect(errJobs[0]?.status).toBe('failed');
+    expect(errJobs[0]?.error_message).not.toContain('pw_secret_99');
+
+    // 7. Fallback rate-limit map preserves __global_passcode__ under 500+ distributed flood keys
+    const noDoEnv: Env = { DEFAULT_GROUP_ID: 'main' };
+    try {
+      for (let i = 0; i < 25; i++) {
+        await recordPasscodeFailure(noDoEnv, '__global_passcode__', undefined, 25);
+      }
+      for (let i = 0; i < 505; i++) {
+        await recordPasscodeFailure(noDoEnv, `flood-ip-${i}`, undefined, 5);
+      }
+      const globalCheck = await checkPasscodeRateLimit(noDoEnv, '__global_passcode__', undefined, 25);
+      expect(globalCheck.allowed).toBe(false);
+      expect(globalCheck.remainingAttempts).toBe(0);
+    } finally {
+      await clearPasscodeRateLimit(noDoEnv, '__global_passcode__');
+    }
   });
 });

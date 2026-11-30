@@ -92,6 +92,35 @@ export const RuntimeConfigPatchSchema = z.object({
 
 export type RuntimeConfigPatch = z.infer<typeof RuntimeConfigPatchSchema>;
 
+export const StoredRuntimeConfigSnapshotSchema = z.object({
+  mysql_host: z.string().max(255).optional(),
+  mysql_port: z.number().int().min(1).max(65535).optional(),
+  mysql_user: z.string().max(128).optional(),
+  mysql_password: z.string().max(512).optional(),
+  mysql_database: z.string().max(128).optional(),
+  mysql_ssl: z.boolean().optional(),
+  openai_base_url: z.string().max(512).optional(),
+  openai_api_key: z.string().max(512).optional(),
+  llm_model: z.string().max(128).optional(),
+  llm_small_model: z.string().max(128).optional(),
+  llm_temperature: z.string().max(16).optional(),
+  embedder_provider: z.enum(['openai', 'workers_ai']).optional(),
+  embedding_base_url: z.string().max(512).optional(),
+  embedding_api_key: z.string().max(512).optional(),
+  embedding_model: z.string().max(128).optional(),
+  embedding_dim: z.number().int().min(1).max(8192).optional(),
+  reranker_model: z.string().max(128).optional(),
+  default_group_id: z.string().max(128).optional(),
+  max_vector_scan_rows: z.number().int().min(100).max(100000).optional(),
+  api_auth_token: z.string().max(512).optional(),
+  console_passcode_hash: z.string().max(256).optional(),
+  console_passcode_salt: z.string().max(128).optional(),
+  console_passcode_secret: z.string().max(256).optional(),
+  console_passcode_remember_days: z.number().int().optional(),
+  console_passcode_updated_at: z.string().max(64).optional(),
+  updated_at: z.string().max(64).optional(),
+});
+
 /**
  * Internal-only patch schema used when persisting derived console passcode
  * hashes/salts/HMAC secrets into the Durable Object store. Never accepted
@@ -233,6 +262,8 @@ export function mergeStoredConfig(
 ): StoredRuntimeConfig {
   const next: StoredRuntimeConfig = { ...current };
 
+  const clearingMysqlOnly =
+    Boolean(patch.clear_mysql_config) && !patch.mysql_uri?.trim() && !patch.mysql_host?.trim();
   if (patch.clear_mysql_config) {
     delete next.mysql_host;
     delete next.mysql_port;
@@ -242,38 +273,40 @@ export function mergeStoredConfig(
     delete next.mysql_ssl;
   }
 
-  if (patch.mysql_uri && patch.mysql_uri.trim().length > 0) {
-    const parsed = parseMysqlUri(patch.mysql_uri);
-    next.mysql_host = parsed.host;
-    next.mysql_port = parsed.port;
-    if (parsed.user) next.mysql_user = parsed.user;
-    if (parsed.password) next.mysql_password = parsed.password;
-    if (parsed.database) next.mysql_database = parsed.database;
-    next.mysql_ssl = parsed.ssl;
-  }
+  if (!clearingMysqlOnly) {
+    if (patch.mysql_uri && patch.mysql_uri.trim().length > 0) {
+      const parsed = parseMysqlUri(patch.mysql_uri);
+      next.mysql_host = parsed.host;
+      next.mysql_port = parsed.port;
+      if (parsed.user) next.mysql_user = parsed.user;
+      if (parsed.password) next.mysql_password = parsed.password;
+      if (parsed.database) next.mysql_database = parsed.database;
+      next.mysql_ssl = parsed.ssl;
+    }
 
-  if (patch.mysql_host !== undefined) {
-    const v = patch.mysql_host.trim();
-    if (v) next.mysql_host = v;
-    else delete next.mysql_host;
+    if (patch.mysql_host !== undefined) {
+      const v = patch.mysql_host.trim();
+      if (v) next.mysql_host = v;
+      else delete next.mysql_host;
+    }
+    if (patch.mysql_port !== undefined) next.mysql_port = patch.mysql_port;
+    if (patch.mysql_user !== undefined) {
+      const v = patch.mysql_user.trim();
+      if (v) next.mysql_user = v;
+      else delete next.mysql_user;
+    }
+    if (patch.clear_mysql_password) {
+      delete next.mysql_password;
+    } else if (patch.mysql_password !== undefined && patch.mysql_password.length > 0) {
+      next.mysql_password = patch.mysql_password;
+    }
+    if (patch.mysql_database !== undefined) {
+      const v = patch.mysql_database.trim();
+      if (v) next.mysql_database = v;
+      else delete next.mysql_database;
+    }
+    if (patch.mysql_ssl !== undefined) next.mysql_ssl = patch.mysql_ssl;
   }
-  if (patch.mysql_port !== undefined) next.mysql_port = patch.mysql_port;
-  if (patch.mysql_user !== undefined) {
-    const v = patch.mysql_user.trim();
-    if (v) next.mysql_user = v;
-    else delete next.mysql_user;
-  }
-  if (patch.clear_mysql_password) {
-    delete next.mysql_password;
-  } else if (patch.mysql_password !== undefined && patch.mysql_password.length > 0) {
-    next.mysql_password = patch.mysql_password;
-  }
-  if (patch.mysql_database !== undefined) {
-    const v = patch.mysql_database.trim();
-    if (v) next.mysql_database = v;
-    else delete next.mysql_database;
-  }
-  if (patch.mysql_ssl !== undefined) next.mysql_ssl = patch.mysql_ssl;
 
   if (patch.openai_base_url !== undefined) {
     const v = patch.openai_base_url.trim();
@@ -418,9 +451,92 @@ export const AiUsageDeltaSchema = z.object({
   neurons_used: z.number().min(0).max(1_000_000),
 });
 
+export const PASSCODE_MAX_ATTEMPTS = 5;
+export const PASSCODE_WINDOW_MS = 15 * 60_000;
+export const PASSCODE_LOCK_MS = 5 * 60_000;
+
+export interface PasscodeRateLimitStatus {
+  allowed: boolean;
+  remainingAttempts: number;
+  retryAfterSeconds: number;
+}
+
+export const PasscodeRateLimitRequestSchema = z.object({
+  action: z.enum(['check', 'fail', 'reset']),
+  key: z.string().min(1).max(256),
+  maxAttempts: z.number().int().min(1).max(200).optional(),
+});
+
+interface RateLimitRowState {
+  failures: number;
+  window_started_at: number;
+  locked_until: number;
+}
+
+function stepRateLimitState(
+  prev: RateLimitRowState | null,
+  action: 'check' | 'fail' | 'reset',
+  nowMs: number,
+  maxAttempts: number = PASSCODE_MAX_ATTEMPTS,
+): { next: RateLimitRowState | null; status: PasscodeRateLimitStatus } {
+  if (action === 'reset') {
+    return {
+      next: null,
+      status: { allowed: true, remainingAttempts: maxAttempts, retryAfterSeconds: 0 },
+    };
+  }
+
+  let current = prev;
+  if (current && current.locked_until > nowMs) {
+    return {
+      next: current,
+      status: {
+        allowed: false,
+        remainingAttempts: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil((current.locked_until - nowMs) / 1000)),
+      },
+    };
+  }
+
+  if (current && (current.locked_until > 0 || nowMs - current.window_started_at > PASSCODE_WINDOW_MS)) {
+    current = null;
+  }
+
+  if (action === 'check') {
+    const failures = current?.failures ?? 0;
+    return {
+      next: current,
+      status: {
+        allowed: true,
+        remainingAttempts: Math.max(0, maxAttempts - failures),
+        retryAfterSeconds: 0,
+      },
+    };
+  }
+
+  const nextFailures = (current?.failures ?? 0) + 1;
+  const windowStartedAt = current?.window_started_at ?? nowMs;
+  const lockedUntil = nextFailures >= maxAttempts ? nowMs + PASSCODE_LOCK_MS : 0;
+  const next: RateLimitRowState = {
+    failures: nextFailures,
+    window_started_at: windowStartedAt,
+    locked_until: lockedUntil,
+  };
+  const allowed = lockedUntil === 0;
+  return {
+    next,
+    status: {
+      allowed,
+      remainingAttempts: Math.max(0, maxAttempts - nextFailures),
+      retryAfterSeconds: allowed ? 0 : Math.ceil(PASSCODE_LOCK_MS / 1000),
+    },
+  };
+}
+
 export interface RuntimeConfigStore {
   get(): Promise<StoredRuntimeConfig>;
   save(patch: RuntimeConfigPatch): Promise<StoredRuntimeConfig>;
+  replaceSnapshot?(snapshot: StoredRuntimeConfig): Promise<StoredRuntimeConfig>;
   savePasscode?(patch: PasscodeConfigPatch): Promise<StoredRuntimeConfig>;
   getAiUsage?(utcDate: string): Promise<WorkersAiDailyUsageRecord>;
   recordAiUsage?(delta: {
@@ -429,6 +545,11 @@ export interface RuntimeConfigStore {
     input_tokens: number;
     neurons_used: number;
   }): Promise<WorkersAiDailyUsageRecord>;
+  handlePasscodeRateLimit?(
+    action: 'check' | 'fail' | 'reset',
+    key: string,
+    maxAttempts?: number,
+  ): Promise<PasscodeRateLimitStatus>;
 }
 
 /**
@@ -457,6 +578,14 @@ export class DurableObjectSqlConfigStore {
         input_tokens INTEGER NOT NULL DEFAULT 0,
         neurons_used REAL NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS passcode_rate_limits (
+        rate_key TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL DEFAULT 0,
+        window_started_at INTEGER NOT NULL,
+        locked_until INTEGER NOT NULL DEFAULT 0
       )
     `);
   }
@@ -489,6 +618,30 @@ export class DurableObjectSqlConfigStore {
       updatedAt,
     );
     return next;
+  }
+
+  replaceSnapshotSync(snapshot: StoredRuntimeConfig): StoredRuntimeConfig {
+    const current = this.getSync();
+    if (
+      current.updated_at &&
+      snapshot.updated_at &&
+      snapshot.updated_at < current.updated_at
+    ) {
+      return current;
+    }
+    const updatedAt = snapshot.updated_at ?? new Date().toISOString();
+    const persisted = { ...snapshot, updated_at: updatedAt };
+    this.sql.exec(
+      `INSERT INTO runtime_config (config_key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(config_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      SINGLETON_ROW_KEY,
+      JSON.stringify(persisted),
+      updatedAt,
+    );
+    return persisted;
   }
 
   savePasscodeSync(patch: PasscodeConfigPatch): StoredRuntimeConfig {
@@ -552,6 +705,49 @@ export class DurableObjectSqlConfigStore {
     );
     return this.getAiUsageSync(delta.utc_date);
   }
+
+  handlePasscodeRateLimitSync(
+    action: 'check' | 'fail' | 'reset',
+    key: string,
+    maxAttempts: number = PASSCODE_MAX_ATTEMPTS,
+    nowMs: number = Date.now(),
+  ): PasscodeRateLimitStatus {
+    const rows = this.sql
+      .exec(
+        `SELECT failures, window_started_at, locked_until FROM passcode_rate_limits WHERE rate_key = ?`,
+        key,
+      )
+      .toArray();
+    const row = rows[0];
+    const prev: RateLimitRowState | null = row
+      ? {
+          failures: Number(row.failures ?? 0),
+          window_started_at: Number(row.window_started_at ?? nowMs),
+          locked_until: Number(row.locked_until ?? 0),
+        }
+      : null;
+
+    const { next, status } = stepRateLimitState(prev, action, nowMs, maxAttempts);
+    if (!next) {
+      if (prev) {
+        this.sql.exec(`DELETE FROM passcode_rate_limits WHERE rate_key = ?`, key);
+      }
+    } else {
+      this.sql.exec(
+        `INSERT INTO passcode_rate_limits (rate_key, failures, window_started_at, locked_until)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(rate_key) DO UPDATE SET
+           failures = excluded.failures,
+           window_started_at = excluded.window_started_at,
+           locked_until = excluded.locked_until`,
+        key,
+        next.failures,
+        next.window_started_at,
+        next.locked_until,
+      );
+    }
+    return status;
+  }
 }
 
 /**
@@ -560,6 +756,7 @@ export class DurableObjectSqlConfigStore {
 export class InMemoryRuntimeConfigStore implements RuntimeConfigStore {
   private config: StoredRuntimeConfig = {};
   private aiUsage = new Map<string, WorkersAiDailyUsageRecord>();
+  private passcodeLimits = new Map<string, RateLimitRowState>();
 
   async get(): Promise<StoredRuntimeConfig> {
     return { ...this.config };
@@ -604,6 +801,103 @@ export class InMemoryRuntimeConfigStore implements RuntimeConfigStore {
     this.aiUsage.set(delta.utc_date, next);
     return next;
   }
+
+  async handlePasscodeRateLimit(
+    action: 'check' | 'fail' | 'reset',
+    key: string,
+    maxAttempts: number = PASSCODE_MAX_ATTEMPTS,
+    nowMs: number = Date.now(),
+  ): Promise<PasscodeRateLimitStatus> {
+    const prev = this.passcodeLimits.get(key) ?? null;
+    const { next, status } = stepRateLimitState(prev, action, nowMs, maxAttempts);
+    if (!next) {
+      this.passcodeLimits.delete(key);
+    } else {
+      this.passcodeLimits.set(key, next);
+    }
+    return status;
+  }
+}
+
+const fallbackPasscodeLimits = new Map<string, RateLimitRowState>();
+const MAX_FALLBACK_RATE_KEYS = 500;
+
+async function runPasscodeRateLimitAction(
+  env: Env,
+  action: 'check' | 'fail' | 'reset',
+  key: string,
+  maxAttempts: number = PASSCODE_MAX_ATTEMPTS,
+  overrideStore?: RuntimeConfigStore,
+): Promise<PasscodeRateLimitStatus> {
+  const safeKey = key.trim().slice(0, 256) || 'global';
+  if (overrideStore?.handlePasscodeRateLimit) {
+    return overrideStore.handlePasscodeRateLimit(action, safeKey, maxAttempts);
+  }
+
+  if (env.GROUP_QUEUE_DO) {
+    try {
+      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+      const res = await stub.fetch('https://runtime-config.internal/passcode-rate-limit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, key: safeKey, maxAttempts }),
+      });
+      if (res.ok) {
+        return (await res.json()) as PasscodeRateLimitStatus;
+      }
+    } catch (err) {
+      console.warn('[config-store] DO passcode rate-limit check failed, falling back:', err);
+    }
+  }
+
+  const nowMs = Date.now();
+  if (fallbackPasscodeLimits.size >= MAX_FALLBACK_RATE_KEYS) {
+    for (const [k, v] of fallbackPasscodeLimits.entries()) {
+      if (v.locked_until <= nowMs && nowMs - v.window_started_at > PASSCODE_WINDOW_MS) {
+        fallbackPasscodeLimits.delete(k);
+      }
+    }
+    // Enforce strict hard ceiling against distributed key flooding within a single active window
+    for (const k of fallbackPasscodeLimits.keys()) {
+      if (fallbackPasscodeLimits.size < MAX_FALLBACK_RATE_KEYS) break;
+      if (k === '__global_passcode__') continue;
+      fallbackPasscodeLimits.delete(k);
+    }
+  }
+  const prev = fallbackPasscodeLimits.get(safeKey) ?? null;
+  const { next, status } = stepRateLimitState(prev, action, nowMs, maxAttempts);
+  if (!next) {
+    fallbackPasscodeLimits.delete(safeKey);
+  } else {
+    fallbackPasscodeLimits.set(safeKey, next);
+  }
+  return status;
+}
+
+export async function checkPasscodeRateLimit(
+  env: Env,
+  key: string,
+  overrideStore?: RuntimeConfigStore,
+  maxAttempts?: number,
+): Promise<PasscodeRateLimitStatus> {
+  return runPasscodeRateLimitAction(env, 'check', key, maxAttempts ?? PASSCODE_MAX_ATTEMPTS, overrideStore);
+}
+
+export async function recordPasscodeFailure(
+  env: Env,
+  key: string,
+  overrideStore?: RuntimeConfigStore,
+  maxAttempts?: number,
+): Promise<PasscodeRateLimitStatus> {
+  return runPasscodeRateLimitAction(env, 'fail', key, maxAttempts ?? PASSCODE_MAX_ATTEMPTS, overrideStore);
+}
+
+export async function clearPasscodeRateLimit(
+  env: Env,
+  key: string,
+  overrideStore?: RuntimeConfigStore,
+): Promise<void> {
+  await runPasscodeRateLimitAction(env, 'reset', key, PASSCODE_MAX_ATTEMPTS, overrideStore);
 }
 
 export async function recordWorkersAiUsage(
@@ -705,6 +999,8 @@ export interface EffectiveEnvResolution {
   env: Env;
   stored: StoredRuntimeConfig;
   databaseSource: 'hyperdrive' | 'console' | 'env' | 'none';
+  openaiApiKeySource: 'env' | 'console' | 'none';
+  embeddingApiKeySource: 'env' | 'console' | 'none';
   apiAuthTokenSource: 'env' | 'console' | 'none';
   configStoreBackend: 'd1' | 'durable_object' | 'memory' | 'none';
   persistentStoreAvailable: boolean;
@@ -772,6 +1068,29 @@ async function readDoRuntimeConfig(
   }
 }
 
+async function syncDoSnapshotWithRetry(
+  env: Env,
+  snapshot: StoredRuntimeConfig,
+): Promise<void> {
+  if (!env.GROUP_QUEUE_DO) return;
+  const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await stub.fetch('https://runtime-config.internal/runtime-config-snapshot', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(snapshot),
+      });
+      if (res.ok) return;
+      lastErr = new Error(`DO mirror HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  console.warn('[config-store] Failed to sync full runtime config snapshot to DO mirror after retry:', lastErr);
+}
+
 export async function readRuntimeConfig(
   env: Env,
   overrideStore?: RuntimeConfigStore,
@@ -797,12 +1116,16 @@ export async function readRuntimeConfig(
       }
       const fromDo = await readDoRuntimeConfig(env);
       if (Object.keys(fromDo.stored).length > 0) {
-        await writeD1RuntimeConfig(env.CONFIG_DB, fromDo.stored).catch(() => {});
+        try {
+          await writeD1RuntimeConfig(env.CONFIG_DB, fromDo.stored);
+        } catch (err) {
+          console.warn('[config-store] Failed to migrate legacy DO config into D1:', err);
+        }
         return { stored: fromDo.stored, persistentStoreAvailable: true, configStoreBackend: 'd1' };
       }
       return { stored: {}, persistentStoreAvailable: true, configStoreBackend: 'd1' };
-    } catch {
-      // Fall back to DO SQLite if D1 is temporarily unreachable
+    } catch (err) {
+      console.warn('[config-store] D1 read failed, falling back to DO SQLite mirror:', err);
     }
   }
 
@@ -826,17 +1149,7 @@ export async function saveRuntimeConfig(
     const current = (await readD1RuntimeConfig(env.CONFIG_DB)) ?? (await readDoRuntimeConfig(env)).stored;
     const next = mergeStoredConfig(current, patch);
     await writeD1RuntimeConfig(env.CONFIG_DB, next);
-    // Keep DO mirror in sync when available so workflow workers stay consistent
-    if (env.GROUP_QUEUE_DO) {
-      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
-      await stub
-        .fetch('https://runtime-config.internal/runtime-config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-        })
-        .catch(() => {});
-    }
+    await syncDoSnapshotWithRetry(env, next);
     return next;
   }
   if (!env.GROUP_QUEUE_DO) {
@@ -872,16 +1185,7 @@ export async function savePasscodeConfig(
     const current = (await readD1RuntimeConfig(env.CONFIG_DB)) ?? (await readDoRuntimeConfig(env)).stored;
     const next = mergeStoredPasscodeConfig(current, patch);
     await writeD1RuntimeConfig(env.CONFIG_DB, next);
-    if (env.GROUP_QUEUE_DO) {
-      const stub = env.GROUP_QUEUE_DO.get(env.GROUP_QUEUE_DO.idFromName(RUNTIME_CONFIG_DO_NAME));
-      await stub
-        .fetch('https://runtime-config.internal/passcode-config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-        })
-        .catch(() => {});
-    }
+    await syncDoSnapshotWithRetry(env, next);
     return next;
   }
   if (!env.GROUP_QUEUE_DO) {
@@ -935,6 +1239,11 @@ export function mergeRuntimeConfigWithEnv(
   }
 
   if (stored.openai_base_url) effective.OPENAI_BASE_URL = stored.openai_base_url;
+  const openaiApiKeySource: EffectiveEnvResolution['openaiApiKeySource'] = stored.openai_api_key?.trim()
+    ? 'console'
+    : baseEnv.OPENAI_API_KEY?.trim()
+      ? 'env'
+      : 'none';
   if (stored.openai_api_key) effective.OPENAI_API_KEY = stored.openai_api_key;
   if (stored.llm_model) effective.LLM_MODEL = stored.llm_model;
   if (stored.llm_small_model) effective.LLM_SMALL_MODEL = stored.llm_small_model;
@@ -942,6 +1251,12 @@ export function mergeRuntimeConfigWithEnv(
 
   if (stored.embedder_provider) effective.EMBEDDER_PROVIDER = stored.embedder_provider;
   if (stored.embedding_base_url) effective.EMBEDDING_BASE_URL = stored.embedding_base_url;
+  const embeddingApiKeySource: EffectiveEnvResolution['embeddingApiKeySource'] =
+    stored.embedding_api_key?.trim()
+      ? 'console'
+      : baseEnv.EMBEDDING_API_KEY?.trim()
+        ? 'env'
+        : 'none';
   if (stored.embedding_api_key) effective.EMBEDDING_API_KEY = stored.embedding_api_key;
   if (stored.embedding_model) effective.EMBEDDING_MODEL = stored.embedding_model;
   if (stored.embedding_dim !== undefined) effective.EMBEDDING_DIM = String(stored.embedding_dim);
@@ -965,6 +1280,8 @@ export function mergeRuntimeConfigWithEnv(
     env: effective,
     stored,
     databaseSource,
+    openaiApiKeySource,
+    embeddingApiKeySource,
     apiAuthTokenSource,
     configStoreBackend,
     persistentStoreAvailable,
@@ -996,6 +1313,7 @@ export interface PublicRuntimeConfigDTO {
 
   openai_base_url: string;
   has_openai_api_key: boolean;
+  openai_api_key_source: 'env' | 'console' | 'none';
   openai_api_key_hint: string | null;
   llm_model: string;
   llm_small_model: string;
@@ -1005,6 +1323,7 @@ export interface PublicRuntimeConfigDTO {
   workers_ai_bound: boolean;
   embedding_base_url: string;
   has_embedding_api_key: boolean;
+  embedding_api_key_source: 'env' | 'console' | 'none';
   embedding_api_key_hint: string | null;
   embedding_model: string;
   embedding_dim: number;
@@ -1060,6 +1379,7 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
 
     openai_base_url: res.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
     has_openai_api_key: Boolean(res.env.OPENAI_API_KEY?.trim()),
+    openai_api_key_source: res.openaiApiKeySource,
     openai_api_key_hint: maskSecretHint(res.env.OPENAI_API_KEY?.trim()),
     llm_model: res.env.LLM_MODEL ?? 'gpt-4.1-mini',
     llm_small_model: res.env.LLM_SMALL_MODEL ?? 'gpt-4.1-nano',
@@ -1069,6 +1389,7 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
     workers_ai_bound: Boolean(res.env.AI),
     embedding_base_url: res.env.EMBEDDING_BASE_URL ?? '',
     has_embedding_api_key: Boolean(res.env.EMBEDDING_API_KEY?.trim()),
+    embedding_api_key_source: res.embeddingApiKeySource,
     embedding_api_key_hint: maskSecretHint(res.env.EMBEDDING_API_KEY?.trim()),
     embedding_model: res.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
     embedding_dim: Number.parseInt(res.env.EMBEDDING_DIM ?? '1536', 10) || 1536,

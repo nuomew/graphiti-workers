@@ -88,6 +88,7 @@ export class OpenAICompatibleLLMClient implements LLMClient {
   private readonly baseUrl: string;
   private readonly temperature: number;
   private readonly maxRetries: number;
+  private readonly timeoutMs: number;
 
   constructor(config: OpenAICompatibleLLMConfig) {
     if (!config.apiKey) {
@@ -99,6 +100,7 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     this.smallModel = config.smallModel || this.model;
     this.temperature = config.temperature ?? 0.1;
     this.maxRetries = config.maxRetries ?? 2;
+    this.timeoutMs = config.timeoutMs ?? 45_000;
   }
 
   private async callChat(
@@ -127,6 +129,7 @@ export class OpenAICompatibleLLMClient implements LLMClient {
         Authorization: `Bearer ${this.apiKey}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
 
     const data = (await res.json().catch(() => ({}))) as ChatCompletionResponse;

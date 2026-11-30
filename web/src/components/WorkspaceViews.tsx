@@ -109,6 +109,11 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   onNotify,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteNode, setConfirmDeleteNode] = useState(false);
+
+  useEffect(() => {
+    setConfirmDeleteNode(false);
+  }, [selection]);
 
   const nodeLookup = useMemo(
     () => new Map((snapshot?.nodes ?? []).map((n) => [n.uuid, n])),
@@ -132,10 +137,27 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     }
   };
 
-  const handleDeleteEdge = async (uuid: string) => {
+  const handleDeleteNode = async (uuid: string, groupId?: string) => {
     setBusy(true);
     try {
-      const res = await api.deleteEdge(uuid, activeGroup);
+      const res = await api.deleteNode(uuid, groupId || activeGroup);
+      setConfirmDeleteNode(false);
+      onSelect(null);
+      onNotify('ok', res.message || '实体节点已删除', res);
+      await onMutated();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteEdge = async (uuid: string, groupId?: string) => {
+    setBusy(true);
+    try {
+      const targetGroup =
+        groupId || (selection?.kind === 'edge' ? selection.item.group_id : undefined) || activeGroup;
+      const res = await api.deleteEdge(uuid, targetGroup);
       onSelect(null);
       onNotify('ok', '事实边已删除', res);
       await onMutated();
@@ -146,10 +168,12 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
     }
   };
 
-  const handleSummarizeSaga = async (sagaName: string) => {
+  const handleSummarizeSaga = async (sagaName: string, groupId?: string) => {
     setBusy(true);
     try {
-      const res = await api.summarizeSaga(sagaName, activeGroup);
+      const targetGroup =
+        groupId || snapshot?.sagas.find((s) => s.name === sagaName)?.group_id || activeGroup;
+      const res = await api.summarizeSaga(sagaName, targetGroup);
       onNotify('ok', `故事线「${sagaName}」增量摘要已刷新`, res);
       await onMutated();
     } catch (err) {
@@ -162,11 +186,11 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
   return (
     <aside className="codex-drawer" aria-label="星核档案详情栏">
       <div className="codex-drawer-head">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
           <img src="/assets/schale-avatar.jpg?v=7" alt="" className="codex-mini-chibi" />
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div className="card-title">星核图鉴详情</div>
-            <div className="mono muted" style={{ fontSize: 11 }}>
+            <div className="mono muted" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>
               SECTOR · {activeGroup}
             </div>
           </div>
@@ -190,8 +214,10 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
         {selection?.kind === 'node' && (
           <>
             <div className="moe-subcard">
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-                <strong style={{ color: 'var(--text-strong)', fontSize: 16 }}>{selection.item.name}</strong>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <strong style={{ color: 'var(--text-strong)', fontSize: 16, minWidth: 0, overflowWrap: 'anywhere' }}>
+                  {selection.item.name}
+                </strong>
                 <span className="chip violet">{selection.item.labels.join(' · ')}</span>
               </div>
               <div className="mono muted" style={{ fontSize: 11 }}>
@@ -216,6 +242,35 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                   <Copy size={13} /> 复制 UUID
                 </button>
               </div>
+              {!confirmDeleteNode ? (
+                <button
+                  type="button"
+                  className="btn-danger btn-sm"
+                  disabled={busy}
+                  onClick={() => setConfirmDeleteNode(true)}
+                >
+                  <Trash2 size={13} /> 删除此实体节点
+                </button>
+              ) : (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-danger btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleDeleteNode(selection.item.uuid, selection.item.group_id)}
+                  >
+                    <Trash2 size={13} /> 确认删除节点与连边
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={() => setConfirmDeleteNode(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
               {Object.keys(selection.item.attributes).length > 0 && (
                 <pre className="code-box">{JSON.stringify(selection.item.attributes, null, 2)}</pre>
               )}
@@ -239,8 +294,9 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                       : edge.source_node_uuid;
                   const otherNode = nodeLookup.get(otherId);
                   return (
-                    <div
+                    <button
                       key={edge.uuid}
+                      type="button"
                       className="list-tile clickable"
                       onClick={() =>
                         otherNode
@@ -248,14 +304,14 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                           : onSelect({ kind: 'edge', item: edge })
                       }
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span className="chip sakura">{edge.name}</span>
                         <span style={{ fontSize: 11.5, color: 'var(--sky)', fontWeight: 700 }}>
                           {otherNode ? `跃迁 → ${otherNode.name.slice(0, 10)}` : '查看事实'}
                         </span>
                       </div>
                       <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>{edge.fact}</div>
-                    </div>
+                    </button>
                   );
                 })
               )}
@@ -265,7 +321,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 
         {selection?.kind === 'edge' && (
           <div className="moe-subcard">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="chip sakura">{selection.item.name}</span>
               <span
                 className={`chip ${
@@ -287,7 +343,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
               type="button"
               className="btn-danger btn-sm"
               disabled={busy}
-              onClick={() => void handleDeleteEdge(selection.item.uuid)}
+              onClick={() => void handleDeleteEdge(selection.item.uuid, selection.item.group_id)}
             >
               <Trash2 size={13} /> 删除该事实边
             </button>
@@ -296,8 +352,10 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 
         {selection?.kind === 'community' && (
           <div className="moe-subcard">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ color: 'var(--text-strong)', fontSize: 15 }}>{selection.item.name}</strong>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ color: 'var(--text-strong)', fontSize: 15, minWidth: 0, overflowWrap: 'anywhere' }}>
+                {selection.item.name}
+              </strong>
               <span className="chip sky">星云聚类</span>
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-primary)' }}>{selection.item.summary}</div>
@@ -313,13 +371,15 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
             </div>
             {snapshot!.sagas.map((saga) => (
               <div key={saga.uuid} className="list-tile">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ color: 'var(--text-strong)' }}>{saga.name}</strong>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>
+                    {saga.name}
+                  </strong>
                   <button
                     type="button"
                     className="btn-ghost btn-sm"
                     disabled={busy}
-                    onClick={() => void handleSummarizeSaga(saga.name)}
+                    onClick={() => void handleSummarizeSaga(saga.name, saga.group_id)}
                   >
                     刷新摘要
                   </button>
@@ -343,6 +403,7 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 interface SearchViewProps {
   status: StatusPayload | null;
   activeGroup: string;
+  selectedGroup?: string;
   initialQuery: string;
   initialCenterUuid: string;
   onHighlightSearch: (nodeIds: string[], edgeIds: string[]) => void;
@@ -353,6 +414,7 @@ interface SearchViewProps {
 export const SearchView: React.FC<SearchViewProps> = ({
   status,
   activeGroup,
+  selectedGroup,
   initialQuery,
   initialCenterUuid,
   onHighlightSearch,
@@ -361,20 +423,36 @@ export const SearchView: React.FC<SearchViewProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState(initialQuery);
+  const [searchScope, setSearchScope] = useState<'active' | 'all'>(
+    (selectedGroup ?? activeGroup) === '__all__' ? 'all' : 'active',
+  );
   const [recipe, setRecipe] = useState('COMBINED_HYBRID_SEARCH_RRF');
   const [centerNodeUuid, setCenterNodeUuid] = useState(initialCenterUuid);
   const [validAfter, setValidAfter] = useState('');
   const [validBefore, setValidBefore] = useState('');
   const [searchRes, setSearchRes] = useState<SearchResponseDTO | null>(null);
+  const queryInputId = useId();
+  const scopeSelectId = useId();
+  const recipeSelectId = useId();
+  const centerInputId = useId();
+  const validAfterId = useId();
+  const validBeforeId = useId();
+
+  useEffect(() => {
+    setSearchScope((selectedGroup ?? activeGroup) === '__all__' ? 'all' : 'active');
+    setSearchRes(null);
+    onHighlightSearch([], []);
+  }, [selectedGroup, activeGroup]);
 
   const runSearch = async (q: string) => {
     if (!q.trim()) return;
     setBusy(true);
     try {
+      const targetGroupIds = searchScope === 'all' ? '__all__' : [activeGroup];
       const res = await api.search({
         query: q.trim(),
         recipe,
-        group_ids: [activeGroup],
+        group_ids: targetGroupIds,
         limit: 16,
         center_node_uuid: centerNodeUuid.trim() || undefined,
         valid_at_after: validAfter.trim() || undefined,
@@ -417,11 +495,13 @@ export const SearchView: React.FC<SearchViewProps> = ({
             </span>
             <div>
               <h1 className="page-heading">混合语义检索</h1>
-              <p className="page-sub">BM25 全文 + 向量余弦 + 多跳 BFS 15 套重排检索</p>
+              <p className="page-sub">BM25 全文 + 向量余弦 + 多跳 BFS 16 套重排检索</p>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <span className="skew-tag azure">SECTOR · {activeGroup}</span>
+            <span className="skew-tag azure">
+              {searchScope === 'all' ? 'SECTOR · ALL' : `SECTOR · ${activeGroup}`}
+            </span>
             {searchRes && (
               <button
                 type="button"
@@ -439,73 +519,130 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
         <div className="schale-page-body split-left-panel">
           {/* Left Query & Recipe Filter Panel */}
-          <form
-            className="schale-card"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runSearch(query);
-            }}
-          >
-            <div className="field">
-              <label className="field-label">语义关键词 / 提问</label>
-              <div className="schale-inline-search">
-                <Search size={15} style={{ color: 'var(--azure)', flexShrink: 0 }} />
-                <input
-                  className="inline-search-input"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder={`在「${activeGroup}」中搜索...`}
-                  required
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label className="field-label">混合重排配方（15 套）</label>
-              <select className="select" value={recipe} onChange={(e) => setRecipe(e.target.value)}>
-                {(status?.recipes ?? ['COMBINED_HYBRID_SEARCH_RRF']).map((r) => (
-                  <option key={r} value={r}>
-                    {RECIPE_LABELS[r] ?? r}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field">
-              <label className="field-label">中心星核 UUID（可选）</label>
-              <input
-                className="input mono"
-                value={centerNodeUuid}
-                onChange={(e) => setCenterNodeUuid(e.target.value)}
-                placeholder="用于按图距离重排"
-              />
-            </div>
-
-            <div className="grid-2">
+          <search>
+            <form
+              className="schale-card"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runSearch(query);
+              }}
+            >
               <div className="field">
-                <label className="field-label">生效时间起</label>
-                <input
-                  className="input mono"
-                  value={validAfter}
-                  onChange={(e) => setValidAfter(e.target.value)}
-                  placeholder="2025-01-01"
-                />
+                <label className="field-label" htmlFor={queryInputId}>
+                  语义关键词 / 提问
+                </label>
+                <div className="schale-inline-search">
+                  <Search size={15} style={{ color: 'var(--azure)', flexShrink: 0 }} aria-hidden="true" />
+                  <input
+                    id={queryInputId}
+                    name="query"
+                    type="search"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="inline-search-input"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={
+                      searchScope === 'all' ? '在全部分区中搜索...' : `在「${activeGroup}」中搜索...`
+                    }
+                    required
+                  />
+                </div>
               </div>
-              <div className="field">
-                <label className="field-label">生效时间止</label>
-                <input
-                  className="input mono"
-                  value={validBefore}
-                  onChange={(e) => setValidBefore(e.target.value)}
-                  placeholder="2026-12-31"
-                />
-              </div>
-            </div>
 
-            <button type="submit" className="btn-primary" style={{ width: '100%' }} disabled={busy}>
-              {busy ? '魔镜感应中...' : '开始灵犀检索'} <ArrowRight size={14} />
-            </button>
-          </form>
+              <div className="field">
+                <label className="field-label" htmlFor={scopeSelectId}>
+                  检索分区范围
+                </label>
+                <select
+                  id={scopeSelectId}
+                  name="search_scope"
+                  className="select"
+                  value={searchScope}
+                  onChange={(e) => setSearchScope(e.target.value as 'active' | 'all')}
+                >
+                  <option value="active">当前分区（{activeGroup}）</option>
+                  <option value="all">全部已知分区（跨分区检索）</option>
+                </select>
+              </div>
+
+              <div className="field">
+                <label className="field-label" htmlFor={recipeSelectId}>
+                  混合重排配方（16 套）
+                </label>
+                <select
+                  id={recipeSelectId}
+                  name="recipe"
+                  className="select"
+                  value={recipe}
+                  onChange={(e) => setRecipe(e.target.value)}
+                >
+                  {(status?.recipes ?? ['COMBINED_HYBRID_SEARCH_RRF']).map((r) => (
+                    <option key={r} value={r}>
+                      {RECIPE_LABELS[r] ?? r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
+                <label className="field-label" htmlFor={centerInputId}>
+                  中心星核 UUID（可选）
+                </label>
+                <input
+                  id={centerInputId}
+                  name="center_node_uuid"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  className="input mono"
+                  value={centerNodeUuid}
+                  onChange={(e) => setCenterNodeUuid(e.target.value)}
+                  placeholder="用于按图距离重排"
+                />
+              </div>
+
+              <div className="grid-2">
+                <div className="field">
+                  <label className="field-label" htmlFor={validAfterId}>
+                    生效时间起
+                  </label>
+                  <input
+                    id={validAfterId}
+                    name="valid_at_after"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="input mono"
+                    value={validAfter}
+                    onChange={(e) => setValidAfter(e.target.value)}
+                    placeholder="2025-01-01"
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor={validBeforeId}>
+                    生效时间止
+                  </label>
+                  <input
+                    id={validBeforeId}
+                    name="valid_at_before"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="input mono"
+                    value={validBefore}
+                    onChange={(e) => setValidBefore(e.target.value)}
+                    placeholder="2026-12-31"
+                  />
+                </div>
+              </div>
+
+              <button type="submit" className="btn-primary" style={{ width: '100%' }} disabled={busy}>
+                {busy ? '魔镜感应中...' : '开始灵犀检索'} <ArrowRight size={14} />
+              </button>
+            </form>
+          </search>
 
           {/* Right Result Stream */}
           <div className="window-main-pane">
@@ -520,19 +657,20 @@ export const SearchView: React.FC<SearchViewProps> = ({
                     <div className="empty-box">未命中事实关系。</div>
                   ) : (
                     searchRes.facts.map((f) => (
-                      <div
+                      <button
                         key={f.uuid}
+                        type="button"
                         className="list-tile clickable"
                         onClick={() => onJumpToSelection({ kind: 'edge', item: f })}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
                           <span className="chip sakura">{f.name}</span>
                           <span className="mono muted" style={{ fontSize: 11 }}>
                             score {f.score !== null && f.score !== undefined ? f.score.toFixed(3) : '-'}
                           </span>
                         </div>
                         <div style={{ color: 'var(--text-strong)', fontSize: 13 }}>{f.fact}</div>
-                      </div>
+                      </button>
                     ))
                   )}
                 </div>
@@ -546,19 +684,22 @@ export const SearchView: React.FC<SearchViewProps> = ({
                     <div className="empty-box">未命中实体节点。</div>
                   ) : (
                     searchRes.nodes.map((n) => (
-                      <div
+                      <button
                         key={n.uuid}
+                        type="button"
                         className="list-tile clickable"
                         onClick={() => onJumpToSelection({ kind: 'node', item: n })}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-                          <strong style={{ color: 'var(--text-strong)' }}>{n.name}</strong>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>
+                            {n.name}
+                          </strong>
                           <span className="chip sky">{n.labels.join(', ')}</span>
                         </div>
                         <div className="muted" style={{ fontSize: 12.5 }}>
                           {n.summary || '暂无实体摘要'}
                         </div>
-                      </div>
+                      </button>
                     ))
                   )}
                 </div>
@@ -585,13 +726,20 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
 interface IngestViewProps {
   activeGroup: string;
+  workflowsEnabled?: boolean;
   onMutated: () => Promise<void>;
   onNotify: NotifyFn;
 }
 
-export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, onNotify }) => {
+export const IngestView: React.FC<IngestViewProps> = ({
+  activeGroup,
+  workflowsEnabled = false,
+  onMutated,
+  onNotify,
+}) => {
   const [mode, setMode] = useState<'episode' | 'triplet' | 'queue'>('episode');
   const [busy, setBusy] = useState(false);
+  const [confirmResetQueue, setConfirmResetQueue] = useState(false);
 
   const [epName, setEpName] = useState('');
   const [epSource, setEpSource] = useState<'text' | 'message' | 'json'>('text');
@@ -608,6 +756,7 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
 
   const [jobs, setJobs] = useState<JobDTO[]>([]);
   const [doQueueState, setDoQueueState] = useState<unknown>(null);
+  const ingestId = useId();
 
   const loadJobs = async () => {
     setBusy(true);
@@ -621,6 +770,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    setConfirmResetQueue(false);
+  }, [activeGroup, mode]);
 
   useEffect(() => {
     if (mode === 'queue') void loadJobs();
@@ -684,9 +837,29 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
   const handleBuildCommunities = async () => {
     setBusy(true);
     try {
-      const res = await api.buildCommunities([activeGroup], false);
-      onNotify('ok', `分区「${activeGroup}」星云聚类已重建`, res);
-      await onMutated();
+      const res = await api.buildCommunities([activeGroup], workflowsEnabled);
+      if (res.mode === 'workflow') {
+        onNotify('ok', `已提交异步星云聚类任务（#${String(res.job_id ?? '').slice(0, 8)}），可在队列页查看进度`, res);
+        setMode('queue');
+        await loadJobs();
+      } else {
+        onNotify('ok', `分区「${activeGroup}」星云聚类已重建`, res);
+        await onMutated();
+      }
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetQueue = async () => {
+    setBusy(true);
+    try {
+      const res = await api.resetJobs(activeGroup);
+      setConfirmResetQueue(false);
+      onNotify('ok', res.message || `已解锁并清理分区「${activeGroup}」任务队列`, res);
+      await loadJobs();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -709,9 +882,11 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
           </div>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div className="pill-tabs">
+            <div className="pill-tabs" role="tablist">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'episode'}
                 className={`pill-tab ${mode === 'episode' ? 'active' : ''}`}
                 onClick={() => setMode('episode')}
               >
@@ -719,6 +894,8 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'triplet'}
                 className={`pill-tab ${mode === 'triplet' ? 'active' : ''}`}
                 onClick={() => setMode('triplet')}
               >
@@ -726,6 +903,8 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'queue'}
                 className={`pill-tab ${mode === 'queue' ? 'active' : ''}`}
                 onClick={() => setMode('queue')}
               >
@@ -750,8 +929,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">便签标题</label>
+                    <label className="field-label" htmlFor={`${ingestId}-ep-name`}>便签标题</label>
                     <input
+                      id={`${ingestId}-ep-name`}
+                      name="episode_name"
                       className="input"
                       value={epName}
                       onChange={(e) => setEpName(e.target.value)}
@@ -760,8 +941,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                     />
                   </div>
                   <div className="field">
-                    <label className="field-label">内容格式</label>
+                    <label className="field-label" htmlFor={`${ingestId}-ep-source`}>内容格式</label>
                     <select
+                      id={`${ingestId}-ep-source`}
+                      name="episode_source"
                       className="select"
                       value={epSource}
                       onChange={(e) => setEpSource(e.target.value as 'text' | 'message' | 'json')}
@@ -774,8 +957,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                 </div>
 
                 <div className="field">
-                  <label className="field-label">记忆正文</label>
+                  <label className="field-label" htmlFor={`${ingestId}-ep-body`}>记忆正文</label>
                   <textarea
+                    id={`${ingestId}-ep-body`}
+                    name="episode_body"
                     className="textarea"
                     style={{ minHeight: 160 }}
                     value={epBody}
@@ -787,8 +972,13 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">事件时间 (ISO UTC，可选)</label>
+                    <label className="field-label" htmlFor={`${ingestId}-ep-reftime`}>事件时间 (ISO UTC，可选)</label>
                     <input
+                      id={`${ingestId}-ep-reftime`}
+                      name="reference_time"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       className="input mono"
                       value={epRefTime}
                       onChange={(e) => setEpRefTime(e.target.value)}
@@ -796,8 +986,13 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                     />
                   </div>
                   <div className="field">
-                    <label className="field-label">故事线 Saga（可选）</label>
+                    <label className="field-label" htmlFor={`${ingestId}-ep-saga`}>故事线 Saga（可选）</label>
                     <input
+                      id={`${ingestId}-ep-saga`}
+                      name="saga"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       className="input mono"
                       value={epSaga}
                       onChange={(e) => setEpSaga(e.target.value)}
@@ -808,16 +1003,20 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-                    <label className="check-row">
+                    <label className="check-row" htmlFor={`${ingestId}-ep-comm`}>
                       <input
+                        id={`${ingestId}-ep-comm`}
+                        name="update_communities"
                         type="checkbox"
                         checked={epUpdateComm}
                         onChange={(e) => setEpUpdateComm(e.target.checked)}
                       />
                       入图后刷新社区星云
                     </label>
-                    <label className="check-row">
+                    <label className="check-row" htmlFor={`${ingestId}-ep-sync`}>
                       <input
+                        id={`${ingestId}-ep-sync`}
+                        name="sync_mode"
                         type="checkbox"
                         checked={epSyncMode}
                         onChange={(e) => setEpSyncMode(e.target.checked)}
@@ -842,8 +1041,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                   </div>
                   <div className="grid-2">
                     <div className="field">
-                      <label className="field-label">源实体</label>
+                      <label className="field-label" htmlFor={`${ingestId}-tri-src`}>源实体</label>
                       <input
+                        id={`${ingestId}-tri-src`}
+                        name="source_node_name"
                         className="input"
                         value={triSrc}
                         onChange={(e) => setTriSrc(e.target.value)}
@@ -851,8 +1052,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                       />
                     </div>
                     <div className="field">
-                      <label className="field-label">目标实体</label>
+                      <label className="field-label" htmlFor={`${ingestId}-tri-dst`}>目标实体</label>
                       <input
+                        id={`${ingestId}-tri-dst`}
+                        name="target_node_name"
                         className="input"
                         value={triDst}
                         onChange={(e) => setTriDst(e.target.value)}
@@ -862,8 +1065,13 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                   </div>
                   <div className="grid-2">
                     <div className="field">
-                      <label className="field-label">关系类型</label>
+                      <label className="field-label" htmlFor={`${ingestId}-tri-rel`}>关系类型</label>
                       <input
+                        id={`${ingestId}-tri-rel`}
+                        name="edge_name"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         className="input mono"
                         value={triRel}
                         onChange={(e) => setTriRel(e.target.value)}
@@ -871,8 +1079,10 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                       />
                     </div>
                     <div className="field">
-                      <label className="field-label">事实陈述</label>
+                      <label className="field-label" htmlFor={`${ingestId}-tri-fact`}>事实陈述</label>
                       <input
+                        id={`${ingestId}-tri-fact`}
+                        name="fact"
                         className="input"
                         value={triFact}
                         onChange={(e) => setTriFact(e.target.value)}
@@ -889,17 +1099,19 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
 
                 <div className="moe-subcard">
                   <div className="moe-subcard-head">
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <div className="card-title">社区星云聚类重建</div>
                       <div className="card-sub">对当前分区执行标签传播算法生成高层社区星云摘要</div>
                     </div>
                     <button
                       type="button"
                       className="btn-candy-sky btn-sm"
+                      style={{ maxWidth: '100%' }}
                       disabled={busy}
                       onClick={() => void handleBuildCommunities()}
                     >
-                      <Layers size={14} /> 重建「{activeGroup}」星云
+                      <Layers size={14} style={{ flexShrink: 0 }} />
+                      <span className="btn-truncate">重建「{activeGroup}」星云</span>
                     </button>
                   </div>
                 </div>
@@ -909,13 +1121,45 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
             {mode === 'queue' && (
               <div className="moe-subcard">
                 <div className="moe-subcard-head">
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <div className="card-title">Workflows + DO 串行队列状态</div>
                     <div className="card-sub">同分区任务严格 FIFO 串行，彻底防止并发写入冲突</div>
                   </div>
-                  <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void loadJobs()}>
-                    <RefreshCw size={13} /> 刷新
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
+                    {!confirmResetQueue ? (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        disabled={busy}
+                        onClick={() => setConfirmResetQueue(true)}
+                      >
+                        <Trash2 size={13} /> 解锁重置队列
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-danger btn-sm"
+                          style={{ maxWidth: '100%' }}
+                          disabled={busy}
+                          onClick={() => void handleResetQueue()}
+                        >
+                          <span className="btn-truncate">确认解锁「{activeGroup}」</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          disabled={busy}
+                          onClick={() => setConfirmResetQueue(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    )}
+                    <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void loadJobs()}>
+                      <RefreshCw size={13} /> 刷新
+                    </button>
+                  </div>
                 </div>
                 {doQueueState !== null && (
                   <pre className="code-box" style={{ maxHeight: 110 }}>
@@ -929,13 +1173,14 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                   </div>
                 ) : (
                   jobs.map((job) => (
-                    <div
+                    <button
                       key={job.job_id}
+                      type="button"
                       className="list-tile clickable"
                       onClick={() => onNotify('ok', `已载入任务 ${job.job_id.slice(0, 8)} 详情`, job)}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong style={{ color: 'var(--text-strong)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>
                           {job.job_type === 'episode' ? '记忆便签入图' : '星云聚类构建'}{' '}
                           <span className="mono muted" style={{ fontSize: 11.5 }}>
                             #{job.job_id.slice(0, 8)}
@@ -957,7 +1202,7 @@ export const IngestView: React.FC<IngestViewProps> = ({ activeGroup, onMutated, 
                         {job.group_id} · {job.created_at.slice(0, 19).replace('T', ' ')}
                       </div>
                       {job.error_message && <div className="feedback-box error">{job.error_message}</div>}
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -1035,8 +1280,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [section, setSection] = useState<'db' | 'llm' | 'passcode' | 'mcp' | 'ontology'>('db');
   const [busy, setBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<
-    null | 'test-db' | 'save-db' | 'init-schema' | 'test-llm' | 'save-llm' | 'save-passcode' | 'clear-passcode'
+    | null
+    | 'test-db'
+    | 'save-db'
+    | 'clear-db'
+    | 'init-schema'
+    | 'test-llm'
+    | 'save-llm'
+    | 'clear-key'
+    | 'reindex'
+    | 'save-passcode'
+    | 'clear-passcode'
+    | 'clear-group'
   >(null);
+  const [confirmClearDb, setConfirmClearDb] = useState(false);
+  const [confirmClearToken, setConfirmClearToken] = useState(false);
+  const [confirmClearGroup, setConfirmClearGroup] = useState(false);
   const [dbFeedback, setDbFeedback] = useState<{ kind: 'loading' | 'ok' | 'error'; lines: string[] } | null>(null);
   const [llmFeedback, setLlmFeedback] = useState<{ kind: 'loading' | 'ok' | 'error'; lines: string[] } | null>(null);
   const [passcodeFeedback, setPasscodeFeedback] = useState<{ kind: 'loading' | 'ok' | 'error'; lines: string[] } | null>(null);
@@ -1072,10 +1331,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const passcodeConfirmId = useId();
   const passcodeDaysId = useId();
   const passcodeHintId = useId();
+  const mysqlUriId = useId();
+  const mysqlHostId = useId();
+  const mysqlPortId = useId();
+  const mysqlDbId = useId();
+  const mysqlUserId = useId();
+  const mysqlPassId = useId();
+  const mysqlSslId = useId();
+  const openaiBaseUrlId = useId();
+  const openaiKeyId = useId();
+  const llmModelId = useId();
+  const llmSmallModelId = useId();
+  const embedProviderId = useId();
+  const embedDimId = useId();
+  const workersAiPresetId = useId();
+  const embedModelId = useId();
+  const embedBaseUrlId = useId();
+  const embedKeyId = useId();
+  const mcpUrlId = useId();
+  const serverAuthTokenId = useId();
+  const localAuthTokenId = useId();
+  const ontologyTextId = useId();
 
   const [serverAuthTokenInput, setServerAuthTokenInput] = useState('');
   const [authToken, setAuthToken] = useState(loadStoredToken());
   const [ontologyText, setOntologyText] = useState('');
+
+  useEffect(() => {
+    setConfirmClearGroup(false);
+    setConfirmClearDb(false);
+    setConfirmClearToken(false);
+    setConfirmDisablePasscode(false);
+  }, [activeGroup, section]);
 
   const applyRuntimeConfig = (cfg: RuntimeConfigDTO) => {
     setRuntimeCfg(cfg);
@@ -1097,10 +1384,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   useEffect(() => {
-    void api.getConfig().then(applyRuntimeConfig).catch(() => {});
+    let cancelled = false;
+    void api.getConfig().then((cfg) => {
+      if (!cancelled) applyRuntimeConfig(cfg);
+    }).catch(() => {});
     void api
       .getOntology(activeGroup)
-      .then((cfg) =>
+      .then((cfg) => {
+        if (cancelled) return;
         setOntologyText(
           JSON.stringify(
             {
@@ -1111,9 +1402,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             null,
             2,
           ),
-        ),
-      )
-      .catch(() => {});
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setOntologyText(
+          JSON.stringify({ entity_types: [], edge_types: [], edge_type_map: [] }, null, 2),
+        );
+        onNotify('error', err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeGroup]);
 
   const handleParseMysqlUri = () => {
@@ -1417,7 +1717,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'mcp',
-      label: 'MCP 24 工具接入',
+      label: 'MCP 26 工具接入',
       sub: '地址与 API 令牌',
       icon: PlugZap,
     },
@@ -1495,9 +1795,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="field">
-                  <label className="field-label">快捷粘贴连接串</label>
+                  <label className="field-label" htmlFor={mysqlUriId}>
+                    快捷粘贴连接串
+                  </label>
                   <div className="input-row">
                     <input
+                      id={mysqlUriId}
+                      name="mysql_uri"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       className="input mono"
                       value={mysqlUriInput}
                       onChange={(e) => setMysqlUriInput(e.target.value)}
@@ -1516,29 +1823,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">主机地址</label>
-                    <input className="input mono" value={mysqlHost} onChange={(e) => setMysqlHost(e.target.value)} />
+                    <label className="field-label" htmlFor={mysqlHostId}>
+                      主机地址
+                    </label>
+                    <input
+                      id={mysqlHostId}
+                      name="mysql_host"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={mysqlHost}
+                      onChange={(e) => setMysqlHost(e.target.value)}
+                    />
                   </div>
                   <div className="field">
-                    <label className="field-label">端口</label>
-                    <input className="input mono" type="number" value={mysqlPort} onChange={(e) => setMysqlPort(e.target.value)} />
+                    <label className="field-label" htmlFor={mysqlPortId}>
+                      端口
+                    </label>
+                    <input
+                      id={mysqlPortId}
+                      name="mysql_port"
+                      className="input mono"
+                      type="number"
+                      value={mysqlPort}
+                      onChange={(e) => setMysqlPort(e.target.value)}
+                    />
                   </div>
                 </div>
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">数据库名</label>
-                    <input className="input mono" value={mysqlDatabase} onChange={(e) => setMysqlDatabase(e.target.value)} />
+                    <label className="field-label" htmlFor={mysqlDbId}>
+                      数据库名
+                    </label>
+                    <input
+                      id={mysqlDbId}
+                      name="mysql_database"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={mysqlDatabase}
+                      onChange={(e) => setMysqlDatabase(e.target.value)}
+                    />
                   </div>
                   <div className="field">
-                    <label className="field-label">用户名</label>
-                    <input className="input mono" value={mysqlUser} onChange={(e) => setMysqlUser(e.target.value)} />
+                    <label className="field-label" htmlFor={mysqlUserId}>
+                      用户名
+                    </label>
+                    <input
+                      id={mysqlUserId}
+                      name="mysql_user"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={mysqlUser}
+                      onChange={(e) => setMysqlUser(e.target.value)}
+                    />
                   </div>
                 </div>
 
                 <div className="field">
-                  <label className="field-label">密码{runtimeCfg?.has_mysql_password ? ' · 已保存' : ''}</label>
+                  <label className="field-label" htmlFor={mysqlPassId}>
+                    密码{runtimeCfg?.has_mysql_password ? ' · 已保存' : ''}
+                  </label>
                   <input
+                    id={mysqlPassId}
+                    name="mysql_password"
+                    autoComplete="new-password"
                     className="input"
                     type="password"
                     value={mysqlPassword}
@@ -1547,8 +1901,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
 
-                <label className="check-row">
-                  <input type="checkbox" checked={mysqlSsl} onChange={(e) => setMysqlSsl(e.target.checked)} />
+                <label className="check-row" htmlFor={mysqlSslId}>
+                  <input id={mysqlSslId} name="mysql_ssl" type="checkbox" checked={mysqlSsl} onChange={(e) => setMysqlSsl(e.target.checked)} />
                   启用 TLS / SSL 加密连接
                 </label>
 
@@ -1584,10 +1938,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   >
                     <Database size={14} /> 一键初始化 16 张表
                   </button>
+                  {runtimeCfg?.database_source === 'console' && (
+                    !confirmClearDb ? (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={busy}
+                        onClick={() => setConfirmClearDb(true)}
+                      >
+                        <Trash2 size={14} /> 清除云端数据库配置
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setPendingAction('clear-db');
+                            try {
+                              const res = await api.saveConfig({ clear_mysql_config: true });
+                              applyRuntimeConfig(res.config);
+                              setMysqlPassword('');
+                              setMysqlUriInput('');
+                              setConfirmClearDb(false);
+                              setDbFeedback({ kind: 'ok', lines: ['✔ 已清除控制台保存的 MySQL 配置'] });
+                              onNotify('ok', '已清除控制台数据库配置', res);
+                              await onMutated();
+                            } catch (err) {
+                              const msg = err instanceof Error ? err.message : String(err);
+                              setDbFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+                              onNotify('error', msg);
+                            } finally {
+                              setBusy(false);
+                              setPendingAction(null);
+                            }
+                          }}
+                        >
+                          确认清除配置
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          disabled={busy}
+                          onClick={() => setConfirmClearDb(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    )
+                  )}
                 </div>
 
                 {dbFeedback && (
-                  <div className={`feedback-box ${dbFeedback.kind}`}>
+                  <div className={`feedback-box ${dbFeedback.kind}`} role="status" aria-live="polite">
                     {dbFeedback.lines.map((l, i) => (
                       <div key={i}>{l}</div>
                     ))}
@@ -1610,38 +2015,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">API Base URL</label>
-                    <input className="input mono" value={openaiBaseUrl} onChange={(e) => setOpenaiBaseUrl(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label className="field-label">
-                      API Key{runtimeCfg?.openai_api_key_hint ? ` (${runtimeCfg.openai_api_key_hint})` : ''}
+                    <label className="field-label" htmlFor={openaiBaseUrlId}>
+                      API Base URL
                     </label>
                     <input
-                      className="input"
-                      type="password"
-                      value={openaiApiKey}
-                      onChange={(e) => setOpenaiApiKey(e.target.value)}
-                      placeholder={runtimeCfg?.has_openai_api_key ? '留空保持不变' : 'sk-...'}
+                      id={openaiBaseUrlId}
+                      name="openai_base_url"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={openaiBaseUrl}
+                      onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={openaiKeyId}>
+                      API Key{runtimeCfg?.openai_api_key_hint ? ` (${runtimeCfg.openai_api_key_hint})` : ''}
+                    </label>
+                    <div className="input-row">
+                      <input
+                        id={openaiKeyId}
+                        name="openai_api_key"
+                        autoComplete="new-password"
+                        className="input"
+                        type="password"
+                        value={openaiApiKey}
+                        onChange={(e) => setOpenaiApiKey(e.target.value)}
+                        placeholder={runtimeCfg?.has_openai_api_key ? '留空保持不变' : 'sk-...'}
+                      />
+                      {runtimeCfg?.openai_api_key_source === 'console' && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          disabled={busy}
+                          aria-label="清除主 API Key"
+                          onClick={async () => {
+                            setBusy(true);
+                            setPendingAction('clear-key');
+                            try {
+                              const res = await api.saveConfig({ clear_openai_api_key: true });
+                              applyRuntimeConfig(res.config);
+                              setOpenaiApiKey('');
+                              setLlmFeedback({ kind: 'ok', lines: ['✔ 已清除主模型 API Key'] });
+                              onNotify('ok', '已清除主模型 API Key', res);
+                              await onMutated();
+                            } catch (err) {
+                              const msg = err instanceof Error ? err.message : String(err);
+                              setLlmFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+                              onNotify('error', msg);
+                            } finally {
+                              setBusy(false);
+                              setPendingAction(null);
+                            }
+                          }}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field">
+                    <label className="field-label" htmlFor={llmModelId}>
+                      主推理模型
+                    </label>
+                    <input
+                      id={llmModelId}
+                      name="llm_model"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={llmModel}
+                      onChange={(e) => setLlmModel(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={llmSmallModelId}>
+                      轻量模型
+                    </label>
+                    <input
+                      id={llmSmallModelId}
+                      name="llm_small_model"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={llmSmallModel}
+                      onChange={(e) => setLlmSmallModel(e.target.value)}
                     />
                   </div>
                 </div>
 
                 <div className="grid-2">
                   <div className="field">
-                    <label className="field-label">主推理模型</label>
-                    <input className="input mono" value={llmModel} onChange={(e) => setLlmModel(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label className="field-label">轻量模型</label>
-                    <input className="input mono" value={llmSmallModel} onChange={(e) => setLlmSmallModel(e.target.value)} />
-                  </div>
-                </div>
-
-                <div className="grid-2">
-                  <div className="field">
-                    <label className="field-label">向量引擎</label>
+                    <label className="field-label" htmlFor={embedProviderId}>
+                      向量引擎
+                    </label>
                     <select
+                      id={embedProviderId}
+                      name="embedder_provider"
                       className="select"
                       value={embedderProvider}
                       onChange={(e) => {
@@ -1661,15 +2137,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </select>
                   </div>
                   <div className="field">
-                    <label className="field-label">向量维度</label>
-                    <input className="input mono" type="number" value={embeddingDim} onChange={(e) => setEmbeddingDim(e.target.value)} />
+                    <label className="field-label" htmlFor={embedDimId}>
+                      向量维度
+                    </label>
+                    <input
+                      id={embedDimId}
+                      name="embedding_dim"
+                      className="input mono"
+                      type="number"
+                      value={embeddingDim}
+                      onChange={(e) => setEmbeddingDim(e.target.value)}
+                    />
                   </div>
                 </div>
 
                 {embedderProvider === 'workers_ai' && (
                   <div className="field">
-                    <label className="field-label">Workers AI 推荐模型</label>
+                    <label className="field-label" htmlFor={workersAiPresetId}>
+                      Workers AI 推荐模型
+                    </label>
                     <select
+                      id={workersAiPresetId}
+                      name="workers_ai_preset"
                       className="select"
                       value={
                         WORKERS_AI_EMBEDDING_PRESETS.some((p) => p.model === embeddingModel)
@@ -1695,19 +2184,84 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 <div className="field">
-                  <label className="field-label">向量模型 ID</label>
-                  <input className="input mono" value={embeddingModel} onChange={(e) => setEmbeddingModel(e.target.value)} />
+                  <label className="field-label" htmlFor={embedModelId}>
+                    向量模型 ID
+                  </label>
+                  <input
+                    id={embedModelId}
+                    name="embedding_model"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="input mono"
+                    value={embeddingModel}
+                    onChange={(e) => setEmbeddingModel(e.target.value)}
+                  />
                 </div>
 
                 {embedderProvider === 'openai' && (
                   <div className="grid-2">
                     <div className="field">
-                      <label className="field-label">独立向量 Base URL（可选）</label>
-                      <input className="input mono" value={embeddingBaseUrl} onChange={(e) => setEmbeddingBaseUrl(e.target.value)} />
+                      <label className="field-label" htmlFor={embedBaseUrlId}>
+                        独立向量 Base URL（可选）
+                      </label>
+                      <input
+                        id={embedBaseUrlId}
+                        name="embedding_base_url"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="input mono"
+                        value={embeddingBaseUrl}
+                        onChange={(e) => setEmbeddingBaseUrl(e.target.value)}
+                      />
                     </div>
                     <div className="field">
-                      <label className="field-label">独立向量 Key（可选）</label>
-                      <input className="input" type="password" value={embeddingApiKey} onChange={(e) => setEmbeddingApiKey(e.target.value)} />
+                      <label className="field-label" htmlFor={embedKeyId}>
+                        独立向量 Key（可选）
+                        {runtimeCfg?.embedding_api_key_hint ? ` (${runtimeCfg.embedding_api_key_hint})` : ''}
+                      </label>
+                      <div className="input-row">
+                        <input
+                          id={embedKeyId}
+                          name="embedding_api_key"
+                          autoComplete="new-password"
+                          className="input"
+                          type="password"
+                          value={embeddingApiKey}
+                          onChange={(e) => setEmbeddingApiKey(e.target.value)}
+                          placeholder={runtimeCfg?.has_embedding_api_key ? '留空保持不变' : '默认复用主 API Key'}
+                        />
+                        {runtimeCfg?.embedding_api_key_source === 'console' && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={busy}
+                            aria-label="清除独立向量 Key"
+                            onClick={async () => {
+                              setBusy(true);
+                              setPendingAction('clear-key');
+                              try {
+                                const res = await api.saveConfig({ clear_embedding_api_key: true });
+                                applyRuntimeConfig(res.config);
+                                setEmbeddingApiKey('');
+                                setLlmFeedback({ kind: 'ok', lines: ['✔ 已清除独立向量 API Key'] });
+                                onNotify('ok', '已清除独立向量 Key', res);
+                                await onMutated();
+                              } catch (err) {
+                                const msg = err instanceof Error ? err.message : String(err);
+                                setLlmFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+                                onNotify('error', msg);
+                              } finally {
+                                setBusy(false);
+                                setPendingAction(null);
+                              }
+                            }}
+                          >
+                            清除
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1719,10 +2273,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button type="submit" className="btn-primary" disabled={busy}>
                     <Sparkles size={14} /> 保存模型配置
                   </button>
+                  <button
+                    type="button"
+                    className="btn-candy-sky"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setPendingAction('reindex');
+                      setLlmFeedback({
+                        kind: 'loading',
+                        lines: [`正在扫描并重建分区「${activeGroup}」缺失或维度不一致的向量...`],
+                      });
+                      try {
+                        const res = await api.reindexVectors({ group_ids: [activeGroup], batch_size: 25 });
+                        setLlmFeedback({ kind: 'ok', lines: [`✔ ${res.message}`] });
+                        onNotify('ok', res.message, res);
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        setLlmFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+                        onNotify('error', msg);
+                      } finally {
+                        setBusy(false);
+                        setPendingAction(null);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={14} /> {pendingAction === 'reindex' ? '重建中...' : '重建不一致向量'}
+                  </button>
                 </div>
 
                 {llmFeedback && (
-                  <div className={`feedback-box ${llmFeedback.kind}`}>
+                  <div className={`feedback-box ${llmFeedback.kind}`} role="status" aria-live="polite">
                     {llmFeedback.lines.map((l, i) => (
                       <div key={i}>{l}</div>
                     ))}
@@ -1954,15 +2535,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="moe-subcard-head">
                   <div>
                     <div className="card-title">MCP Streamable HTTP 接入与鉴权</div>
-                    <div className="card-sub">13 个图谱工具 + 8 个学习闭环 + 3 个避坑/蓝图工具 & 2 个原生模板</div>
+                    <div className="card-sub">13 个图谱工具 + 8 个学习闭环 + 5 个运维/复利工具 & 2 个原生模板</div>
                   </div>
-                  <span className="chip mint">24 TOOLS</span>
+                  <span className="chip mint">26 TOOLS</span>
                 </div>
 
                 <div className="field">
-                  <label className="field-label">MCP 服务端地址</label>
+                  <label className="field-label" htmlFor={mcpUrlId}>
+                    MCP 服务端地址
+                  </label>
                   <div className="input-row">
-                    <input className="input mono" readOnly value={mcpUrl} />
+                    <input id={mcpUrlId} name="mcp_url" className="input mono" readOnly value={mcpUrl} />
                     <button
                       type="button"
                       className="btn-ghost"
@@ -1979,52 +2562,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 {runtimeCfg?.api_auth_token_source !== 'env' && (
                   <div className="field">
-                    <label className="field-label">
+                    <label className="field-label" htmlFor={serverAuthTokenId}>
                       服务端访问令牌 (API_AUTH_TOKEN){runtimeCfg?.has_api_auth_token ? ' · 已启用' : ' · 未启用'}
                     </label>
                     <div className="input-row">
                       <input
+                        id={serverAuthTokenId}
+                        name="server_api_auth_token"
                         className="input"
                         type="password"
+                        autoComplete="new-password"
                         value={serverAuthTokenInput}
                         onChange={(e) => setServerAuthTokenInput(e.target.value)}
-                        placeholder="输入新令牌（留空应用则取消保护）"
+                        placeholder="输入新服务端令牌以启用或轮换（撤除请点右侧二次确认）"
                       />
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
+                      <div className="input-row-actions">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={busy || !serverAuthTokenInput.trim()}
+                          onClick={async () => {
                             const next = serverAuthTokenInput.trim();
-                            const res = await api.saveConfig({ api_auth_token: next });
-                            applyRuntimeConfig(res.config);
-                            if (next) {
+                            if (!next) return;
+                            setBusy(true);
+                            try {
+                              const res = await api.saveConfig({ api_auth_token: next });
+                              applyRuntimeConfig(res.config);
                               saveStoredToken(next);
                               setAuthToken(next);
                               onTokenChanged(next);
+                              setServerAuthTokenInput('');
+                              setConfirmClearToken(false);
+                              onNotify('ok', '访问令牌已生效', res);
+                              await onMutated();
+                            } catch (err) {
+                              onNotify('error', err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setBusy(false);
                             }
-                            setServerAuthTokenInput('');
-                            onNotify('ok', next ? '访问令牌已生效' : '已关闭服务端访问令牌', res);
-                            await onMutated();
-                          } catch (err) {
-                            onNotify('error', err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        应用
-                      </button>
+                          }}
+                        >
+                          应用
+                        </button>
+                        {runtimeCfg?.has_api_auth_token && !confirmClearToken && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            disabled={busy}
+                            onClick={() => setConfirmClearToken(true)}
+                          >
+                            撤除保护
+                          </button>
+                        )}
+                        {confirmClearToken && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-danger"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await api.saveConfig({ clear_api_auth_token: true });
+                                  applyRuntimeConfig(res.config);
+                                  saveStoredToken('');
+                                  setAuthToken('');
+                                  onTokenChanged('');
+                                  setServerAuthTokenInput('');
+                                  setConfirmClearToken(false);
+                                  onNotify('ok', '已撤除服务端访问令牌保护', res);
+                                  await onMutated();
+                                } catch (err) {
+                                  onNotify('error', err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              确认撤除
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              disabled={busy}
+                              onClick={() => setConfirmClearToken(false)}
+                            >
+                              取消
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
 
                 <div className="field">
-                  <label className="field-label">本机浏览器认证令牌（localStorage）</label>
+                  <label className="field-label" htmlFor={localAuthTokenId}>
+                    本机浏览器认证令牌（localStorage）
+                  </label>
                   <div className="input-row">
                     <input
+                      id={localAuthTokenId}
+                      name="local_api_auth_token"
+                      autoComplete="off"
                       className="input"
                       type="password"
                       value={authToken}
@@ -2048,39 +2688,97 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {section === 'ontology' && (
-              <div className="moe-subcard">
-                <div className="moe-subcard-head">
-                  <div>
-                    <div className="card-title">自定义本体 Schema [{activeGroup}]</div>
-                    <div className="card-sub">自定义实体类型、关系边类型与唯一身份去重字段</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div className="moe-subcard">
+                  <div className="moe-subcard-head">
+                    <div>
+                      <div className="card-title">自定义本体 Schema [{activeGroup}]</div>
+                      <div className="card-sub">自定义实体类型、关系边类型与唯一身份去重字段</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const parsed = JSON.parse(ontologyText) as Omit<OntologyConfigDTO, 'group_id'>;
+                          const res = await api.saveOntology(activeGroup, parsed);
+                          onNotify('ok', `分区「${activeGroup}」本体已保存`, res);
+                        } catch (err) {
+                          onNotify('error', err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <Save size={13} /> 保存本体
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary btn-sm"
-                    disabled={busy}
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
-                        const parsed = JSON.parse(ontologyText) as Omit<OntologyConfigDTO, 'group_id'>;
-                        const res = await api.saveOntology(activeGroup, parsed);
-                        onNotify('ok', `分区「${activeGroup}」本体已保存`, res);
-                      } catch (err) {
-                        onNotify('error', err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    <Save size={13} /> 保存本体
-                  </button>
+                  <textarea
+                    id={ontologyTextId}
+                    name="ontology_json"
+                    aria-label={`分区 ${activeGroup} 自定义本体 Schema JSON`}
+                    className="textarea mono"
+                    style={{ minHeight: 300 }}
+                    value={ontologyText}
+                    onChange={(e) => setOntologyText(e.target.value)}
+                    spellCheck={false}
+                  />
                 </div>
-                <textarea
-                  className="textarea mono"
-                  style={{ minHeight: 300 }}
-                  value={ontologyText}
-                  onChange={(e) => setOntologyText(e.target.value)}
-                  spellCheck={false}
-                />
+
+                <div className="moe-subcard">
+                  <div className="moe-subcard-head">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="card-title">分区数据维护 [{activeGroup}]</div>
+                      <div className="card-sub">清空该分区内所有实体、关系、便签、故事线与社区缓存（不影响云端学习记录与其余分区）</div>
+                    </div>
+                    {!confirmClearGroup ? (
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        disabled={busy}
+                        onClick={() => setConfirmClearGroup(true)}
+                      >
+                        <Trash2 size={13} /> 清空当前分区图谱
+                      </button>
+                    ) : (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
+                        <button
+                          type="button"
+                          className="btn-danger btn-sm"
+                          style={{ maxWidth: '100%' }}
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setPendingAction('clear-group');
+                            try {
+                              const res = await api.clearGroup([activeGroup]);
+                              setConfirmClearGroup(false);
+                              onNotify('ok', `已清空分区「${activeGroup}」全部图谱数据`, res);
+                              await onMutated();
+                            } catch (err) {
+                              onNotify('error', err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setBusy(false);
+                              setPendingAction(null);
+                            }
+                          }}
+                        >
+                          <span className="btn-truncate">确认不可逆清空「{activeGroup}」</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          disabled={busy}
+                          onClick={() => setConfirmClearGroup(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
           </div>

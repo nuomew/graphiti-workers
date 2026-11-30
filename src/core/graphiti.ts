@@ -48,6 +48,7 @@ import {
   AttributesResponseSchema,
   buildDedupeNodesPrompt,
   buildExtractAttributesPrompt,
+  buildExtractEdgeAttributesPrompt,
   buildExtractEdgesPrompt,
   buildExtractEntitySummariesPrompt,
   buildExtractJsonPrompt,
@@ -71,6 +72,22 @@ const RELEVANT_EPISODE_CONTEXT_LIMIT = 10;
 const MAX_SAGA_EPISODES_FOR_SUMMARY = 20;
 const SAGA_SUMMARY_MAX_PROMPT_BYTES = 48_000;
 const SUMMARY_REBUILD_BATCH_SIZE = 10;
+
+const DEFAULT_LLM_CONCURRENCY = 4;
+
+async function mapInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const slice = items.slice(i, i + batchSize);
+    const batch = await Promise.all(slice.map(fn));
+    results.push(...batch);
+  }
+  return results;
+}
 
 export interface AddEpisodeInput {
   name: string;
@@ -357,26 +374,24 @@ export class GraphitiEngine {
     const identityMap = buildIdentityPropertyMap(entityTypes);
     const entityDefMap = new Map(entityTypes.map((t) => [t.name, t]));
     if (Object.keys(identityMap).length > 0) {
-      await Promise.all(
-        extracted.map(async (node) => {
-          const idType = identityTypeForNode(node, identityMap);
-          if (!idType) return;
-          const def = entityDefMap.get(idType);
-          if (!def?.attributes || def.attributes.length === 0) return;
-          const attrResp = await llm.generateJson({
-            schemaName: 'EntityAttributes',
-            schema: AttributesResponseSchema,
-            messages: buildExtractAttributesPrompt({
-              previous_episodes: prevTexts,
-              episode_content: episode.content,
-              node: { name: node.name, labels: node.labels, attributes: node.attributes },
-              schema_fields: def.attributes,
-            }),
-            modelSize: 'small',
-          });
-          node.attributes = { ...node.attributes, ...attrResp.attributes };
-        }),
-      );
+      await mapInBatches(extracted, DEFAULT_LLM_CONCURRENCY, async (node) => {
+        const idType = identityTypeForNode(node, identityMap);
+        if (!idType) return;
+        const def = entityDefMap.get(idType);
+        if (!def?.attributes || def.attributes.length === 0) return;
+        const attrResp = await llm.generateJson({
+          schemaName: 'EntityAttributes',
+          schema: AttributesResponseSchema,
+          messages: buildExtractAttributesPrompt({
+            previous_episodes: prevTexts,
+            episode_content: episode.content,
+            node: { name: node.name, labels: node.labels, attributes: node.attributes },
+            schema_fields: def.attributes,
+          }),
+          modelSize: 'small',
+        });
+        node.attributes = { ...node.attributes, ...attrResp.attributes };
+      });
     }
 
     return extracted;
@@ -595,8 +610,37 @@ export class GraphitiEngine {
     const now = new Date();
     const materialized: EntityNode[] = [];
     const rawEdges: EntityEdge[] = [];
-    const allowedEdgeNames =
-      strictEdgeTypes && edgeTypes.length > 0 ? new Set(edgeTypes.map((e) => e.name)) : null;
+    const normalizeEdgeTypeKey = (raw: string): string =>
+      raw
+        .trim()
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+
+    const canonicalEdgeByKey = new Map<string, string>(
+      edgeTypes.map((e) => [normalizeEdgeTypeKey(e.name), e.name]),
+    );
+    const allowedEdgeKeys =
+      strictEdgeTypes && edgeTypes.length > 0 ? new Set(canonicalEdgeByKey.keys()) : null;
+
+    // Optional label-pair enforcement from configured edgeTypeMap when strict_edge_types=true
+    const labelMapByName = new Map<string, string[]>();
+    for (const n of extractedNodes) labelMapByName.set(normalizeStringExact(n.name), n.labels);
+    for (const n of nodes) labelMapByName.set(normalizeStringExact(n.name), n.labels);
+    const hasStrictTypeMap = strictEdgeTypes && edgeTypeMap.length > 0;
+    const isEdgeAllowedByMap = (srcName: string, dstName: string, normRel: string): boolean => {
+      if (!hasStrictTypeMap) return true;
+      const srcLabels = labelMapByName.get(normalizeStringExact(srcName)) ?? [ENTITY_BASE_LABEL];
+      const dstLabels = labelMapByName.get(normalizeStringExact(dstName)) ?? [ENTITY_BASE_LABEL];
+      const matchingEntries = edgeTypeMap.filter(
+        (m) => srcLabels.includes(m.source) && dstLabels.includes(m.target),
+      );
+      if (matchingEntries.length === 0) return false;
+      return matchingEntries.some((m) =>
+        m.edge_types.some((et) => normalizeEdgeTypeKey(et) === normRel),
+      );
+    };
 
     const ensureEndpoint = (name: string): string | null => {
       const clean = name.trim();
@@ -626,13 +670,11 @@ export class GraphitiEngine {
     };
 
     for (const item of edgeResp.edges) {
-      const relation = item.relation_type
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9]+/g, '_')
-        .replace(/^_|_$/g, '');
+      const normRel = normalizeEdgeTypeKey(item.relation_type);
+      const relation = canonicalEdgeByKey.get(normRel) ?? normRel;
       if (!relation || !item.fact.trim()) continue;
-      if (allowedEdgeNames && !allowedEdgeNames.has(relation)) continue;
+      if (allowedEdgeKeys && !allowedEdgeKeys.has(normRel)) continue;
+      if (!isEdgeAllowedByMap(item.source_entity_name, item.target_entity_name, normRel)) continue;
 
       const srcUuid = ensureEndpoint(item.source_entity_name);
       const dstUuid = ensureEndpoint(item.target_entity_name);
@@ -820,10 +862,19 @@ export class GraphitiEngine {
     episode: EpisodicNode;
     previousEpisodes: EpisodicNode[];
     entityTypes: EntityTypeDef[];
+    edgeTypes?: EdgeTypeDef[];
   }): Promise<{ nodes: EntityNode[]; edges: EntityEdge[] }> {
-    const { nodes, edges, newEdges, episode, previousEpisodes, entityTypes } = params;
+    const { nodes, edges, newEdges, episode, previousEpisodes, entityTypes, edgeTypes } = params;
     const prevTexts = previousEpisodes.map((p) => p.content);
     const entityDefMap = new Map(entityTypes.map((t) => [t.name, t]));
+    const normalizeEdgeKey = (raw: string): string =>
+      raw
+        .trim()
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+    const edgeDefMap = new Map((edgeTypes ?? []).map((t) => [normalizeEdgeKey(t.name), t]));
 
     if (this.llmClient && nodes.length > 0) {
       // Batch entity summary update
@@ -869,26 +920,60 @@ export class GraphitiEngine {
       }
 
       // Structured attribute extraction for typed entities
-      await Promise.all(
-        nodes.map(async (node) => {
-          const matchedType = node.labels.find((l) => l !== ENTITY_BASE_LABEL && entityDefMap.has(l));
-          if (!matchedType) return;
-          const def = entityDefMap.get(matchedType);
-          if (!def?.attributes || def.attributes.length === 0) return;
-          const attrResp = await this.llmClient!.generateJson({
-            schemaName: 'EntityAttributes',
-            schema: AttributesResponseSchema,
-            messages: buildExtractAttributesPrompt({
-              previous_episodes: prevTexts,
-              episode_content: episode.content,
-              node: { name: node.name, labels: node.labels, attributes: node.attributes },
-              schema_fields: def.attributes,
-            }),
-            modelSize: 'small',
-          });
-          mergeNonEmptyAttributes(node, { ...node, attributes: attrResp.attributes });
-        }),
-      );
+      await mapInBatches(nodes, DEFAULT_LLM_CONCURRENCY, async (node) => {
+        const matchedType = node.labels.find((l) => l !== ENTITY_BASE_LABEL && entityDefMap.has(l));
+        if (!matchedType) return;
+        const def = entityDefMap.get(matchedType);
+        if (!def?.attributes || def.attributes.length === 0) return;
+        const attrResp = await this.llmClient!.generateJson({
+          schemaName: 'EntityAttributes',
+          schema: AttributesResponseSchema,
+          messages: buildExtractAttributesPrompt({
+            previous_episodes: prevTexts,
+            episode_content: episode.content,
+            node: { name: node.name, labels: node.labels, attributes: node.attributes },
+            schema_fields: def.attributes,
+          }),
+          modelSize: 'small',
+        });
+        mergeNonEmptyAttributes(node, { ...node, attributes: attrResp.attributes });
+      });
+    }
+
+    // Structured attribute extraction for typed edges (independent of `nodes.length`)
+    if (this.llmClient && edgeDefMap.size > 0 && newEdges.length > 0) {
+      await mapInBatches(newEdges, DEFAULT_LLM_CONCURRENCY, async (edge) => {
+        const def = edgeDefMap.get(normalizeEdgeKey(edge.name));
+        if (!def?.attributes || def.attributes.length === 0) return;
+        const attrResp = await this.llmClient!.generateJson({
+          schemaName: 'EdgeAttributes',
+          schema: AttributesResponseSchema,
+          messages: buildExtractEdgeAttributesPrompt({
+            previous_episodes: prevTexts,
+            episode_content: episode.content,
+            edge: { name: edge.name, fact: edge.fact, attributes: edge.attributes },
+            schema_fields: def.attributes,
+          }),
+          modelSize: 'small',
+        });
+        const allowedKeys = new Set(def.attributes.map((a) => a.name));
+        const merged: Record<string, unknown> = { ...(edge.attributes ?? {}) };
+        for (const [k, v] of Object.entries(attrResp.attributes)) {
+          if (!allowedKeys.has(k)) continue;
+          if (v !== null && v !== undefined && !(typeof v === 'string' && v.trim() === '')) {
+            merged[k] = v;
+          }
+        }
+        edge.attributes = merged;
+      });
+      // Propagate extracted attributes to matching entries in `edges` even when caller passes distinct clones
+      const newEdgeByUuid = new Map(newEdges.map((e) => [e.uuid, e]));
+      for (const edge of edges) {
+        const updated = newEdgeByUuid.get(edge.uuid);
+        if (updated && updated !== edge) {
+          edge.attributes = { ...updated.attributes };
+        }
+      }
     }
 
     // Batch generate missing embeddings for nodes and edges
@@ -1001,8 +1086,8 @@ export class GraphitiEngine {
     communityEdges: CommunityEdge[];
   }> {
     if (!this.llmClient || nodes.length === 0) return { communities: [], communityEdges: [] };
-    const updated = await Promise.all(
-      nodes.map((node) => updateEntityCommunity(this.driver, this.llmClient!, this.embedder, node)),
+    const updated = await mapInBatches(nodes, DEFAULT_LLM_CONCURRENCY, (node) =>
+      updateEntityCommunity(this.driver, this.llmClient!, this.embedder, node),
     );
     return {
       communities: updated.flatMap((u) => u.communities),
@@ -1050,6 +1135,7 @@ export class GraphitiEngine {
       episode: ctx.episode,
       previousEpisodes: ctx.previousEpisodes,
       entityTypes: ctx.entityTypes,
+      edgeTypes: ctx.edgeTypes,
     });
     const persisted = await this.persistEpisodeStep({
       episode: ctx.episode,
@@ -1164,6 +1250,9 @@ export class GraphitiEngine {
       }
     }
 
+    const storedOntology = await this.driver.getOntologyConfig(edge.group_id);
+    const configuredEntityTypes = storedOntology?.entity_types ?? [];
+
     const resolveEndpoint = async (node: EntityNode): Promise<EntityNode> => {
       const byUuid = await this.driver.getEntityNodeByUuid(node.uuid);
       if (byUuid) {
@@ -1189,7 +1278,7 @@ export class GraphitiEngine {
         extractedNodes: [node],
         episode: dummyEp,
         previousEpisodes: [],
-        entityTypes: [],
+        entityTypes: configuredEntityTypes,
       });
       return res.nodes[0] ?? node;
     };
@@ -1290,36 +1379,43 @@ export class GraphitiEngine {
     await this.driver.saveEntityEdgesBulk(edgesToUpdate);
     await this.driver.deleteEntityEdgesByUuids(edgesToDelete);
     await this.driver.deleteEntityNodesByUuids(nodesToDelete);
+    await this.driver.repairSagaOnEpisodeRemoval(episode.uuid, effectiveGroupId);
     await this.driver.deleteEpisodicNode(episode.uuid);
 
-    // Rebuild summaries for surviving entities using remaining episodes
+    // Rebuild summaries for surviving entities using bounded concurrency
     if (this.llmClient && survivingNodes.length > 0) {
-      for (const node of survivingNodes) {
-        try {
-          const remaining = (await this.driver.getEpisodicNodesByEntityUuid(node.uuid)).filter(
-            (ep) => ep.uuid !== episode.uuid && ep.group_id === effectiveGroupId,
-          );
-          if (remaining.length === 0) continue;
-          node.summary = '';
-          for (let i = 0; i < remaining.length; i += SUMMARY_REBUILD_BATCH_SIZE) {
-            const batch = remaining.slice(i, i + SUMMARY_REBUILD_BATCH_SIZE);
-            const resp = await this.llmClient.generateJson({
-              schemaName: 'SummarizedEntities',
-              schema: SummarizedEntitiesSchema,
-              messages: buildExtractEntitySummariesPrompt({
-                previous_episodes: [],
-                episode_content: batch.map((b) => b.content).join('\n---\n'),
-                entities: [{ name: node.name, existing_summary: node.summary }],
-              }),
-              modelSize: 'small',
-            });
-            const updated = resp.summaries[0]?.summary;
-            if (updated) node.summary = truncateAtSentence(updated, MAX_SUMMARY_CHARS);
-          }
-          await this.driver.saveEntityNode(node);
-        } catch {
-          // Keep existing summary on non-fatal rebuild failure (matches upstream)
-        }
+      const rebuildConcurrency = 3;
+      for (let idx = 0; idx < survivingNodes.length; idx += rebuildConcurrency) {
+        const chunk = survivingNodes.slice(idx, idx + rebuildConcurrency);
+        await Promise.all(
+          chunk.map(async (node) => {
+            try {
+              const remaining = (await this.driver.getEpisodicNodesByEntityUuid(node.uuid)).filter(
+                (ep) => ep.uuid !== episode.uuid && ep.group_id === effectiveGroupId,
+              );
+              if (remaining.length === 0) return;
+              node.summary = '';
+              for (let i = 0; i < remaining.length; i += SUMMARY_REBUILD_BATCH_SIZE) {
+                const batch = remaining.slice(i, i + SUMMARY_REBUILD_BATCH_SIZE);
+                const resp = await this.llmClient!.generateJson({
+                  schemaName: 'SummarizedEntities',
+                  schema: SummarizedEntitiesSchema,
+                  messages: buildExtractEntitySummariesPrompt({
+                    previous_episodes: [],
+                    episode_content: batch.map((b) => b.content).join('\n---\n'),
+                    entities: [{ name: node.name, existing_summary: node.summary }],
+                  }),
+                  modelSize: 'small',
+                });
+                const updated = resp.summaries[0]?.summary;
+                if (updated) node.summary = truncateAtSentence(updated, MAX_SUMMARY_CHARS);
+              }
+              await this.driver.saveEntityNode(node);
+            } catch {
+              // Keep existing summary on non-fatal rebuild failure (matches upstream)
+            }
+          }),
+        );
       }
     }
   }

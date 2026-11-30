@@ -20,7 +20,20 @@ import { computeSkillSuccessRate } from '../types/mcp.js';
 export const MAX_SKILL_HISTORY_VERSIONS = 10;
 export const GLOBAL_LEARNING_GROUP = 'main';
 
-/** Normalize a human-readable skill slug into lowercase ASCII kebab-case (max 128 chars). */
+/** Deterministic 64-bit FNV-1a hash used when a non-ASCII slug has no Latin alphanumerics. */
+function hashSlugFallback(raw: string): string {
+  const bytes = new TextEncoder().encode(raw.trim().toLowerCase());
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= BigInt(bytes[i]!);
+    h = (h * prime) & mask;
+  }
+  return `u-${h.toString(16).padStart(16, '0')}`;
+}
+
+/** Normalize a skill/pitfall/blueprint slug into deterministic lowercase ASCII kebab-case (max 128 chars). */
 export function normalizeSkillSlug(raw: string): string {
   const cleaned = raw
     .trim()
@@ -29,7 +42,7 @@ export function normalizeSkillSlug(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .replace(/-{2,}/g, '-')
     .slice(0, 128);
-  return cleaned || `skill-${Date.now()}`;
+  return cleaned || hashSlugFallback(raw);
 }
 
 /** Deduplicate and trim a list of short string tags/triggers/decisions. */

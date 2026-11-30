@@ -27,8 +27,11 @@ import {
   DurableObjectSqlConfigStore,
   getCurrentUtcDate,
   PasscodeConfigPatchSchema,
+  PasscodeRateLimitRequestSchema,
+  redactErrorSecrets,
   resolveEffectiveEnv,
   RuntimeConfigPatchSchema,
+  StoredRuntimeConfigSnapshotSchema,
 } from './config-store.js';
 import {
   type CfSqlStorageLike,
@@ -61,6 +64,21 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
         });
         return instance.id;
       },
+      isWorkflowActive: async (workflowInstanceId: string) => {
+        if (!env.EPISODE_WORKFLOW) return true;
+        try {
+          const inst = await env.EPISODE_WORKFLOW.get(workflowInstanceId);
+          const st = await inst.status();
+          return (
+            st.status === 'queued' ||
+            st.status === 'running' ||
+            st.status === 'waiting' ||
+            st.status === 'waitingForPause'
+          );
+        } catch {
+          return true;
+        }
+      },
     });
   }
 
@@ -83,6 +101,12 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
         return Response.json({ ok: true, config: saved });
       }
 
+      if (request.method === 'PUT' && url.pathname === '/runtime-config-snapshot') {
+        const snapshot = StoredRuntimeConfigSnapshotSchema.parse(await request.json());
+        const saved = this.configStore.replaceSnapshotSync(snapshot);
+        return Response.json({ ok: true, config: saved });
+      }
+
       if (request.method === 'GET' && url.pathname === '/ai-usage') {
         const date = url.searchParams.get('date') || getCurrentUtcDate();
         return Response.json({ usage: this.configStore.getAiUsageSync(date) });
@@ -92,6 +116,16 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
         const delta = AiUsageDeltaSchema.parse(await request.json());
         const usage = this.configStore.recordAiUsageSync(delta);
         return Response.json({ ok: true, usage });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/passcode-rate-limit') {
+        const payload = PasscodeRateLimitRequestSchema.parse(await request.json());
+        const result = this.configStore.handlePasscodeRateLimitSync(
+          payload.action,
+          payload.key,
+          payload.maxAttempts,
+        );
+        return Response.json(result);
       }
 
       if (request.method === 'POST' && url.pathname === '/enqueue') {
@@ -107,17 +141,18 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
       }
 
       if (request.method === 'POST' && url.pathname === '/reset') {
-        return Response.json(this.controller.reset());
+        return Response.json(await this.controller.reset());
       }
 
       if (request.method === 'GET' && url.pathname === '/state') {
+        await this.controller.reconcileStaleRunning();
         return Response.json(this.controller.getState());
       }
 
       return Response.json({ error: 'Not found' }, { status: 404 });
     } catch (err) {
       return Response.json(
-        { error: err instanceof Error ? err.message : String(err) },
+        { error: redactErrorSecrets(err instanceof Error ? err.message : String(err)) },
         { status: 500 },
       );
     }

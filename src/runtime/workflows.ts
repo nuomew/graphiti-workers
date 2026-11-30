@@ -6,6 +6,7 @@
 
 import { GraphitiEngine } from '../core/graphiti.js';
 import type { GraphStorageDriver } from '../driver/interface.js';
+import { decodeVectorToArray, encodeVectorBlob } from '../driver/vector.js';
 import type { CrossEncoderClient, EmbedderClient, LLMClient } from '../llm/types.js';
 import type { CommunityBuildJobParams, EpisodeIngestionJobParams } from '../types/env.js';
 import type {
@@ -16,6 +17,7 @@ import type {
   EdgeTypeDef,
   EdgeTypeMapEntry,
 } from '../types/graph.js';
+import { redactErrorSecrets } from './config-store.js';
 
 export interface DurableStepRunner {
   do<T>(name: string, fn: () => Promise<T>): Promise<T>;
@@ -31,17 +33,47 @@ interface SerializedEpisodicNode extends Omit<EpisodicNode, 'valid_at' | 'create
   created_at: string;
 }
 
-interface SerializedEntityNode extends Omit<EntityNode, 'created_at'> {
+interface SerializedEntityNode extends Omit<EntityNode, 'created_at' | 'name_embedding'> {
+  name_embedding: string | null;
   created_at: string;
 }
 
 interface SerializedEntityEdge
-  extends Omit<EntityEdge, 'created_at' | 'valid_at' | 'invalid_at' | 'expired_at' | 'reference_time'> {
+  extends Omit<
+    EntityEdge,
+    'created_at' | 'valid_at' | 'invalid_at' | 'expired_at' | 'reference_time' | 'fact_embedding'
+  > {
+  fact_embedding: string | null;
   created_at: string;
   valid_at: string | null;
   invalid_at: string | null;
   expired_at: string | null;
   reference_time: string | null;
+}
+
+function packVectorBase64(vec: number[] | null | undefined): string | null {
+  const bytes = encodeVectorBlob(vec);
+  if (!bytes) return null;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+function unpackVectorBase64(packed: string | number[] | null | undefined): number[] | null {
+  if (!packed) return null;
+  if (Array.isArray(packed)) return packed;
+  try {
+    const binary = atob(packed);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return decodeVectorToArray(bytes);
+  } catch {
+    return null;
+  }
 }
 
 function serializeEpisode(ep: EpisodicNode): SerializedEpisodicNode {
@@ -63,6 +95,7 @@ function deserializeEpisode(ep: SerializedEpisodicNode): EpisodicNode {
 function serializeNode(n: EntityNode): SerializedEntityNode {
   return {
     ...n,
+    name_embedding: packVectorBase64(n.name_embedding),
     created_at: n.created_at.toISOString(),
   };
 }
@@ -70,6 +103,7 @@ function serializeNode(n: EntityNode): SerializedEntityNode {
 function deserializeNode(n: SerializedEntityNode): EntityNode {
   return {
     ...n,
+    name_embedding: unpackVectorBase64(n.name_embedding),
     created_at: new Date(n.created_at),
   };
 }
@@ -77,6 +111,7 @@ function deserializeNode(n: SerializedEntityNode): EntityNode {
 function serializeEdge(e: EntityEdge): SerializedEntityEdge {
   return {
     ...e,
+    fact_embedding: packVectorBase64(e.fact_embedding),
     created_at: e.created_at.toISOString(),
     valid_at: e.valid_at ? e.valid_at.toISOString() : null,
     invalid_at: e.invalid_at ? e.invalid_at.toISOString() : null,
@@ -88,6 +123,7 @@ function serializeEdge(e: EntityEdge): SerializedEntityEdge {
 function deserializeEdge(e: SerializedEntityEdge): EntityEdge {
   return {
     ...e,
+    fact_embedding: unpackVectorBase64(e.fact_embedding),
     created_at: new Date(e.created_at),
     valid_at: e.valid_at ? new Date(e.valid_at) : null,
     invalid_at: e.invalid_at ? new Date(e.invalid_at) : null,
@@ -197,13 +233,14 @@ export async function runEpisodeWorkflowSteps(
           entityTypes: contextState.entityTypes as EntityTypeDef[],
           edgeTypes: contextState.edgeTypes as EdgeTypeDef[],
           edgeTypeMap: contextState.edgeTypeMap as EdgeTypeMapEntry[],
+          strictEdgeTypes: params.strictEdgeTypes ?? false,
           customInstructions: params.customExtractionInstructions ?? null,
         });
         return {
           nodes: res.nodes.map(serializeNode),
           resolvedEdges: res.resolvedEdges.map(serializeEdge),
           invalidatedEdges: res.invalidatedEdges.map(serializeEdge),
-          newEdges: res.newEdges.map(serializeEdge),
+          newEdgeUuids: res.newEdges.map((e) => e.uuid),
         };
       }),
     );
@@ -214,13 +251,17 @@ export async function runEpisodeWorkflowSteps(
           ...edgeState.resolvedEdges.map(deserializeEdge),
           ...edgeState.invalidatedEdges.map(deserializeEdge),
         ];
+        const newEdgeUuidSet = new Set(edgeState.newEdgeUuids);
+        // Select newEdges directly from allEdges so hydrated custom attributes share object references cleanly
+        const newEdges = allEdges.filter((e) => newEdgeUuidSet.has(e.uuid));
         const res = await engine.hydrateAndEmbedStep({
           nodes: edgeState.nodes.map(deserializeNode),
           edges: allEdges,
-          newEdges: edgeState.newEdges.map(deserializeEdge),
+          newEdges,
           episode: deserializeEpisode(contextState.episode),
           previousEpisodes: contextState.previousEpisodes.map(deserializeEpisode),
           entityTypes: contextState.entityTypes as EntityTypeDef[],
+          edgeTypes: contextState.edgeTypes as EdgeTypeDef[],
         });
         return {
           nodes: res.nodes.map(serializeNode),
@@ -277,7 +318,7 @@ export async function runEpisodeWorkflowSteps(
 
     return result;
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = redactErrorSecrets(err instanceof Error ? err.message : String(err));
     await step.do('mark-job-failed', async () =>
       withEngine(deps, async (engine) => {
         await engine.driver.updateIngestionJob(params.jobId, {
@@ -338,7 +379,7 @@ export async function runCommunityWorkflowSteps(
 
     return { jobId: params.jobId, ...summary };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = redactErrorSecrets(err instanceof Error ? err.message : String(err));
     await step.do('mark-community-job-failed', async () =>
       withEngine(deps, async (engine) => {
         await engine.driver.updateIngestionJob(params.jobId, {

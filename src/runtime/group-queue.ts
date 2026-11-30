@@ -14,6 +14,7 @@ export interface QueueRow {
   status: 'queued' | 'running';
   workflow_instance_id: string | null;
   created_at: string;
+  started_at?: string | null;
 }
 
 export interface QueueStorageAdapter {
@@ -29,7 +30,10 @@ export interface QueueStorageAdapter {
 
 export interface WorkflowDispatcher {
   startEpisodeWorkflow(params: EpisodeIngestionJobParams): Promise<string>;
+  isWorkflowActive?(workflowInstanceId: string): Promise<boolean>;
 }
+
+export const DEFAULT_STALE_RUNNING_MS = 20 * 60_000;
 
 export interface QueueStateSnapshot {
   runningJobId: string | null;
@@ -40,6 +44,7 @@ export interface QueueStateSnapshot {
     status: 'queued' | 'running';
     workflow_instance_id: string | null;
     created_at: string;
+    started_at?: string | null;
   }>;
 }
 
@@ -49,11 +54,87 @@ export interface QueueStateSnapshot {
 export class GroupSerialQueueController {
   private readonly store: QueueStorageAdapter;
   private readonly dispatcher: WorkflowDispatcher;
+  private readonly staleTimeoutMs: number;
+  private mutex: Promise<void> = Promise.resolve();
 
-  constructor(store: QueueStorageAdapter, dispatcher: WorkflowDispatcher) {
+  constructor(
+    store: QueueStorageAdapter,
+    dispatcher: WorkflowDispatcher,
+    staleTimeoutMs = DEFAULT_STALE_RUNNING_MS,
+  ) {
     this.store = store;
     this.dispatcher = dispatcher;
+    this.staleTimeoutMs = staleTimeoutMs;
     this.store.init();
+  }
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutex.then(fn, fn);
+    this.mutex = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Release orphaned `running` locks when the backing Workflow finished/crashed without delivering
+   * `complete()` or exceeded the maximum runtime threshold, preventing permanent per-group deadlocks.
+   */
+  async reconcileStaleRunning(nowMs = Date.now()): Promise<{
+    releasedJobId: string | null;
+    nextStartedJobId: string | null;
+    nextWorkflowInstanceId: string | null;
+  }> {
+    return this.withLock(() => this.reconcileStaleRunningUnlocked(nowMs));
+  }
+
+  private async reconcileStaleRunningUnlocked(nowMs = Date.now()): Promise<{
+    releasedJobId: string | null;
+    nextStartedJobId: string | null;
+    nextWorkflowInstanceId: string | null;
+  }> {
+    const running = this.store.getRunning();
+    if (!running) {
+      return { releasedJobId: null, nextStartedJobId: null, nextWorkflowInstanceId: null };
+    }
+
+    const baselineIso = running.started_at || running.created_at;
+    const startedMs = Date.parse(baselineIso);
+    let isStale = false;
+    let activeResult: boolean | null = null;
+
+    if (running.workflow_instance_id && this.dispatcher.isWorkflowActive) {
+      try {
+        activeResult = await this.dispatcher.isWorkflowActive(running.workflow_instance_id);
+        if (!activeResult) isStale = true;
+      } catch {
+        activeResult = null;
+      }
+    }
+
+    if (!isStale && Number.isFinite(startedMs)) {
+      // Only break an explicitly active workflow lock at a generous hard ceiling (3x timeout or 60m)
+      const effectiveThreshold =
+        activeResult === true
+          ? Math.max(this.staleTimeoutMs * 3, 60 * 60_000)
+          : this.staleTimeoutMs;
+      if (nowMs - startedMs > effectiveThreshold) {
+        isStale = true;
+      }
+    }
+
+    if (!isStale) {
+      return { releasedJobId: null, nextStartedJobId: null, nextWorkflowInstanceId: null };
+    }
+
+    this.store.deleteJob(running.job_id);
+    const next = await this.pumpNext();
+    return {
+      releasedJobId: running.job_id,
+      nextStartedJobId: next?.jobId ?? null,
+      nextWorkflowInstanceId: next?.workflowInstanceId ?? null,
+    };
   }
 
   async enqueue(params: EpisodeIngestionJobParams): Promise<{
@@ -62,23 +143,27 @@ export class GroupSerialQueueController {
     workflowInstanceId: string | null;
     queueDepth: number;
   }> {
-    this.store.insertJob({
-      job_id: params.jobId,
-      group_id: params.groupId,
-      payload_json: JSON.stringify(params),
-      status: 'queued',
-      workflow_instance_id: null,
-      created_at: new Date().toISOString(),
-    });
+    return this.withLock(async () => {
+      await this.reconcileStaleRunningUnlocked();
+      this.store.insertJob({
+        job_id: params.jobId,
+        group_id: params.groupId,
+        payload_json: JSON.stringify(params),
+        status: 'queued',
+        workflow_instance_id: null,
+        created_at: new Date().toISOString(),
+        started_at: null,
+      });
 
-    const dispatched = await this.pumpNext();
-    const state = this.getState();
-    return {
-      jobId: params.jobId,
-      startedImmediately: dispatched?.jobId === params.jobId,
-      workflowInstanceId: dispatched?.jobId === params.jobId ? dispatched.workflowInstanceId : null,
-      queueDepth: state.items.length,
-    };
+      const dispatched = await this.pumpNext(params.jobId);
+      const state = this.getState();
+      return {
+        jobId: params.jobId,
+        startedImmediately: dispatched?.jobId === params.jobId,
+        workflowInstanceId: dispatched?.jobId === params.jobId ? dispatched.workflowInstanceId : null,
+        queueDepth: state.items.length,
+      };
+    });
   }
 
   async complete(jobId: string): Promise<{
@@ -86,19 +171,23 @@ export class GroupSerialQueueController {
     nextWorkflowInstanceId: string | null;
     remainingDepth: number;
   }> {
-    this.store.deleteJob(jobId);
-    const next = await this.pumpNext();
-    const state = this.getState();
-    return {
-      nextStartedJobId: next?.jobId ?? null,
-      nextWorkflowInstanceId: next?.workflowInstanceId ?? null,
-      remainingDepth: state.items.length,
-    };
+    return this.withLock(async () => {
+      this.store.deleteJob(jobId);
+      const next = await this.pumpNext();
+      const state = this.getState();
+      return {
+        nextStartedJobId: next?.jobId ?? null,
+        nextWorkflowInstanceId: next?.workflowInstanceId ?? null,
+        remainingDepth: state.items.length,
+      };
+    });
   }
 
-  reset(): QueueStateSnapshot {
-    this.store.clearAll();
-    return this.getState();
+  async reset(): Promise<QueueStateSnapshot> {
+    return this.withLock(async () => {
+      this.store.clearAll();
+      return this.getState();
+    });
   }
 
   getState(): QueueStateSnapshot {
@@ -113,11 +202,14 @@ export class GroupSerialQueueController {
         status: i.status,
         workflow_instance_id: i.workflow_instance_id,
         created_at: i.created_at,
+        started_at: i.started_at ?? null,
       })),
     };
   }
 
-  private async pumpNext(): Promise<{ jobId: string; workflowInstanceId: string } | null> {
+  private async pumpNext(
+    justEnqueuedJobId?: string,
+  ): Promise<{ jobId: string; workflowInstanceId: string } | null> {
     if (this.store.getRunning()) {
       return null;
     }
@@ -125,14 +217,16 @@ export class GroupSerialQueueController {
     while (true) {
       const next = this.store.getNextQueued();
       if (!next) return null;
-      const params = JSON.parse(next.payload_json) as EpisodeIngestionJobParams;
       try {
+        const params = JSON.parse(next.payload_json) as EpisodeIngestionJobParams;
         const instanceId = await this.dispatcher.startEpisodeWorkflow(params);
         this.store.markRunning(next.job_id, instanceId);
         return { jobId: next.job_id, workflowInstanceId: instanceId };
-      } catch {
-        // Drop broken dispatch entry so subsequent group jobs never deadlock
+      } catch (err) {
         this.store.deleteJob(next.job_id);
+        if (justEnqueuedJobId && next.job_id === justEnqueuedJobId) {
+          throw err;
+        }
       }
     }
   }
@@ -161,27 +255,34 @@ export class DurableObjectSqlQueueStore implements QueueStorageAdapter {
         payload_json TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'queued',
         workflow_instance_id TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        started_at TEXT
       )
     `);
+    try {
+      this.sql.exec(`ALTER TABLE queue_items ADD COLUMN started_at TEXT`);
+    } catch {
+      // Column already exists on initialized instances
+    }
   }
 
   insertJob(row: Omit<QueueRow, 'seq'>): void {
     this.sql.exec(
-      `INSERT OR IGNORE INTO queue_items (job_id, group_id, payload_json, status, workflow_instance_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO queue_items (job_id, group_id, payload_json, status, workflow_instance_id, created_at, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       row.job_id,
       row.group_id,
       row.payload_json,
       row.status,
       row.workflow_instance_id,
       row.created_at,
+      row.started_at ?? null,
     );
   }
 
   getRunning(): QueueRow | null {
     const rows = this.sql.exec(
-      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at
+      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at, started_at
        FROM queue_items WHERE status = 'running' ORDER BY seq ASC LIMIT 1`,
     ).toArray();
     return (rows[0] as unknown as QueueRow | undefined) ?? null;
@@ -189,7 +290,7 @@ export class DurableObjectSqlQueueStore implements QueueStorageAdapter {
 
   getNextQueued(): QueueRow | null {
     const rows = this.sql.exec(
-      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at
+      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at, started_at
        FROM queue_items WHERE status = 'queued' ORDER BY seq ASC LIMIT 1`,
     ).toArray();
     return (rows[0] as unknown as QueueRow | undefined) ?? null;
@@ -197,8 +298,9 @@ export class DurableObjectSqlQueueStore implements QueueStorageAdapter {
 
   markRunning(jobId: string, workflowInstanceId: string): void {
     this.sql.exec(
-      `UPDATE queue_items SET status = 'running', workflow_instance_id = ? WHERE job_id = ?`,
+      `UPDATE queue_items SET status = 'running', workflow_instance_id = ?, started_at = ? WHERE job_id = ?`,
       workflowInstanceId,
+      new Date().toISOString(),
       jobId,
     );
   }
@@ -209,7 +311,7 @@ export class DurableObjectSqlQueueStore implements QueueStorageAdapter {
 
   listAll(): QueueRow[] {
     return this.sql.exec(
-      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at
+      `SELECT seq, job_id, group_id, payload_json, status, workflow_instance_id, created_at, started_at
        FROM queue_items ORDER BY seq ASC`,
     ).toArray() as unknown as QueueRow[];
   }
@@ -230,7 +332,7 @@ export class InMemoryQueueStore implements QueueStorageAdapter {
 
   insertJob(row: Omit<QueueRow, 'seq'>): void {
     if (this.rows.some((r) => r.job_id === row.job_id)) return;
-    this.rows.push({ ...row, seq: ++this.seq });
+    this.rows.push({ ...row, started_at: row.started_at ?? null, seq: ++this.seq });
   }
 
   getRunning(): QueueRow | null {
@@ -246,6 +348,7 @@ export class InMemoryQueueStore implements QueueStorageAdapter {
     if (target) {
       target.status = 'running';
       target.workflow_instance_id = workflowInstanceId;
+      target.started_at = new Date().toISOString();
     }
   }
 

@@ -122,7 +122,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             <h1 className="schale-hero-title">Astra 云端记忆工作台</h1>
             <p className="schale-hero-sub">
               {isOnline
-                ? `双时态知识图谱与 24 项 MCP 工程记忆中枢 · 已接入 ${sectors.length} 个项目分区与 ${totalArchive} 份技能避坑档案`
+                ? `双时态知识图谱与 26 项 MCP 工程记忆中枢 · 已接入 ${sectors.length} 个项目分区与 ${totalArchive} 份技能避坑档案`
                 : status?.database.error || '尚未连接 MySQL 5.7 数据库，前往「系统设置」完成配置并一键初始化 16 张表即可启用。'}
             </p>
 

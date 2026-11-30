@@ -44,6 +44,24 @@ export interface SagaEpisodeContentRow {
   created_at: Date;
 }
 
+export type VectorTargetKind = 'entity' | 'edge' | 'community' | 'skill' | 'pitfall' | 'blueprint';
+export type LearningRecordKind = 'skill' | 'pitfall' | 'blueprint' | 'session_digest';
+
+export interface VectorRefreshCandidate {
+  kind: VectorTargetKind;
+  uuid: string;
+  group_id: string;
+  text: string;
+  current_dim: number;
+}
+
+export interface VectorRefreshScanResult {
+  expected_dim: number;
+  mismatched_count: number;
+  missing_count: number;
+  candidates: VectorRefreshCandidate[];
+}
+
 export interface GraphStorageDriver {
   readonly providerName: string;
 
@@ -137,6 +155,7 @@ export interface GraphStorageDriver {
     since: Date | null,
     limit: number,
   ): Promise<SagaEpisodeContentRow[]>;
+  repairSagaOnEpisodeRemoval(episodeUuid: string, groupId: string): Promise<void>;
 
   // Search operations (MySQL 5.7 fulltext, binary cosine, iterative BFS, rerankers)
   nodeFulltextSearch(
@@ -213,6 +232,12 @@ export interface GraphStorageDriver {
   clearData(groupIds?: string[] | null): Promise<void>;
   listGroupIds(): Promise<string[]>;
   getGraphSnapshot(groupIds: string[] | null, limit?: number): Promise<GraphSnapshot>;
+  scanVectorsNeedingRefresh(
+    expectedDim: number,
+    groupIds?: string[] | null,
+    limit?: number,
+  ): Promise<VectorRefreshScanResult>;
+  updateTargetEmbedding(kind: VectorTargetKind, uuid: string, embedding: number[]): Promise<void>;
 
   // Ingestion job queue & ontology persistence
   createIngestionJob(job: IngestionJobRecord): Promise<void>;
@@ -366,6 +391,15 @@ export interface GraphStorageDriver {
     },
   ): Promise<BlueprintSearchHit[]>;
   deleteDesignBlueprint(uuid: string): Promise<boolean>;
+
+  resolveLearningRecordUuid(
+    kind: LearningRecordKind,
+    opts: {
+      uuid?: string | null;
+      groupId?: string | null;
+      identifier?: string | null;
+    },
+  ): Promise<{ uuid: string; group_id: string } | null>;
 
   getLearningStats(groupIds?: string[] | null): Promise<LearningStats>;
 }

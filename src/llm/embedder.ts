@@ -60,6 +60,7 @@ export class OpenAICompatibleEmbedder implements EmbedderClient {
           model: this.model,
           input: slice,
         }),
+        signal: AbortSignal.timeout(25_000),
       });
       const data = (await res.json().catch(() => ({}))) as OpenAIEmbeddingResponse;
       if (!res.ok || !data.data) {

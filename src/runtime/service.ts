@@ -16,7 +16,7 @@ import type { CrossEncoderClient, EmbedderClient, LLMClient } from '../llm/types
 import type { Env, EpisodeIngestionJobParams } from '../types/env.js';
 import { getDefaultGroupId } from '../types/env.js';
 import type { IngestionJobRecord } from '../types/graph.js';
-import type { RuntimeConfigStore } from './config-store.js';
+import { redactErrorSecrets, type RuntimeConfigStore } from './config-store.js';
 
 export interface RequestServiceContext {
   env: Env;
@@ -122,13 +122,14 @@ export function createRequestService(env: Env, overrides?: ServiceOverrides): Re
           body: JSON.stringify(params),
         });
         if (!res.ok) {
-          const text = await res.text();
+          const rawText = await res.text();
+          const safeText = redactErrorSecrets(rawText);
           await driver.updateIngestionJob(jobId, {
             status: 'failed',
-            error_message: `DO enqueue failed (${res.status}): ${text}`,
+            error_message: `DO enqueue failed (${res.status}): ${safeText}`,
             completed_at: new Date(),
           });
-          throw new Error(`Failed to enqueue episode in GroupSerialQueueDO: ${text}`);
+          throw new Error(`Failed to enqueue episode in GroupSerialQueueDO: ${safeText}`);
         }
         const data = (await res.json()) as { workflowInstanceId?: string | null };
         if (data.workflowInstanceId) {
@@ -159,6 +160,7 @@ export function createRequestService(env: Env, overrides?: ServiceOverrides): Re
           custom_extraction_instructions: params.customExtractionInstructions ?? null,
           previous_episode_uuids: params.previousEpisodeUuids ?? null,
           update_communities: params.updateCommunities,
+          strict_edge_types: params.strictEdgeTypes ?? false,
           saga: params.saga ?? null,
           saga_previous_episode_uuid: params.sagaPreviousEpisodeUuid ?? null,
         });
@@ -176,7 +178,7 @@ export function createRequestService(env: Env, overrides?: ServiceOverrides): Re
       } catch (err) {
         await driver.updateIngestionJob(jobId, {
           status: 'failed',
-          error_message: err instanceof Error ? err.message : String(err),
+          error_message: redactErrorSecrets(err instanceof Error ? err.message : String(err)),
           completed_at: new Date(),
         });
         throw err;

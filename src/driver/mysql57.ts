@@ -59,12 +59,21 @@ import {
   skillNeedsAttention,
 } from '../core/learning.js';
 import { computeSkillSuccessRate } from '../types/mcp.js';
-import type { GraphStorageDriver, SagaEpisodeContentRow } from './interface.js';
+import type {
+  GraphStorageDriver,
+  LearningRecordKind,
+  SagaEpisodeContentRow,
+  VectorRefreshCandidate,
+  VectorRefreshScanResult,
+  VectorTargetKind,
+} from './interface.js';
 import { MYSQL57_SCHEMA_STATEMENTS } from './schema.js';
 import {
   buildEdgeFilterSql,
   buildMySqlBooleanQuery,
   buildNodeGroupSql,
+  escapeLikePattern,
+  extractSqlLikeTerms,
   lexicalBm25Score,
   matchesEdgeFilters,
   matchesNodeFilters,
@@ -325,6 +334,8 @@ function isMissingTableError(err: unknown): boolean {
 export class MySQL57GraphDriver implements GraphStorageDriver {
   readonly providerName = 'mysql-5.7';
   private conn: Connection | null = null;
+  private connPromise: Promise<Connection> | null = null;
+  private readonly closedConns = new WeakSet<Connection>();
   private readonly options: MySQL57DriverOptions;
   private readonly maxVectorScanRows: number;
 
@@ -337,9 +348,13 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   }
 
   private async getConn(): Promise<Connection> {
-    if (!this.conn) {
+    if (this.conn) return this.conn;
+    if (this.connPromise) return this.connPromise;
+
+    this.connPromise = (async () => {
+      let conn: Connection;
       if (this.options.host) {
-        this.conn = await mysql.createConnection({
+        conn = await mysql.createConnection({
           host: this.options.host,
           port: this.options.port ?? 3306,
           user: this.options.user,
@@ -356,7 +371,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         const wantsSsl =
           this.options.ssl === true ||
           /[?&](?:ssl=(?:true|1)|ssl-?mode=(?:required?|verify_ca|verify_identity))/i.test(uri);
-        this.conn = await mysql.createConnection({
+        conn = await mysql.createConnection({
           uri,
           ...(wantsSsl ? { ssl: { rejectUnauthorized: false } } : {}),
           connectTimeout: 8000,
@@ -365,19 +380,120 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
           charset: 'utf8mb4',
         });
       }
+
+      const emitter = conn as unknown as { on?: (event: string, listener: (err?: unknown) => void) => void };
+      if (typeof emitter.on === 'function') {
+        const clearIfActive = () => {
+          if (this.conn === conn) {
+            this.conn = null;
+          }
+        };
+        emitter.on('error', clearIfActive);
+        emitter.on('end', clearIfActive);
+      }
+
+      this.conn = conn;
+      return conn;
+    })();
+
+    try {
+      return await this.connPromise;
+    } finally {
+      this.connPromise = null;
     }
-    return this.conn;
+  }
+
+  private isTransientConnectionError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: unknown; message?: unknown; fatal?: unknown };
+    const code = typeof e.code === 'string' ? e.code : '';
+    const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+    if (
+      code === 'PROTOCOL_CONNECTION_LOST' ||
+      code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+      code === 'PROTOCOL_ENQUEUE_AFTER_QUIT' ||
+      code === 'ECONNRESET' ||
+      code === 'ETIMEDOUT' ||
+      code === 'EPIPE'
+    ) {
+      return true;
+    }
+    return (
+      e.fatal === true ||
+      msg.includes('connection is in closed state') ||
+      msg.includes('connection lost') ||
+      msg.includes('closed state')
+    );
+  }
+
+  private async closeRawConn(target: Connection | null | undefined): Promise<void> {
+    if (!target || this.closedConns.has(target)) return;
+    this.closedConns.add(target);
+    const maybeDestroy = () => {
+      try {
+        (target as unknown as { destroy?: () => void }).destroy?.();
+      } catch {
+        // Ignore socket destroy failures
+      }
+    };
+    try {
+      await target.end();
+    } catch {
+      maybeDestroy();
+    }
+  }
+
+  private async resetConn(staleConn?: Connection | null): Promise<void> {
+    const target = staleConn ?? this.conn;
+    if (!staleConn || this.conn === staleConn) {
+      this.conn = null;
+    }
+    await this.closeRawConn(target);
+  }
+
+  private async withConnRecovery<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+    let conn = await this.getConn();
+    try {
+      return await fn(conn);
+    } catch (err) {
+      if (!this.isTransientConnectionError(err)) {
+        throw err;
+      }
+      await this.resetConn(conn);
+      conn = await this.getConn();
+      return await fn(conn);
+    }
   }
 
   private async queryRows(sql: string, params: unknown[] = []): Promise<RowDataPacket[]> {
-    const conn = await this.getConn();
-    const [rows] = await conn.query<RowDataPacket[]>(sql, params);
-    return rows;
+    return this.withConnRecovery(async (conn) => {
+      const [rows] = await conn.query<RowDataPacket[]>(sql, params);
+      return rows;
+    });
   }
 
   private async exec(sql: string, params: unknown[] = []): Promise<void> {
-    const conn = await this.getConn();
-    await conn.query(sql, params);
+    await this.withConnRecovery(async (conn) => {
+      await conn.query(sql, params);
+    });
+  }
+
+  private async resolveCreatedAtCursor(
+    table: 'episodic_nodes' | 'entity_nodes' | 'entity_edges',
+    uuidCursor?: string | null,
+  ): Promise<{ clause: string; params: unknown[] }> {
+    if (!uuidCursor) return { clause: '', params: [] };
+    const rows = await this.queryRows(`SELECT created_at FROM ${table} WHERE uuid = ? LIMIT 1`, [
+      uuidCursor,
+    ]);
+    const cursorCreatedAt = rows[0]?.created_at;
+    if (!cursorCreatedAt) {
+      return { clause: ' AND uuid < ?', params: [uuidCursor] };
+    }
+    return {
+      clause: ' AND (created_at < ? OR (created_at = ? AND uuid < ?))',
+      params: [cursorCreatedAt, cursorCreatedAt, uuidCursor],
+    };
   }
 
   async ping(): Promise<boolean> {
@@ -400,12 +516,13 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   }
 
   async close(): Promise<void> {
+    if (this.connPromise) {
+      await this.connPromise.catch(() => null);
+    }
     if (this.conn) {
-      try {
-        await this.conn.end();
-      } finally {
-        this.conn = null;
-      }
+      const active = this.conn;
+      this.conn = null;
+      await this.closeRawConn(active);
     }
   }
 
@@ -476,13 +593,9 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     uuidCursor?: string | null,
   ): Promise<EpisodicNode[]> {
     if (groupIds.length === 0) return [];
-    const params: unknown[] = [...groupIds];
-    let sql = `SELECT * FROM episodic_nodes WHERE group_id IN (${placeholders(groupIds.length)})`;
-    if (uuidCursor) {
-      sql += ' AND uuid < ?';
-      params.push(uuidCursor);
-    }
-    sql += ' ORDER BY created_at DESC, uuid DESC';
+    const cursor = await this.resolveCreatedAtCursor('episodic_nodes', uuidCursor);
+    const params: unknown[] = [...groupIds, ...cursor.params];
+    let sql = `SELECT * FROM episodic_nodes WHERE group_id IN (${placeholders(groupIds.length)})${cursor.clause} ORDER BY created_at DESC, uuid DESC`;
     if (limit !== null && limit !== undefined) {
       sql += ' LIMIT ?';
       params.push(limit);
@@ -617,12 +730,31 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   ): Promise<EntityNode[]> {
     const entries = Object.entries(attributes);
     if (entries.length === 0) return [];
+    const requiredLabels = (labels ?? []).filter((l) => l !== 'Entity');
+    const clauses = ['group_id = ?'];
+    const params: unknown[] = [groupId];
+
+    // Push attribute key/scalar-value & label filters into SQL LIKE clauses and cap scanned rows.
+    for (const [key, val] of entries.slice(0, 4)) {
+      clauses.push('attributes_json LIKE ?');
+      const isScalar =
+        typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean';
+      const fragment = isScalar
+        ? `${JSON.stringify(key)}:${JSON.stringify(val)}`
+        : JSON.stringify(key);
+      params.push(`%${escapeLikePattern(fragment)}%`);
+    }
+    for (const label of requiredLabels.slice(0, 3)) {
+      clauses.push('labels_json LIKE ?');
+      params.push(`%${escapeLikePattern(JSON.stringify(label))}%`);
+    }
+
+    const scanCap = Math.min(this.maxVectorScanRows, Math.max(limit * 20, 200));
     const rows = await this.queryRows(
       `SELECT uuid, group_id, name, labels_json, summary, attributes_json, created_at
-       FROM entity_nodes WHERE group_id = ? ORDER BY created_at ASC`,
-      [groupId],
+       FROM entity_nodes WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC LIMIT ?`,
+      [...params, scanCap],
     );
-    const requiredLabels = (labels ?? []).filter((l) => l !== 'Entity');
     const matched: EntityNode[] = [];
     for (const row of rows) {
       const node = mapEntityRow(row, false);
@@ -648,13 +780,9 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     const cols = withEmbeddings
       ? 'uuid, group_id, name, labels_json, summary, attributes_json, name_embedding, created_at'
       : 'uuid, group_id, name, labels_json, summary, attributes_json, created_at';
-    const params: unknown[] = [...groupIds];
-    let sql = `SELECT ${cols} FROM entity_nodes WHERE group_id IN (${placeholders(groupIds.length)})`;
-    if (uuidCursor) {
-      sql += ' AND uuid < ?';
-      params.push(uuidCursor);
-    }
-    sql += ' ORDER BY created_at DESC, uuid DESC';
+    const cursor = await this.resolveCreatedAtCursor('entity_nodes', uuidCursor);
+    const params: unknown[] = [...groupIds, ...cursor.params];
+    let sql = `SELECT ${cols} FROM entity_nodes WHERE group_id IN (${placeholders(groupIds.length)})${cursor.clause} ORDER BY created_at DESC, uuid DESC`;
     if (limit !== null && limit !== undefined) {
       sql += ' LIMIT ?';
       params.push(limit);
@@ -797,13 +925,9 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     const cols = withEmbeddings
       ? 'uuid, group_id, source_node_uuid, target_node_uuid, name, fact, fact_embedding, episodes_json, attributes_json, created_at, valid_at, invalid_at, expired_at, reference_time'
       : 'uuid, group_id, source_node_uuid, target_node_uuid, name, fact, episodes_json, attributes_json, created_at, valid_at, invalid_at, expired_at, reference_time';
-    const params: unknown[] = [...groupIds];
-    let sql = `SELECT ${cols} FROM entity_edges WHERE group_id IN (${placeholders(groupIds.length)})`;
-    if (uuidCursor) {
-      sql += ' AND uuid < ?';
-      params.push(uuidCursor);
-    }
-    sql += ' ORDER BY created_at DESC, uuid DESC';
+    const cursor = await this.resolveCreatedAtCursor('entity_edges', uuidCursor);
+    const params: unknown[] = [...groupIds, ...cursor.params];
+    let sql = `SELECT ${cols} FROM entity_edges WHERE group_id IN (${placeholders(groupIds.length)})${cursor.clause} ORDER BY created_at DESC, uuid DESC`;
     if (limit !== null && limit !== undefined) {
       sql += ' LIMIT ?';
       params.push(limit);
@@ -1111,6 +1235,80 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     );
   }
 
+  async repairSagaOnEpisodeRemoval(episodeUuid: string, groupId: string): Promise<void> {
+    const prevRows = await this.queryRows(
+      'SELECT source_node_uuid FROM next_episode_edges WHERE target_node_uuid = ? AND group_id = ?',
+      [episodeUuid, groupId],
+    );
+    const nextRows = await this.queryRows(
+      'SELECT target_node_uuid FROM next_episode_edges WHERE source_node_uuid = ? AND group_id = ?',
+      [episodeUuid, groupId],
+    );
+    const prevIds = prevRows.map((r) => String(r.source_node_uuid));
+    const nextIds = nextRows.map((r) => String(r.target_node_uuid));
+
+    if (prevIds.length > 0 && nextIds.length > 0) {
+      const nowStr = toMySqlDateTime(new Date());
+      for (const prev of prevIds) {
+        for (const next of nextIds) {
+          if (prev === next) continue;
+          await this.exec(
+            `INSERT INTO next_episode_edges (uuid, group_id, source_node_uuid, target_node_uuid, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)`,
+            [crypto.randomUUID(), groupId, prev, next, nowStr],
+          );
+        }
+      }
+    }
+
+    // Repair first_episode_uuid / last_episode_uuid pointers on sagas anchored at this episode
+    const affectedSagas = await this.queryRows(
+      'SELECT uuid, first_episode_uuid, last_episode_uuid FROM saga_nodes WHERE group_id = ? AND (first_episode_uuid = ? OR last_episode_uuid = ?)',
+      [groupId, episodeUuid, episodeUuid],
+    );
+    for (const sRow of affectedSagas) {
+      const sagaUuid = String(sRow.uuid);
+      let firstUuid = sRow.first_episode_uuid ? String(sRow.first_episode_uuid) : null;
+      let lastUuid = sRow.last_episode_uuid ? String(sRow.last_episode_uuid) : null;
+
+      if (firstUuid === episodeUuid) {
+        if (nextIds.length > 0) {
+          firstUuid = nextIds[0]!;
+        } else {
+          const earliest = await this.queryRows(
+            `SELECT ep.uuid FROM episodic_nodes ep
+             INNER JOIN has_episode_edges he ON he.target_node_uuid = ep.uuid
+             WHERE he.source_node_uuid = ? AND ep.group_id = ? AND ep.uuid <> ?
+             ORDER BY ep.valid_at ASC, ep.created_at ASC LIMIT 1`,
+            [sagaUuid, groupId, episodeUuid],
+          );
+          firstUuid = earliest[0] ? String(earliest[0].uuid) : null;
+        }
+      }
+
+      if (lastUuid === episodeUuid) {
+        if (prevIds.length > 0) {
+          lastUuid = prevIds[0]!;
+        } else {
+          const latest = await this.queryRows(
+            `SELECT ep.uuid FROM episodic_nodes ep
+             INNER JOIN has_episode_edges he ON he.target_node_uuid = ep.uuid
+             WHERE he.source_node_uuid = ? AND ep.group_id = ? AND ep.uuid <> ?
+             ORDER BY ep.valid_at DESC, ep.created_at DESC LIMIT 1`,
+            [sagaUuid, groupId, episodeUuid],
+          );
+          lastUuid = latest[0] ? String(latest[0].uuid) : null;
+        }
+      }
+
+      await this.exec(
+        'UPDATE saga_nodes SET first_episode_uuid = ?, last_episode_uuid = ? WHERE uuid = ?',
+        [firstUuid, lastUuid, sagaUuid],
+      );
+    }
+  }
+
   async getSagaPreviousEpisodeUuid(
     sagaUuid: string,
     excludeEpisodeUuid: string,
@@ -1165,8 +1363,8 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     limit: number,
   ): Promise<EntityNode[]> {
     const boolQuery = buildMySqlBooleanQuery(query);
-    const tokens = sanitizeFulltextTokens(query);
-    if (!boolQuery && tokens.length === 0) return [];
+    const likeTokens = extractSqlLikeTerms(query, 10);
+    if (!boolQuery && likeTokens.length === 0) return [];
 
     const { clauses, params } = buildNodeGroupSql(groupIds, 'n');
     const whereBase = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1190,27 +1388,25 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       }
     }
 
-    if (candidates.length < limit) {
-      const likeTokens = tokens.slice(0, 6);
-      if (likeTokens.length > 0) {
-        const likeOr = likeTokens.map(() => '(n.name LIKE ? OR n.summary LIKE ?)').join(' OR ');
-        const likeParams: unknown[] = [];
-        for (const t of likeTokens) {
-          likeParams.push(`%${t}%`, `%${t}%`);
-        }
-        const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
-        const rows = await this.queryRows(
-          `SELECT n.uuid, n.group_id, n.name, n.labels_json, n.summary, n.attributes_json, n.created_at
-           FROM entity_nodes n ${whereSql} LIMIT ?`,
-          [...params, ...likeParams, Math.min(this.maxVectorScanRows, limit * 8)],
-        );
-        const seen = new Set(candidates.map((c) => c.uuid));
-        for (const r of rows) {
-          const node = mapEntityRow(r, false);
-          if (!seen.has(node.uuid)) {
-            candidates.push(node);
-            seen.add(node.uuid);
-          }
+    if (candidates.length < limit && likeTokens.length > 0) {
+      const likeOr = likeTokens.map(() => '(n.name LIKE ? OR n.summary LIKE ?)').join(' OR ');
+      const likeParams: unknown[] = [];
+      for (const t of likeTokens) {
+        const pat = `%${escapeLikePattern(t)}%`;
+        likeParams.push(pat, pat);
+      }
+      const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
+      const rows = await this.queryRows(
+        `SELECT n.uuid, n.group_id, n.name, n.labels_json, n.summary, n.attributes_json, n.created_at
+         FROM entity_nodes n ${whereSql} LIMIT ?`,
+        [...params, ...likeParams, Math.min(this.maxVectorScanRows, limit * 8)],
+      );
+      const seen = new Set(candidates.map((c) => c.uuid));
+      for (const r of rows) {
+        const node = mapEntityRow(r, false);
+        if (!seen.has(node.uuid)) {
+          candidates.push(node);
+          seen.add(node.uuid);
         }
       }
     }
@@ -1250,7 +1446,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       const node = mapEntityRow(row, false);
       if (!matchesNodeFilters(node, searchFilter, groupIds)) continue;
       const vec = decodeVectorBlob(row.name_embedding as Buffer | null);
-      if (!vec) continue;
+      if (!vec || vec.length !== queryNorm.length) continue;
       const score = dotProductNormalized(queryNorm, vec);
       if (score > minScore) {
         scored.push({ node, score });
@@ -1272,7 +1468,15 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     const discovered = new Set<string>();
     let frontier = Array.from(new Set(originNodeUuids));
 
-    for (let depth = 0; depth < bfsMaxDepth && frontier.length > 0 && discovered.size < limit * 3; depth++) {
+    const hasPostFilter = Boolean(
+      (searchFilter.node_labels && searchFilter.node_labels.length > 0) ||
+        (searchFilter.property_filters && searchFilter.property_filters.length > 0),
+    );
+    for (
+      let depth = 0;
+      depth < bfsMaxDepth && frontier.length > 0 && (hasPostFilter || discovered.size < limit * 3);
+      depth++
+    ) {
       const nextFrontier = new Set<string>();
       const ph = placeholders(frontier.length);
       const groupFilter =
@@ -1280,15 +1484,16 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       const groupParams = groupIds && groupIds.length > 0 ? groupIds : [];
 
       const edgeRows = await this.queryRows(
-        `SELECT target_node_uuid FROM entity_edges WHERE source_node_uuid IN (${ph})${groupFilter}`,
-        [...frontier, ...groupParams],
+        `SELECT source_node_uuid, target_node_uuid FROM entity_edges WHERE (source_node_uuid IN (${ph}) OR target_node_uuid IN (${ph}))${groupFilter}`,
+        [...frontier, ...frontier, ...groupParams],
       );
       for (const row of edgeRows) {
-        const target = String(row.target_node_uuid);
-        if (!visited.has(target)) {
-          visited.add(target);
-          discovered.add(target);
-          nextFrontier.add(target);
+        for (const candidate of [String(row.source_node_uuid), String(row.target_node_uuid)]) {
+          if (!visited.has(candidate)) {
+            visited.add(candidate);
+            discovered.add(candidate);
+            nextFrontier.add(candidate);
+          }
         }
       }
 
@@ -1322,8 +1527,8 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     limit: number,
   ): Promise<EntityEdge[]> {
     const boolQuery = buildMySqlBooleanQuery(query);
-    const tokens = sanitizeFulltextTokens(query);
-    if (!boolQuery && tokens.length === 0) return [];
+    const likeTokens = extractSqlLikeTerms(query, 10);
+    if (!boolQuery && likeTokens.length === 0) return [];
 
     const { clauses, params } = buildEdgeFilterSql(searchFilter, groupIds, 'e');
     const whereBase = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1348,28 +1553,26 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       }
     }
 
-    if (candidates.length < limit) {
-      const likeTokens = tokens.slice(0, 6);
-      if (likeTokens.length > 0) {
-        const likeOr = likeTokens.map(() => '(e.name LIKE ? OR e.fact LIKE ?)').join(' OR ');
-        const likeParams: unknown[] = [];
-        for (const t of likeTokens) {
-          likeParams.push(`%${t}%`, `%${t}%`);
-        }
-        const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
-        const rows = await this.queryRows(
-          `SELECT e.uuid, e.group_id, e.source_node_uuid, e.target_node_uuid, e.name, e.fact,
-                  e.episodes_json, e.attributes_json, e.created_at, e.valid_at, e.invalid_at, e.expired_at, e.reference_time
-           FROM entity_edges e ${whereSql} LIMIT ?`,
-          [...params, ...likeParams, Math.min(this.maxVectorScanRows, limit * 8)],
-        );
-        const seen = new Set(candidates.map((c) => c.uuid));
-        for (const r of rows) {
-          const edge = mapEntityEdgeRow(r, false);
-          if (!seen.has(edge.uuid)) {
-            candidates.push(edge);
-            seen.add(edge.uuid);
-          }
+    if (candidates.length < limit && likeTokens.length > 0) {
+      const likeOr = likeTokens.map(() => '(e.name LIKE ? OR e.fact LIKE ?)').join(' OR ');
+      const likeParams: unknown[] = [];
+      for (const t of likeTokens) {
+        const pat = `%${escapeLikePattern(t)}%`;
+        likeParams.push(pat, pat);
+      }
+      const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
+      const rows = await this.queryRows(
+        `SELECT e.uuid, e.group_id, e.source_node_uuid, e.target_node_uuid, e.name, e.fact,
+                e.episodes_json, e.attributes_json, e.created_at, e.valid_at, e.invalid_at, e.expired_at, e.reference_time
+         FROM entity_edges e ${whereSql} LIMIT ?`,
+        [...params, ...likeParams, Math.min(this.maxVectorScanRows, limit * 8)],
+      );
+      const seen = new Set(candidates.map((c) => c.uuid));
+      for (const r of rows) {
+        const edge = mapEntityEdgeRow(r, false);
+        if (!seen.has(edge.uuid)) {
+          candidates.push(edge);
+          seen.add(edge.uuid);
         }
       }
     }
@@ -1429,7 +1632,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
 
     const scored: Array<{ edge: EntityEdge; score: number }> = [];
     for (const item of parsed) {
-      if (!item.vec) continue;
+      if (!item.vec || item.vec.length !== queryNorm.length) continue;
       if (!matchesEdgeFilters(item.edge, searchFilter, groupIds, nodeLookup)) continue;
       const score = dotProductNormalized(queryNorm, item.vec);
       if (score > minScore) {
@@ -1452,11 +1655,19 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     const collectedEdges = new Map<string, EntityEdge>();
     let frontier = Array.from(new Set(originNodeUuids));
 
-    for (let depth = 0; depth < bfsMaxDepth && frontier.length > 0 && collectedEdges.size < limit * 3; depth++) {
+    const hasPostFilter = Boolean(
+      (searchFilter.node_labels && searchFilter.node_labels.length > 0) ||
+        (searchFilter.property_filters && searchFilter.property_filters.length > 0),
+    );
+    for (
+      let depth = 0;
+      depth < bfsMaxDepth && frontier.length > 0 && (hasPostFilter || collectedEdges.size < limit * 3);
+      depth++
+    ) {
       const nextFrontier = new Set<string>();
       const ph = placeholders(frontier.length);
       const { clauses, params } = buildEdgeFilterSql(searchFilter, groupIds, 'e');
-      clauses.push(`e.source_node_uuid IN (${ph})`);
+      clauses.push(`(e.source_node_uuid IN (${ph}) OR e.target_node_uuid IN (${ph}))`);
 
       const rows = await this.queryRows(
         `SELECT e.uuid, e.group_id, e.source_node_uuid, e.target_node_uuid, e.name, e.fact,
@@ -1464,13 +1675,17 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
          FROM entity_edges e
          WHERE ${clauses.join(' AND ')}
          LIMIT ?`,
-        [...params, ...frontier, limit * 4],
+        [...params, ...frontier, ...frontier, limit * 4],
       );
 
       for (const r of rows) {
         const edge = mapEntityEdgeRow(r, false);
         if (!collectedEdges.has(edge.uuid)) {
           collectedEdges.set(edge.uuid, edge);
+        }
+        if (!visitedNodes.has(edge.source_node_uuid)) {
+          visitedNodes.add(edge.source_node_uuid);
+          nextFrontier.add(edge.source_node_uuid);
         }
         if (!visitedNodes.has(edge.target_node_uuid)) {
           visitedNodes.add(edge.target_node_uuid);
@@ -1511,8 +1726,8 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     limit: number,
   ): Promise<EpisodicNode[]> {
     const boolQuery = buildMySqlBooleanQuery(query);
-    const tokens = sanitizeFulltextTokens(query);
-    if (!boolQuery && tokens.length === 0) return [];
+    const likeTokens = extractSqlLikeTerms(query, 10);
+    if (!boolQuery && likeTokens.length === 0) return [];
 
     const { clauses, params } = buildNodeGroupSql(groupIds, 'ep');
     const whereBase = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1535,15 +1750,19 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       }
     }
 
-    if (candidates.length < limit && tokens.length > 0) {
-      const likeTokens = tokens.slice(0, 6);
-      const likeOr = likeTokens.map(() => '(ep.name LIKE ? OR ep.content LIKE ?)').join(' OR ');
+    if (candidates.length < limit && likeTokens.length > 0) {
+      const likeOr = likeTokens
+        .map(() => '(ep.name LIKE ? OR ep.content LIKE ? OR ep.source_description LIKE ?)')
+        .join(' OR ');
       const likeParams: unknown[] = [];
-      for (const t of likeTokens) likeParams.push(`%${t}%`, `%${t}%`);
+      for (const t of likeTokens) {
+        const pat = `%${escapeLikePattern(t)}%`;
+        likeParams.push(pat, pat, pat);
+      }
       const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
       const rows = await this.queryRows(
         `SELECT ep.* FROM episodic_nodes ep ${whereSql} LIMIT ?`,
-        [...params, ...likeParams, limit * 4],
+        [...params, ...likeParams, Math.min(this.maxVectorScanRows, limit * 8)],
       );
       const seen = new Set(candidates.map((c) => c.uuid));
       for (const r of rows) {
@@ -1572,8 +1791,8 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     limit: number,
   ): Promise<CommunityNode[]> {
     const boolQuery = buildMySqlBooleanQuery(query);
-    const tokens = sanitizeFulltextTokens(query);
-    if (!boolQuery && tokens.length === 0) return [];
+    const likeTokens = extractSqlLikeTerms(query, 10);
+    if (!boolQuery && likeTokens.length === 0) return [];
 
     const { clauses, params } = buildNodeGroupSql(groupIds, 'c');
     const whereBase = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1597,11 +1816,13 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       }
     }
 
-    if (candidates.length < limit && tokens.length > 0) {
-      const likeTokens = tokens.slice(0, 6);
+    if (candidates.length < limit && likeTokens.length > 0) {
       const likeOr = likeTokens.map(() => '(c.name LIKE ? OR c.summary LIKE ?)').join(' OR ');
       const likeParams: unknown[] = [];
-      for (const t of likeTokens) likeParams.push(`%${t}%`, `%${t}%`);
+      for (const t of likeTokens) {
+        const pat = `%${escapeLikePattern(t)}%`;
+        likeParams.push(pat, pat);
+      }
       const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
       const rows = await this.queryRows(
         `SELECT c.uuid, c.group_id, c.name, c.labels_json, c.summary, c.created_at
@@ -1649,7 +1870,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     const scored: Array<{ comm: CommunityNode; score: number }> = [];
     for (const row of rows) {
       const vec = decodeVectorBlob(row.name_embedding as Buffer | null);
-      if (!vec) continue;
+      if (!vec || vec.length !== queryNorm.length) continue;
       const score = dotProductNormalized(queryNorm, vec);
       if (score > minScore) {
         scored.push({ comm: mapCommunityRow(row, false), score });
@@ -1818,19 +2039,61 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       };
     }
 
-    const [nodes, edges, episodes, communities, sagas] = await Promise.all([
+    const ph = placeholders(resolvedGroups.length);
+    const [
+      initialNodes,
+      edges,
+      episodes,
+      communities,
+      sagas,
+      commEdgeRows,
+      entityCountRows,
+      edgeCountRows,
+      invalidEdgeCountRows,
+      episodeCountRows,
+      commCountRows,
+      sagaCountRows,
+    ] = await Promise.all([
       this.getEntityNodesByGroupIds(resolvedGroups, limit),
       this.getEntityEdgesByGroupIds(resolvedGroups, limit * 2),
       this.getEpisodicNodesByGroupIds(resolvedGroups, limit),
       this.getCommunityNodesByGroupIds(resolvedGroups, limit),
       this.getSagasByGroupIds(resolvedGroups),
+      this.queryRows(`SELECT * FROM community_edges WHERE group_id IN (${ph}) LIMIT ?`, [
+        ...resolvedGroups,
+        limit * 4,
+      ]),
+      this.queryRows(`SELECT COUNT(*) AS cnt FROM entity_nodes WHERE group_id IN (${ph})`, resolvedGroups),
+      this.queryRows(`SELECT COUNT(*) AS cnt FROM entity_edges WHERE group_id IN (${ph})`, resolvedGroups),
+      this.queryRows(
+        `SELECT COUNT(*) AS cnt FROM entity_edges WHERE group_id IN (${ph}) AND (invalid_at IS NOT NULL OR expired_at IS NOT NULL)`,
+        resolvedGroups,
+      ),
+      this.queryRows(`SELECT COUNT(*) AS cnt FROM episodic_nodes WHERE group_id IN (${ph})`, resolvedGroups),
+      this.queryRows(`SELECT COUNT(*) AS cnt FROM community_nodes WHERE group_id IN (${ph})`, resolvedGroups),
+      this.queryRows(`SELECT COUNT(*) AS cnt FROM saga_nodes WHERE group_id IN (${ph})`, resolvedGroups),
     ]);
 
-    const ph = placeholders(resolvedGroups.length);
-    const commEdgeRows = await this.queryRows(
-      `SELECT * FROM community_edges WHERE group_id IN (${ph}) LIMIT ?`,
-      [...resolvedGroups, limit * 4],
-    );
+    const resolvedGroupSet = new Set(resolvedGroups);
+    const nodeMap = new Map(initialNodes.map((n) => [n.uuid, n]));
+    const missingEndpointIds = new Set<string>();
+    for (const edge of edges) {
+      if (!nodeMap.has(edge.source_node_uuid)) missingEndpointIds.add(edge.source_node_uuid);
+      if (!nodeMap.has(edge.target_node_uuid)) missingEndpointIds.add(edge.target_node_uuid);
+    }
+    if (missingEndpointIds.size > 0) {
+      const allMissing = Array.from(missingEndpointIds);
+      for (let i = 0; i < allMissing.length; i += 500) {
+        const extraNodes = await this.getEntityNodesByUuids(allMissing.slice(i, i + 500));
+        for (const node of extraNodes) {
+          if (resolvedGroupSet.has(node.group_id) && !nodeMap.has(node.uuid)) {
+            nodeMap.set(node.uuid, node);
+          }
+        }
+      }
+    }
+
+    const nodes = Array.from(nodeMap.values());
     const community_edges = commEdgeRows.map(mapCommunityEdgeRow);
 
     return {
@@ -1842,12 +2105,15 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       community_edges,
       sagas,
       counts: {
-        entities: nodes.length,
-        edges: edges.length,
-        episodes: episodes.length,
-        communities: communities.length,
-        sagas: sagas.length,
-        invalidated_edges: edges.filter((e) => e.invalid_at !== null || e.expired_at !== null).length,
+        entities: Number(entityCountRows[0]?.cnt ?? nodes.length),
+        edges: Number(edgeCountRows[0]?.cnt ?? edges.length),
+        episodes: Number(episodeCountRows[0]?.cnt ?? episodes.length),
+        communities: Number(commCountRows[0]?.cnt ?? communities.length),
+        sagas: Number(sagaCountRows[0]?.cnt ?? sagas.length),
+        invalidated_edges: Number(
+          invalidEdgeCountRows[0]?.cnt ??
+            edges.filter((e) => e.invalid_at !== null || e.expired_at !== null).length,
+        ),
       },
     };
   }
@@ -2558,8 +2824,8 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   ): Promise<SessionSearchHit[]> {
     return this.withLearningTables(async () => {
       const boolQuery = buildMySqlBooleanQuery(query);
-      const tokens = sanitizeFulltextTokens(query);
-      if (!boolQuery && tokens.length === 0) return [];
+      const likeTokens = extractSqlLikeTerms(query, 10);
+      if (!boolQuery && likeTokens.length === 0) return [];
 
       const { clauses, params } = buildNodeGroupSql(groupIds, 's');
       const whereBase = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -2585,13 +2851,15 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         }
       }
 
-      if (candidates.length < limit && tokens.length > 0) {
-        const likeTokens = tokens.slice(0, 6);
+      if (candidates.length < limit && likeTokens.length > 0) {
         const likeOr = likeTokens
           .map(() => '(s.title LIKE ? OR s.summary LIKE ? OR s.transcript_excerpt LIKE ?)')
           .join(' OR ');
         const likeParams: unknown[] = [];
-        for (const t of likeTokens) likeParams.push(`%${t}%`, `%${t}%`, `%${t}%`);
+        for (const t of likeTokens) {
+          const pat = `%${escapeLikePattern(t)}%`;
+          likeParams.push(pat, pat, pat);
+        }
         const whereSql = whereBase ? `${whereBase} AND (${likeOr})` : `WHERE (${likeOr})`;
         const rows = await this.queryRows(
           `SELECT s.* FROM session_digests s ${whereSql} ORDER BY s.updated_at DESC LIMIT ?`,
@@ -3127,17 +3395,261 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     });
   }
 
+  async scanVectorsNeedingRefresh(
+    expectedDim: number,
+    groupIds?: string[] | null,
+    limit = 50,
+  ): Promise<VectorRefreshScanResult> {
+    const specs: Array<{
+      kind: VectorTargetKind;
+      table: string;
+      col: string;
+      nonEmptyClause: string;
+      learning: boolean;
+      toText: (row: RowDataPacket) => string;
+    }> = [
+      {
+        kind: 'entity',
+        table: 'entity_nodes',
+        col: 'name_embedding',
+        nonEmptyClause: "TRIM(name) <> ''",
+        learning: false,
+        toText: (r) => String(r.name ?? ''),
+      },
+      {
+        kind: 'edge',
+        table: 'entity_edges',
+        col: 'fact_embedding',
+        nonEmptyClause: "TRIM(fact) <> ''",
+        learning: false,
+        toText: (r) => String(r.fact ?? ''),
+      },
+      {
+        kind: 'community',
+        table: 'community_nodes',
+        col: 'name_embedding',
+        nonEmptyClause: "TRIM(name) <> ''",
+        learning: false,
+        toText: (r) => String(r.name ?? ''),
+      },
+      {
+        kind: 'skill',
+        table: 'agent_skills',
+        col: 'embedding',
+        nonEmptyClause: "(TRIM(slug) <> '' OR TRIM(name) <> '')",
+        learning: true,
+        toText: (r) => buildSkillSearchDocument(mapSkillRow(r, false)),
+      },
+      {
+        kind: 'pitfall',
+        table: 'pitfall_records',
+        col: 'embedding',
+        nonEmptyClause: "(TRIM(slug) <> '' OR TRIM(title) <> '')",
+        learning: true,
+        toText: (r) => buildPitfallSearchDocument(mapPitfallRow(r, false)),
+      },
+      {
+        kind: 'blueprint',
+        table: 'design_blueprints',
+        col: 'embedding',
+        nonEmptyClause: "(TRIM(slug) <> '' OR TRIM(title) <> '')",
+        learning: true,
+        toText: (r) => buildBlueprintSearchDocument(mapBlueprintRow(r, false)),
+      },
+    ];
+
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const groupClause = hasGroups ? `group_id IN (${placeholders(groupIds!.length)})` : '';
+    const groupParams = hasGroups ? [...groupIds!] : [];
+    const safeLimit = Math.max(0, limit);
+
+    let mismatched_count = 0;
+    let missing_count = 0;
+    const candidates: VectorRefreshCandidate[] = [];
+
+    for (const spec of specs) {
+      const runForSpec = async () => {
+        const countWhere = groupClause
+          ? `WHERE ${spec.nonEmptyClause} AND ${groupClause}`
+          : `WHERE ${spec.nonEmptyClause}`;
+        const countRows = await this.queryRows(
+          `SELECT
+             SUM(CASE WHEN ${spec.col} IS NULL OR embedding_dim = 0 THEN 1 ELSE 0 END) AS missing_cnt,
+             SUM(CASE WHEN ${spec.col} IS NOT NULL AND embedding_dim > 0 AND embedding_dim <> ? THEN 1 ELSE 0 END) AS mismatch_cnt
+           FROM ${spec.table} ${countWhere}`,
+          [expectedDim, ...groupParams],
+        );
+        missing_count += Number(countRows[0]?.missing_cnt ?? 0);
+        mismatched_count += Number(countRows[0]?.mismatch_cnt ?? 0);
+
+        const remaining = safeLimit - candidates.length;
+        if (remaining <= 0) return;
+
+        const filterClauses = [
+          spec.nonEmptyClause,
+          `(${spec.col} IS NULL OR embedding_dim = 0 OR embedding_dim <> ?)`,
+        ];
+        const filterParams: unknown[] = [expectedDim];
+        if (groupClause) {
+          filterClauses.push(groupClause);
+          filterParams.push(...groupParams);
+        }
+        const rows = await this.queryRows(
+          `SELECT * FROM ${spec.table} WHERE ${filterClauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`,
+          [...filterParams, remaining],
+        );
+        for (const r of rows) {
+          const text = spec.toText(r).trim();
+          if (!text) continue;
+          candidates.push({
+            kind: spec.kind,
+            uuid: String(r.uuid),
+            group_id: String(r.group_id),
+            text,
+            current_dim: Number(r.embedding_dim ?? 0),
+          });
+        }
+      };
+
+      if (spec.learning) {
+        await this.withLearningTables(runForSpec);
+      } else {
+        await runForSpec();
+      }
+    }
+
+    return {
+      expected_dim: expectedDim,
+      mismatched_count,
+      missing_count,
+      candidates,
+    };
+  }
+
+  async updateTargetEmbedding(kind: VectorTargetKind, uuid: string, embedding: number[]): Promise<void> {
+    const tableMap: Record<VectorTargetKind, { table: string; col: string; learning: boolean }> = {
+      entity: { table: 'entity_nodes', col: 'name_embedding', learning: false },
+      edge: { table: 'entity_edges', col: 'fact_embedding', learning: false },
+      community: { table: 'community_nodes', col: 'name_embedding', learning: false },
+      skill: { table: 'agent_skills', col: 'embedding', learning: true },
+      pitfall: { table: 'pitfall_records', col: 'embedding', learning: true },
+      blueprint: { table: 'design_blueprints', col: 'embedding', learning: true },
+    };
+    const spec = tableMap[kind];
+    const blob = encodeVectorBlob(embedding);
+    const dim = embedding.length;
+
+    if (spec.learning) {
+      await this.withLearningTables(() =>
+        this.exec(
+          `UPDATE ${spec.table} SET ${spec.col} = ?, embedding_dim = ?, updated_at = ? WHERE uuid = ?`,
+          [blob, dim, toMySqlDateTime(new Date()), uuid],
+        ),
+      );
+    } else {
+      await this.exec(
+        `UPDATE ${spec.table} SET ${spec.col} = ?, embedding_dim = ? WHERE uuid = ?`,
+        [blob, dim, uuid],
+      );
+    }
+  }
+
+  async resolveLearningRecordUuid(
+    kind: LearningRecordKind,
+    opts: {
+      uuid?: string | null;
+      groupId?: string | null;
+      identifier?: string | null;
+    },
+  ): Promise<{ uuid: string; group_id: string } | null> {
+    return this.withLearningTables(async () => {
+      const tableConfig: Record<LearningRecordKind, { table: string; idCol: string; normalize: boolean }> = {
+        skill: { table: 'agent_skills', idCol: 'slug', normalize: true },
+        pitfall: { table: 'pitfall_records', idCol: 'slug', normalize: true },
+        blueprint: { table: 'design_blueprints', idCol: 'slug', normalize: true },
+        session_digest: { table: 'session_digests', idCol: 'session_id', normalize: false },
+      };
+      const spec = tableConfig[kind];
+      const uuid = opts.uuid?.trim() || '';
+      const groupId = opts.groupId?.trim() || '';
+      const rawId = opts.identifier?.trim() || '';
+
+      if (uuid) {
+        const rows = await this.queryRows(
+          `SELECT uuid, group_id FROM ${spec.table} WHERE uuid = ? LIMIT 1`,
+          [uuid],
+        );
+        const hit = rows[0];
+        if (!hit) return null;
+        const foundGroup = String(hit.group_id);
+        if (groupId && foundGroup !== groupId) return null;
+        return { uuid: String(hit.uuid), group_id: foundGroup };
+      }
+
+      if (!rawId) return null;
+      const lookupVal = spec.normalize ? normalizeSkillSlug(rawId) : rawId;
+      if (groupId) {
+        const rows = await this.queryRows(
+          `SELECT uuid, group_id FROM ${spec.table} WHERE ${spec.idCol} = ? AND group_id = ? LIMIT 1`,
+          [lookupVal, groupId],
+        );
+        if (!rows[0]) return null;
+        return { uuid: String(rows[0].uuid), group_id: String(rows[0].group_id) };
+      }
+
+      const rows = await this.queryRows(
+        `SELECT uuid, group_id FROM ${spec.table} WHERE ${spec.idCol} = ? ORDER BY updated_at DESC LIMIT 2`,
+        [lookupVal],
+      );
+      if (rows.length === 0) return null;
+      if (rows.length > 1) {
+        throw new Error(
+          `Multiple ${kind} records share identifier '${lookupVal}'; provide group_id to disambiguate`,
+        );
+      }
+      return { uuid: String(rows[0]!.uuid), group_id: String(rows[0]!.group_id) };
+    });
+  }
+
   async getLearningStats(groupIds?: string[] | null): Promise<LearningStats> {
     return this.withLearningTables(async () => {
-      const [skills, traits, sessions, pitfalls, blueprints] = await Promise.all([
-        this.listSkills(groupIds, 'all', 200),
-        this.listUserProfileTraits(groupIds, null),
-        this.listSessionDigests(groupIds, 200),
-        this.listPitfalls(groupIds, 'active', 200),
-        this.listDesignBlueprints(groupIds, 'active', 200),
-      ]);
-      const activeSkills = skills.filter((s) => s.status === 'active');
-      const needsAttention = activeSkills
+      const hasGroups = Boolean(groupIds && groupIds.length > 0);
+      const groupClause = hasGroups ? `group_id IN (${placeholders(groupIds!.length)})` : '';
+      const groupParams = hasGroups ? [...groupIds!] : [];
+      const whereAll = groupClause ? `WHERE ${groupClause}` : '';
+      const whereActive = groupClause
+        ? `WHERE ${groupClause} AND status = 'active'`
+        : `WHERE status = 'active'`;
+
+      const [skillRows, profileRows, sessionRows, pitfallRows, blueprintRows, attentionRows] =
+        await Promise.all([
+          this.queryRows(
+            `SELECT COUNT(*) AS total_skills,
+                    SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_skills
+             FROM agent_skills ${whereAll}`,
+            groupParams,
+          ),
+          this.queryRows(`SELECT COUNT(*) AS cnt FROM user_profiles ${whereAll}`, groupParams),
+          this.queryRows(`SELECT COUNT(*) AS cnt FROM session_digests ${whereAll}`, groupParams),
+          this.queryRows(
+            `SELECT COUNT(*) AS active_pitfalls,
+                    SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS critical_pitfalls
+             FROM pitfall_records ${whereActive}`,
+            groupParams,
+          ),
+          this.queryRows(
+            `SELECT COUNT(*) AS active_blueprints FROM design_blueprints ${whereActive}`,
+            groupParams,
+          ),
+          this.queryRows(
+            `SELECT * FROM agent_skills ${whereActive} AND (failure_count >= 2 OR use_count >= 2)
+             ORDER BY failure_count DESC, updated_at DESC LIMIT 200`,
+            groupParams,
+          ),
+        ]);
+
+      const needsAttention = attentionRows
+        .map((r) => mapSkillRow(r, false))
         .filter(skillNeedsAttention)
         .map((s) => ({
           uuid: s.uuid,
@@ -3149,14 +3661,15 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
           failure_count: s.failure_count,
           success_rate: computeSkillSuccessRate(s) ?? 0,
         }));
+
       return {
-        total_skills: skills.length,
-        active_skills: activeSkills.length,
-        profile_traits: traits.length,
-        session_digests: sessions.length,
-        active_pitfalls: pitfalls.length,
-        critical_pitfalls: pitfalls.filter((p) => p.severity === 'critical').length,
-        active_blueprints: blueprints.length,
+        total_skills: Number(skillRows[0]?.total_skills ?? 0),
+        active_skills: Number(skillRows[0]?.active_skills ?? 0),
+        profile_traits: Number(profileRows[0]?.cnt ?? 0),
+        session_digests: Number(sessionRows[0]?.cnt ?? 0),
+        active_pitfalls: Number(pitfallRows[0]?.active_pitfalls ?? 0),
+        critical_pitfalls: Number(pitfallRows[0]?.critical_pitfalls ?? 0),
+        active_blueprints: Number(blueprintRows[0]?.active_blueprints ?? 0),
         skills_needing_attention: needsAttention,
       };
     });

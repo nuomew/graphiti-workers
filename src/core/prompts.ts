@@ -224,6 +224,38 @@ ${toPromptJson(ctx.node)}
   ];
 }
 
+export function buildExtractEdgeAttributesPrompt(ctx: {
+  previous_episodes: string[];
+  episode_content: string;
+  edge: { name: string; fact: string; attributes: Record<string, unknown> };
+  schema_fields: Array<{ name: string; type: string; description: string }>;
+}): ChatMessage[] {
+  return [
+    {
+      role: 'system',
+      content:
+        'You are a fact-edge attribute extraction specialist. ONLY emit attribute values explicitly stated in MESSAGES or FACT. Output strict JSON {"attributes": {...}} with no commentary.',
+    },
+    {
+      role: 'user',
+      content: `Populate the fact edge's attributes using only explicitly supported facts. Use null when unknown. Never copy schema descriptions or write explanations.
+
+<ATTRIBUTE SCHEMA>
+${toPromptJson(ctx.schema_fields)}
+</ATTRIBUTE SCHEMA>
+
+<MESSAGES>
+${toPromptJson(ctx.previous_episodes)}
+${toPromptJson(ctx.episode_content)}
+</MESSAGES>
+
+<FACT EDGE>
+${toPromptJson(ctx.edge)}
+</FACT EDGE>`,
+    },
+  ];
+}
+
 export function buildExtractEntitySummariesPrompt(ctx: {
   previous_episodes: string[];
   episode_content: string;

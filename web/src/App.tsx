@@ -319,11 +319,16 @@ export const App: React.FC = () => {
         >
           <Menu size={18} />
         </button>
-        <div className="mobile-brand" onClick={() => handleSelectPage('hub')}>
+        <button
+          type="button"
+          className="mobile-brand"
+          aria-label="返回总览主页"
+          onClick={() => handleSelectPage('hub')}
+        >
           <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="mobile-avatar" />
           <strong>GRAPHITI</strong>
           <span>ASTRA</span>
-        </div>
+        </button>
         <button
           type="button"
           className="schale-icon-btn"
@@ -340,20 +345,27 @@ export const App: React.FC = () => {
 
       {/* Left Sleek Blue Archive (SCHALE) Frosted Pure-White Sidebar */}
       <aside className={`schale-sidebar ${mobileNavOpen ? 'open' : ''}`} aria-label="主功能导航">
-        <div className="sidebar-brand" onClick={() => handleSelectPage('hub')}>
-          <div className="sidebar-avatar-ring">
-            <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="sidebar-avatar-img" />
-          </div>
-          <div className="sidebar-brand-text">
-            <div className="sidebar-brand-name">
-              <strong>ASTRA</strong>
-              <span>OS</span>
+        <div className="sidebar-brand">
+          <button
+            type="button"
+            className="sidebar-brand-trigger"
+            aria-label="返回总览主页"
+            onClick={() => handleSelectPage('hub')}
+          >
+            <div className="sidebar-avatar-ring">
+              <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="sidebar-avatar-img" />
             </div>
-            <div className={`sidebar-online-line ${isOnline ? 'online' : 'offline'}`}>
-              <span className="dot" />
-              <span>{isOnline ? '在线同步 · 24 MCP' : '待配置数据库'}</span>
+            <div className="sidebar-brand-text">
+              <div className="sidebar-brand-name">
+                <strong>ASTRA</strong>
+                <span>OS</span>
+              </div>
+              <div className={`sidebar-online-line ${isOnline ? 'online' : 'offline'}`}>
+                <span className="dot" />
+                <span>{isOnline ? '在线同步 · 26 MCP' : '待配置数据库'}</span>
+              </div>
             </div>
-          </div>
+          </button>
           {mobileNavOpen && (
             <button
               type="button"
@@ -559,6 +571,7 @@ export const App: React.FC = () => {
                 onClose={() => setDrawerOpen(false)}
                 onSetSearchCenter={(uuid) => {
                   setSearchCenterUuid(uuid);
+                  setSearchSeedQuery('');
                   setPage('search');
                 }}
                 onMutated={refreshAll}
@@ -581,6 +594,7 @@ export const App: React.FC = () => {
           <SearchView
             status={status}
             activeGroup={activeGroup}
+            selectedGroup={selectedGroup}
             initialQuery={searchSeedQuery}
             initialCenterUuid={searchCenterUuid}
             onHighlightSearch={(nIds, eIds) => {
@@ -597,7 +611,12 @@ export const App: React.FC = () => {
         )}
 
         {page === 'ingest' && (
-          <IngestView activeGroup={activeGroup} onMutated={refreshAll} onNotify={notify} />
+          <IngestView
+            activeGroup={activeGroup}
+            workflowsEnabled={Boolean(status?.workflows_enabled)}
+            onMutated={refreshAll}
+            onNotify={notify}
+          />
         )}
 
         {page === 'settings' && (
@@ -635,7 +654,7 @@ export const App: React.FC = () => {
             <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-strong)' }}>
               最近一次接口返回 (JSON)
             </span>
-            <button type="button" className="btn-ghost btn-sm" onClick={() => setDebugOpen(false)}>
+            <button type="button" className="btn-ghost btn-sm" aria-label="关闭调试输出" onClick={() => setDebugOpen(false)}>
               <X size={13} />
             </button>
           </div>

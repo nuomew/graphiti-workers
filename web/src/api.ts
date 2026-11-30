@@ -55,6 +55,7 @@ export interface RuntimeConfigDTO {
   openai_base_url: string;
   has_openai_api_key: boolean;
   openai_api_key_hint: string | null;
+  openai_api_key_source?: 'env' | 'console' | 'none';
   llm_model: string;
   llm_small_model: string;
   llm_temperature: string;
@@ -64,6 +65,7 @@ export interface RuntimeConfigDTO {
   embedding_base_url: string;
   has_embedding_api_key: boolean;
   embedding_api_key_hint: string | null;
+  embedding_api_key_source?: 'env' | 'console' | 'none';
   embedding_model: string;
   embedding_dim: number;
 
@@ -499,7 +501,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const activeToken = token ?? loadStoredToken();
+  const activeToken = token && token.trim().length > 0 ? token.trim() : loadStoredToken();
   if (activeToken) {
     headers.set('Authorization', `Bearer ${activeToken}`);
   }
@@ -600,6 +602,23 @@ export const api = {
       { method: 'DELETE' },
       token,
     ),
+  deleteNode: (uuid: string, groupId?: string, token?: string) =>
+    apiFetch<{ message: string; uuid: string }>(
+      `/api/nodes/${encodeURIComponent(uuid)}${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`,
+      { method: 'DELETE' },
+      token,
+    ),
+  reindexVectors: (
+    payload: { group_ids?: string[]; batch_size?: number } = {},
+    token?: string,
+  ) =>
+    apiFetch<{
+      expected_dim: number;
+      updated_count: number;
+      remaining_missing: number;
+      remaining_mismatched: number;
+      message: string;
+    }>('/api/vectors/reindex', { method: 'POST', body: JSON.stringify(payload) }, token),
   deleteEpisode: (uuid: string, groupId?: string, token?: string) =>
     apiFetch<{ message: string }>(
       `/api/episodes/${encodeURIComponent(uuid)}${groupId ? `?group_id=${encodeURIComponent(groupId)}` : ''}`,
@@ -622,6 +641,12 @@ export const api = {
     apiFetch<{ jobs: JobDTO[]; do_queue_state: unknown }>(
       `/api/jobs${groupId && groupId !== '__all__' ? `?group_id=${encodeURIComponent(groupId)}` : ''}`,
       {},
+      token,
+    ),
+  resetJobs: (groupId: string, token?: string) =>
+    apiFetch<{ ok: boolean; group_id: string; aborted_jobs: number; message: string }>(
+      '/api/jobs/reset',
+      { method: 'POST', body: JSON.stringify({ group_id: groupId }) },
       token,
     ),
   getOntology: (groupId: string, token?: string) =>

@@ -162,6 +162,49 @@ export function sanitizeFulltextTokens(query: string): string[] {
     .slice(0, 24);
 }
 
+/** Escape SQL LIKE wildcard characters (`\`, `%`, `_`). */
+export function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * Extract bounded LIKE search terms supporting both space-separated Latin tokens and
+ * unsegmented CJK bigrams so natural-language Chinese/Japanese queries still retrieve
+ * candidates from MySQL 5.7 when the `ngram` FULLTEXT plugin is disabled.
+ */
+export function extractSqlLikeTerms(query: string, maxTerms = 10): string[] {
+  const tokens = sanitizeFulltextTokens(query);
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const pushTerm = (raw: string) => {
+    const t = raw.trim();
+    if (!t || seen.has(t.toLowerCase())) return;
+    seen.add(t.toLowerCase());
+    terms.push(t);
+  };
+
+  for (const tok of tokens) {
+    const cjkSegments = tok.match(/[\u4e00-\u9fff\u3040-\u30ff]+/g);
+    if (!cjkSegments) {
+      pushTerm(tok);
+      continue;
+    }
+    const asciiParts = tok
+      .split(/[\u4e00-\u9fff\u3040-\u30ff]+/)
+      .filter((s) => s.length >= 2 && /[A-Za-z0-9]/.test(s));
+    for (const part of asciiParts) pushTerm(part);
+    for (const seg of cjkSegments) {
+      pushTerm(seg);
+      if (seg.length > 2) {
+        for (let i = 0; i <= seg.length - 2; i += 1) {
+          pushTerm(seg.slice(i, i + 2));
+        }
+      }
+    }
+  }
+  return terms.slice(0, maxTerms);
+}
+
 /**
  * Build a safe MySQL 5.7 `IN BOOLEAN MODE` query string.
  */

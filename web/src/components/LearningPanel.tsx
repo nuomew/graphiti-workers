@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -234,6 +234,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
   onNotify,
   onOverviewLoaded,
 }) => {
+  const idPrefix = useId();
   const [tab, setTab] = useState<ArmoryTab>('skills');
   const [modal, setModal] = useState<ModalKind>(null);
   const [readingSkill, setReadingSkill] = useState<SkillDTO | null>(null);
@@ -317,6 +318,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
   useEffect(() => {
     void loadOverview();
     setSessionSearchResults(null);
+    setRecallResult(null);
   }, [selectedGroup]);
 
   const activeDomainTag = useMemo(
@@ -343,6 +345,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
       const res = await api.recallGuardrails({
         task: effectiveQuery,
         group_id: selectedGroup,
+        ...(activeDomainTag ? { tags: [activeDomainTag] } : {}),
         limit: 12,
       });
       setRecallResult({
@@ -853,8 +856,15 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           <section className="moe-subcard" style={{ gap: 12 }}>
 
           <form className="hero-search-form" onSubmit={(e) => void handleExtractRecall(e)}>
-            <Search size={16} style={{ color: 'var(--sky)', flexShrink: 0 }} />
+            <Search size={16} style={{ color: 'var(--sky)', flexShrink: 0 }} aria-hidden="true" />
             <input
+              id={`${idPrefix}-recall-query`}
+              name="recall_query"
+              type="search"
+              aria-label="跨库提取工程记忆关键词"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               className="hero-search-input"
               value={recallQuery}
               onChange={(e) => setRecallQuery(e.target.value)}
@@ -1028,6 +1038,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           <div className="pill-tabs" role="tablist">
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'skills'}
               className={`pill-tab ${tab === 'skills' ? 'active' : ''}`}
               onClick={() => setTab('skills')}
             >
@@ -1035,6 +1047,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'pitfalls'}
               className={`pill-tab ${tab === 'pitfalls' ? 'active' : ''}`}
               onClick={() => setTab('pitfalls')}
             >
@@ -1042,6 +1056,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'blueprints'}
               className={`pill-tab ${tab === 'blueprints' ? 'active' : ''}`}
               onClick={() => setTab('blueprints')}
             >
@@ -1049,6 +1065,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'profile'}
               className={`pill-tab ${tab === 'profile' ? 'active' : ''}`}
               onClick={() => setTab('profile')}
             >
@@ -1056,6 +1074,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'sessions'}
               className={`pill-tab ${tab === 'sessions' ? 'active' : ''}`}
               onClick={() => setTab('sessions')}
             >
@@ -1226,6 +1246,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                           type="button"
                           className="btn-danger btn-sm"
                           style={{ marginLeft: 'auto' }}
+                          aria-label="删除该技能档案"
                           disabled={busy}
                           onClick={() => void handleDeleteSkill(skill.uuid)}
                         >
@@ -1353,6 +1374,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                           type="button"
                           className="btn-danger btn-sm"
                           style={{ marginLeft: 'auto' }}
+                          aria-label="删除该避坑记录"
                           disabled={busy}
                           onClick={() => void handleDeletePitfall(pf.uuid)}
                         >
@@ -1476,6 +1498,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                           type="button"
                           className="btn-danger btn-sm"
                           style={{ marginLeft: 'auto' }}
+                          aria-label="删除该设计蓝图"
                           disabled={busy}
                           onClick={() => void handleDeleteBlueprint(bp.uuid)}
                         >
@@ -1573,8 +1596,15 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
         {tab === 'sessions' && (
           <>
             <form className="hero-search-form" onSubmit={handleSearchSessions} style={{ maxWidth: 760 }}>
-              <Search size={16} style={{ color: 'var(--sky)', flexShrink: 0 }} />
+              <Search size={16} style={{ color: 'var(--sky)', flexShrink: 0 }} aria-hidden="true" />
               <input
+                id={`${idPrefix}-session-query`}
+                name="session_query"
+                type="search"
+                aria-label="检索跨设备会话决策与排障摘录"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 className="hero-search-input"
                 value={sessionQuery}
                 onChange={(e) => setSessionQuery(e.target.value)}
@@ -1634,6 +1664,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                       <button
                         type="button"
                         className="btn-danger btn-sm"
+                        aria-label="删除该会话摘要"
                         disabled={busy}
                         onClick={() => void handleDeleteSession(sess.uuid)}
                       >
@@ -1663,7 +1694,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   {readingSkill.group_id} / {readingSkill.slug} · {readingSkill.changelog}
                 </div>
               </div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -1718,23 +1749,27 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           >
             <div className="modal-head">
               <div className="card-title">✦ 沉淀 / 演化云端技能卡</div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
             <div className="modal-body">
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">所属分组（main 为全局）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-skill-group`}>所属分组（main 为全局）</label>
                   <input
+                    id={`${idPrefix}-skill-group`}
+                    name="skill_group"
                     className="input mono"
                     value={skillGroup}
                     onChange={(e) => setSkillGroup(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">技能 Slug</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-skill-slug`}>技能 Slug</label>
                   <input
+                    id={`${idPrefix}-skill-slug`}
+                    name="skill_slug"
                     className="input mono"
                     value={skillSlug}
                     onChange={(e) => setSkillSlug(e.target.value)}
@@ -1744,8 +1779,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 </div>
               </div>
               <div className="field">
-                <label className="field-label">技能名称</label>
+                <label className="field-label" htmlFor={`${idPrefix}-skill-name`}>技能名称</label>
                 <input
+                  id={`${idPrefix}-skill-name`}
+                  name="skill_name"
                   className="input"
                   value={skillName}
                   onChange={(e) => setSkillName(e.target.value)}
@@ -1753,8 +1790,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">触发场景说明</label>
+                <label className="field-label" htmlFor={`${idPrefix}-skill-desc`}>触发场景说明</label>
                 <input
+                  id={`${idPrefix}-skill-desc`}
+                  name="skill_description"
                   className="input"
                   value={skillDesc}
                   onChange={(e) => setSkillDesc(e.target.value)}
@@ -1763,16 +1802,20 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">触发词（逗号分隔）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-skill-triggers`}>触发词（逗号分隔）</label>
                   <input
+                    id={`${idPrefix}-skill-triggers`}
+                    name="skill_triggers"
                     className="input"
                     value={skillTriggers}
                     onChange={(e) => setSkillTriggers(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">标签（逗号分隔，可下方一键点选领域）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-skill-tags`}>标签（逗号分隔，可下方一键点选领域）</label>
                   <input
+                    id={`${idPrefix}-skill-tags`}
+                    name="skill_tags"
                     className="input"
                     value={skillTags}
                     onChange={(e) => setSkillTags(e.target.value)}
@@ -1781,8 +1824,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               {renderDomainTagPicker(skillTags, setSkillTags)}
               <div className="field">
-                <label className="field-label">技能正文（SKILL.md）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-skill-content`}>技能正文（SKILL.md）</label>
                 <textarea
+                  id={`${idPrefix}-skill-content`}
+                  name="skill_content"
                   className="textarea mono"
                   style={{ minHeight: 150 }}
                   value={skillContent}
@@ -1791,8 +1836,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">本次演化变更说明（可选）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-skill-changelog`}>本次演化变更说明（可选）</label>
                 <input
+                  id={`${idPrefix}-skill-changelog`}
+                  name="skill_changelog"
                   className="input"
                   value={skillChangelog}
                   onChange={(e) => setSkillChangelog(e.target.value)}
@@ -1822,23 +1869,27 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           >
             <div className="modal-head">
               <div className="card-title">♥ 新增 / 印证用户偏好画像</div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
             <div className="modal-body">
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">作用域分组</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-profile-group`}>作用域分组</label>
                   <input
+                    id={`${idPrefix}-profile-group`}
+                    name="profile_group"
                     className="input mono"
                     value={profileGroup}
                     onChange={(e) => setProfileGroup(e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">维度分类</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-profile-cat`}>维度分类</label>
                   <select
+                    id={`${idPrefix}-profile-cat`}
+                    name="profile_category"
                     className="select"
                     value={profileCategory}
                     onChange={(e) =>
@@ -1855,8 +1906,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">特征键 (trait_key)</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-profile-key`}>特征键 (trait_key)</label>
                   <input
+                    id={`${idPrefix}-profile-key`}
+                    name="profile_key"
                     className="input mono"
                     value={profileKey}
                     onChange={(e) => setProfileKey(e.target.value)}
@@ -1865,8 +1918,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">置信度 (1–100)</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-profile-conf`}>置信度 (1–100)</label>
                   <input
+                    id={`${idPrefix}-profile-conf`}
+                    name="profile_confidence"
                     className="input mono"
                     type="number"
                     min={1}
@@ -1877,8 +1932,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 </div>
               </div>
               <div className="field">
-                <label className="field-label">特征内容（严禁存入密钥/密码）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-profile-val`}>特征内容（严禁存入密钥/密码）</label>
                 <textarea
+                  id={`${idPrefix}-profile-val`}
+                  name="profile_value"
                   className="textarea"
                   value={profileValue}
                   onChange={(e) => setProfileValue(e.target.value)}
@@ -1886,8 +1943,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">来源备注（可选）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-profile-note`}>来源备注（可选）</label>
                 <input
+                  id={`${idPrefix}-profile-note`}
+                  name="profile_note"
                   className="input"
                   value={profileNote}
                   onChange={(e) => setProfileNote(e.target.value)}
@@ -1916,19 +1975,21 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           >
             <div className="modal-head">
               <div className="card-title">⚠ 记录 / 加固纠错避坑卡</div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
             <div className="modal-body">
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">所属分组（main 为全局）</label>
-                  <input className="input mono" value={pfGroup} onChange={(e) => setPfGroup(e.target.value)} />
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-group`}>所属分组（main 为全局）</label>
+                  <input id={`${idPrefix}-pf-group`} name="pf_group" className="input mono" value={pfGroup} onChange={(e) => setPfGroup(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label className="field-label">避坑 Slug</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-slug`}>避坑 Slug</label>
                   <input
+                    id={`${idPrefix}-pf-slug`}
+                    name="pf_slug"
                     className="input mono"
                     value={pfSlug}
                     onChange={(e) => setPfSlug(e.target.value)}
@@ -1939,13 +2000,16 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">标题</label>
-                  <input className="input" value={pfTitle} onChange={(e) => setPfTitle(e.target.value)} required />
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-title`}>标题</label>
+                  <input id={`${idPrefix}-pf-title`} name="pf_title" className="input" value={pfTitle} onChange={(e) => setPfTitle(e.target.value)} required />
                 </div>
                 <div className="field">
-                  <label className="field-label">严重级别 & 状态</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-severity`}>严重级别 & 状态</label>
                   <div className="input-row">
                     <select
+                      id={`${idPrefix}-pf-severity`}
+                      name="pf_severity"
+                      aria-label="避坑严重级别"
                       className="select"
                       value={pfSeverity}
                       onChange={(e) => setPfSeverity(e.target.value as PitfallDTO['severity'])}
@@ -1955,6 +2019,9 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                       <option value="medium">中危 MEDIUM</option>
                     </select>
                     <select
+                      id={`${idPrefix}-pf-status`}
+                      name="pf_status"
+                      aria-label="避坑状态"
                       className="select"
                       value={pfStatus}
                       onChange={(e) => setPfStatus(e.target.value as PitfallDTO['status'])}
@@ -1966,8 +2033,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 </div>
               </div>
               <div className="field">
-                <label className="field-label">触发症状 / 用户纠正场景</label>
+                <label className="field-label" htmlFor={`${idPrefix}-pf-symptom`}>触发症状 / 用户纠正场景</label>
                 <textarea
+                  id={`${idPrefix}-pf-symptom`}
+                  name="pf_symptom"
                   className="textarea"
                   style={{ minHeight: 64 }}
                   value={pfSymptom}
@@ -1976,8 +2045,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">真实根因</label>
+                <label className="field-label" htmlFor={`${idPrefix}-pf-root`}>真实根因</label>
                 <textarea
+                  id={`${idPrefix}-pf-root`}
+                  name="pf_root_cause"
                   className="textarea"
                   style={{ minHeight: 64 }}
                   value={pfRootCause}
@@ -1987,8 +2058,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">✘ 禁止反模式（千万别这么干）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-anti`}>✘ 禁止反模式（千万别这么干）</label>
                   <textarea
+                    id={`${idPrefix}-pf-anti`}
+                    name="pf_anti_pattern"
                     className="textarea"
                     style={{ minHeight: 74 }}
                     value={pfAntiPattern}
@@ -1997,8 +2070,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">✔ 正确做法</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-correct`}>✔ 正确做法</label>
                   <textarea
+                    id={`${idPrefix}-pf-correct`}
+                    name="pf_correct_pattern"
                     className="textarea"
                     style={{ minHeight: 74 }}
                     value={pfCorrectPattern}
@@ -2009,8 +2084,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">复验命令（可选）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-verify`}>复验命令（可选）</label>
                   <input
+                    id={`${idPrefix}-pf-verify`}
+                    name="pf_verify_command"
                     className="input mono"
                     value={pfVerifyCmd}
                     onChange={(e) => setPfVerifyCmd(e.target.value)}
@@ -2018,8 +2095,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">标签（逗号分隔，可下方一键点选领域）</label>
-                  <input className="input" value={pfTags} onChange={(e) => setPfTags(e.target.value)} />
+                  <label className="field-label" htmlFor={`${idPrefix}-pf-tags`}>标签（逗号分隔，可下方一键点选领域）</label>
+                  <input id={`${idPrefix}-pf-tags`} name="pf_tags" className="input" value={pfTags} onChange={(e) => setPfTags(e.target.value)} />
                 </div>
               </div>
               {renderDomainTagPicker(pfTags, setPfTags)}
@@ -2051,7 +2128,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   {readingBlueprint.superseded_by ? ` → superseded by ${readingBlueprint.superseded_by}` : ''}
                 </div>
               </div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -2111,19 +2188,21 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           >
             <div className="modal-head">
               <div className="card-title">❖ 新增 / 演进架构设计蓝图 (ADR)</div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
             <div className="modal-body">
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">所属分组（main 为全局）</label>
-                  <input className="input mono" value={bpGroup} onChange={(e) => setBpGroup(e.target.value)} />
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-group`}>所属分组（main 为全局）</label>
+                  <input id={`${idPrefix}-bp-group`} name="bp_group" className="input mono" value={bpGroup} onChange={(e) => setBpGroup(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label className="field-label">蓝图 Slug</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-slug`}>蓝图 Slug</label>
                   <input
+                    id={`${idPrefix}-bp-slug`}
+                    name="bp_slug"
                     className="input mono"
                     value={bpSlug}
                     onChange={(e) => setBpSlug(e.target.value)}
@@ -2134,12 +2213,14 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">设计标题</label>
-                  <input className="input" value={bpTitle} onChange={(e) => setBpTitle(e.target.value)} required />
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-title`}>设计标题</label>
+                  <input id={`${idPrefix}-bp-title`} name="bp_title" className="input" value={bpTitle} onChange={(e) => setBpTitle(e.target.value)} required />
                 </div>
                 <div className="field">
-                  <label className="field-label">状态</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-status`}>状态</label>
                   <select
+                    id={`${idPrefix}-bp-status`}
+                    name="bp_status"
                     className="select"
                     value={bpStatus}
                     onChange={(e) => setBpStatus(e.target.value as DesignBlueprintDTO['status'])}
@@ -2151,8 +2232,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 </div>
               </div>
               <div className="field">
-                <label className="field-label">背景与约束 (Context)</label>
+                <label className="field-label" htmlFor={`${idPrefix}-bp-context`}>背景与约束 (Context)</label>
                 <textarea
+                  id={`${idPrefix}-bp-context`}
+                  name="bp_context"
                   className="textarea"
                   style={{ minHeight: 68 }}
                   value={bpContext}
@@ -2161,8 +2244,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">候选方案与权衡对比（可选）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-bp-options`}>候选方案与权衡对比（可选）</label>
                 <textarea
+                  id={`${idPrefix}-bp-options`}
+                  name="bp_options"
                   className="textarea"
                   style={{ minHeight: 74 }}
                   value={bpOptions}
@@ -2170,8 +2255,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">最终选定设计方案 (Decision)</label>
+                <label className="field-label" htmlFor={`${idPrefix}-bp-decision`}>最终选定设计方案 (Decision)</label>
                 <textarea
+                  id={`${idPrefix}-bp-decision`}
+                  name="bp_decision"
                   className="textarea"
                   style={{ minHeight: 84 }}
                   value={bpDecision}
@@ -2180,8 +2267,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">核心红线与契约边界 (Guardrails)</label>
+                <label className="field-label" htmlFor={`${idPrefix}-bp-guardrails`}>核心红线与契约边界 (Guardrails)</label>
                 <textarea
+                  id={`${idPrefix}-bp-guardrails`}
+                  name="bp_guardrails"
                   className="textarea"
                   style={{ minHeight: 64 }}
                   value={bpGuardrails}
@@ -2190,12 +2279,14 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">标签（逗号分隔，可下方一键点选领域）</label>
-                  <input className="input" value={bpTags} onChange={(e) => setBpTags(e.target.value)} />
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-tags`}>标签（逗号分隔，可下方一键点选领域）</label>
+                  <input id={`${idPrefix}-bp-tags`} name="bp_tags" className="input" value={bpTags} onChange={(e) => setBpTags(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label className="field-label">替代新方案 Slug（可选）</label>
+                  <label className="field-label" htmlFor={`${idPrefix}-bp-superseded`}>替代新方案 Slug（可选）</label>
                   <input
+                    id={`${idPrefix}-bp-superseded`}
+                    name="bp_superseded_by"
                     className="input mono"
                     value={bpSupersededBy}
                     onChange={(e) => setBpSupersededBy(e.target.value)}
@@ -2228,14 +2319,16 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           >
             <div className="modal-head">
               <div className="card-title">◈ 归档跨会话摘要 [{activeGroup}]</div>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
             <div className="modal-body">
               <div className="field">
-                <label className="field-label">会话标题</label>
+                <label className="field-label" htmlFor={`${idPrefix}-sess-title`}>会话标题</label>
                 <input
+                  id={`${idPrefix}-sess-title`}
+                  name="sess_title"
                   className="input"
                   value={sessTitle}
                   onChange={(e) => setSessTitle(e.target.value)}
@@ -2243,8 +2336,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">核心摘要</label>
+                <label className="field-label" htmlFor={`${idPrefix}-sess-summary`}>核心摘要</label>
                 <textarea
+                  id={`${idPrefix}-sess-summary`}
+                  name="sess_summary"
                   className="textarea"
                   value={sessSummary}
                   onChange={(e) => setSessSummary(e.target.value)}
@@ -2252,8 +2347,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">关键决策（每行一条）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-sess-decisions`}>关键决策（每行一条）</label>
                 <textarea
+                  id={`${idPrefix}-sess-decisions`}
+                  name="sess_decisions"
                   className="textarea"
                   style={{ minHeight: 68 }}
                   value={sessDecisions}
@@ -2261,8 +2358,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div className="field">
-                <label className="field-label">关键摘录（供全文检索）</label>
+                <label className="field-label" htmlFor={`${idPrefix}-sess-excerpt`}>关键摘录（供全文检索）</label>
                 <textarea
+                  id={`${idPrefix}-sess-excerpt`}
+                  name="sess_excerpt"
                   className="textarea mono"
                   style={{ minHeight: 68 }}
                   value={sessExcerpt}

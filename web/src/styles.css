@@ -240,9 +240,23 @@ body,
 .sidebar-brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 8px;
   padding: 2px 18px 18px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.sidebar-brand-trigger {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  color: inherit;
   cursor: pointer;
   user-select: none;
 }
@@ -1242,6 +1256,10 @@ body,
   border: 1px solid var(--border);
 }
 
+.hero-search-form {
+  flex-wrap: wrap;
+}
+
 .schale-inline-search:focus-within,
 .hero-search-form:focus-within {
   background: var(--surface);
@@ -1260,6 +1278,10 @@ body,
   font-family: var(--font-ui);
   font-size: 13px;
   outline: none;
+}
+
+.hero-search-input {
+  min-width: 140px;
 }
 
 /* Settings Left Directory Menu */
@@ -1545,8 +1567,33 @@ body,
   padding: 14px 16px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   align-items: center;
   justify-content: space-between;
+}
+
+.btn-truncate {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.input-row-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.input-row-actions > .btn-primary,
+.input-row-actions > .btn-ghost,
+.input-row-actions > .btn-danger {
+  min-width: 72px;
+  flex-shrink: 0;
 }
 
 .codex-mini-chibi {
@@ -1582,7 +1629,7 @@ body,
 
 .armory-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
   gap: 16px;
 }
 
@@ -1862,20 +1909,23 @@ body,
 
 .input-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .input-row > .input,
 .input-row > .select {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
   width: auto;
 }
 
 .input-row > .btn-primary,
-.input-row > .btn-ghost {
-  min-width: 80px;
+.input-row > .btn-ghost,
+.input-row > .btn-danger {
+  min-width: 72px;
+  flex-shrink: 0;
 }
 
 .field {
@@ -1938,6 +1988,11 @@ body,
 }
 
 .list-tile {
+  width: 100%;
+  text-align: left;
+  align-items: stretch;
+  font: inherit;
+  color: inherit;
   border-radius: 12px;
   padding: 12px 14px;
   background: var(--surface-soft);
@@ -2380,6 +2435,11 @@ body,
     display: inline-flex;
     align-items: center;
     gap: 7px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
     font-family: var(--font-display);
     font-size: 14.5px;
     cursor: pointer;

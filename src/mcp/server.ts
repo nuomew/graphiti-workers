@@ -35,12 +35,14 @@ import {
 } from '../core/learning.js';
 import { cloneRecipe } from '../core/search.js';
 import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../core/temporal.js';
+import { redactErrorSecrets } from '../runtime/config-store.js';
 import type { RequestServiceContext } from '../runtime/service.js';
 import type {
   BlueprintStatus,
   EntityEdge,
   EntityNode,
   EpisodeType,
+  IngestionJobRecord,
   PitfallSeverity,
   PitfallStatus,
   ProfileCategory,
@@ -89,12 +91,13 @@ Recommended agent workflow:
 - After applying a skill: call record_skill_feedback and refine with upsert_skill if needed; archive complex deliveries via save_session_digest.`;
 
 function jsonTextResult(payload: unknown, isError = false) {
+  const serialized = JSON.stringify(payload, null, 2);
   return {
     isError,
     content: [
       {
         type: 'text' as const,
-        text: JSON.stringify(payload, null, 2),
+        text: isError ? redactErrorSecrets(serialized) : serialized,
       },
     ],
   };
@@ -104,7 +107,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
   const server = new McpServer(
     {
       name: 'Graphiti Agent Memory',
-      version: '1.1.5',
+      version: '1.2.0',
     },
     {
       instructions: GRAPHITI_MCP_INSTRUCTIONS,
@@ -118,13 +121,21 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       description:
         'Add an episode to graph memory. Returns immediately and processes sequentially per group_id via Durable Object + Cloudflare Workflow.',
       inputSchema: {
-        name: z.string().min(1).describe('Name of the episode'),
+        name: z.string().min(1).max(191).describe('Name of the episode (max 191 chars for MySQL index bounds)'),
         episode_body: z
           .string()
           .min(1)
           .describe('Content of the episode (escaped JSON string when source="json")'),
-        group_id: z.string().optional().describe('Graph partition ID (defaults to configured group_id)'),
-        source: z.string().optional().default('text').describe('Source type: text | json | message'),
+        group_id: z
+          .string()
+          .max(128)
+          .optional()
+          .describe('Graph partition ID (defaults to configured group_id, max 128 chars)'),
+        source: z
+          .string()
+          .optional()
+          .default('text')
+          .describe('Source type: text | json | message | fact_triple'),
         source_description: z.string().optional().default('').describe('Description of the data source'),
         uuid: z.string().optional().describe('Optional explicit episode UUID'),
         reference_time: z
@@ -148,6 +159,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           .optional()
           .default(false)
           .describe('Incrementally refresh community summaries after ingestion'),
+        strict_edge_types: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Strictly discard extracted edges whose (source_label, target_label) pair is forbidden by configured edge_type_map'),
         saga: z.string().optional().describe('Saga name to associate this episode with'),
         saga_previous_episode_uuid: z
           .string()
@@ -159,7 +175,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       try {
         const parsedRef = parseIsoTimestamp(args.reference_time) ?? new Date();
         const effectiveGroupId = args.group_id?.trim() || svc.defaultGroupId;
-        const normalizedSource = (args.source || 'text').toLowerCase();
+        const normalizedSource = (args.source || 'text').trim().toLowerCase();
         const episodeType: EpisodeType =
           normalizedSource === 'json' ||
           normalizedSource === 'message' ||
@@ -180,6 +196,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           customExtractionInstructions: args.custom_extraction_instructions ?? null,
           previousEpisodeUuids: args.previous_episode_uuids ?? null,
           updateCommunities: Boolean(args.update_communities),
+          strictEdgeTypes: Boolean(args.strict_edge_types),
           saga: args.saga ?? null,
           sagaPreviousEpisodeUuid: args.saga_previous_episode_uuid ?? null,
         });
@@ -479,18 +496,66 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     'build_communities',
     {
       description:
-        'Detect densely connected entity communities via Label Propagation and build hierarchical community summaries.',
+        'Detect densely connected entity communities via Label Propagation and build hierarchical community summaries. Set async=true to offload large partitions to Cloudflare Workflow.',
       inputSchema: {
         group_ids: z.union([z.string(), z.array(z.string())]).optional(),
+        async: z.boolean().optional().default(false).describe('Run via Cloudflare CommunityBuildWorkflow when available'),
       },
     },
     async (args) => {
       try {
         const coerced = coerceGroupIds(args.group_ids);
         const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : null);
+
+        if (args.async && svc.env.COMMUNITY_WORKFLOW) {
+          const jobId = crypto.randomUUID();
+          const targetGroupIds = effectiveGroupIds ?? (await svc.driver.listGroupIds());
+          const groupLabel = targetGroupIds.join(',') || svc.defaultGroupId || 'all';
+          const jobRecord: IngestionJobRecord = {
+            job_id: jobId,
+            group_id: groupLabel.slice(0, 128),
+            job_type: 'communities',
+            status: 'queued',
+            workflow_instance_id: null,
+            payload: { group_ids: targetGroupIds },
+            result: null,
+            error_message: null,
+            created_at: new Date(),
+            started_at: null,
+            completed_at: null,
+          };
+          await svc.driver.createIngestionJob(jobRecord);
+          try {
+            const instance = await svc.env.COMMUNITY_WORKFLOW.create({
+              id: jobId,
+              params: { jobId, groupIds: targetGroupIds },
+            });
+            await svc.driver.updateIngestionJob(jobId, {
+              status: 'queued',
+              workflow_instance_id: instance.id,
+            });
+            return jsonTextResult({
+              message: `Community build queued asynchronously (job '${jobId}')`,
+              mode: 'workflow',
+              job_id: jobId,
+              workflow_instance_id: instance.id,
+            });
+          } catch (dispatchErr) {
+            await svc.driver.updateIngestionJob(jobId, {
+              status: 'failed',
+              error_message: redactErrorSecrets(
+                dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr),
+              ),
+              completed_at: new Date(),
+            });
+            throw dispatchErr;
+          }
+        }
+
         const res = await svc.engine.buildCommunities(effectiveGroupIds);
         return jsonTextResult({
           message: `Built ${res.communities.length} communities`,
+          mode: 'sync',
           community_count: res.communities.length,
           edge_count: res.communityEdges.length,
           communities: res.communities.map((c) => ({
@@ -522,9 +587,13 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         edge_name: z.string().min(1),
         fact: z.string().min(1),
         target_node_name: z.string().min(1),
-        group_id: z.string().optional(),
+        group_id: z.string().max(128).optional(),
         source_node_uuid: z.string().optional(),
         target_node_uuid: z.string().optional(),
+        source_labels: z.array(z.string()).optional().describe('Optional entity labels for source node'),
+        target_labels: z.array(z.string()).optional().describe('Optional entity labels for target node'),
+        valid_at: z.string().optional().describe('Optional ISO-8601 validity start timestamp'),
+        invalid_at: z.string().optional().describe('Optional ISO-8601 invalidation timestamp'),
       },
     },
     async (args) => {
@@ -537,11 +606,18 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           );
         }
         const now = new Date();
+        const validAt = parseIsoTimestamp(args.valid_at) ?? now;
+        const invalidAt = parseIsoTimestamp(args.invalid_at);
+        if (args.source_labels) validateNodeLabels(args.source_labels);
+        if (args.target_labels) validateNodeLabels(args.target_labels);
+        const sourceLabels = Array.from(new Set(['Entity', ...(args.source_labels ?? [])]));
+        const targetLabels = Array.from(new Set(['Entity', ...(args.target_labels ?? [])]));
+
         const sourceNode: EntityNode = {
           uuid: args.source_node_uuid || crypto.randomUUID(),
           name: args.source_node_name,
           group_id: effectiveGroup,
-          labels: ['Entity'],
+          labels: sourceLabels,
           summary: '',
           attributes: {},
           name_embedding: null,
@@ -551,7 +627,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           uuid: args.target_node_uuid || crypto.randomUUID(),
           name: args.target_node_name,
           group_id: effectiveGroup,
-          labels: ['Entity'],
+          labels: targetLabels,
           summary: '',
           attributes: {},
           name_embedding: null,
@@ -568,8 +644,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           episodes: [],
           attributes: {},
           created_at: now,
-          valid_at: now,
-          invalid_at: null,
+          valid_at: validAt,
+          invalid_at: invalidAt,
           expired_at: null,
           reference_time: now,
         };
@@ -680,9 +756,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       } catch (err) {
         return jsonTextResult({
           status: 'error',
-          message: `Graphiti MCP server is running but database connection failed: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          message: redactErrorSecrets(
+            `Graphiti MCP server is running but database connection failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
         });
       }
     },
@@ -1351,6 +1429,10 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           .default('')
           .describe('Planned task, bug description, or design proposal to check against guardrails'),
         group_ids: z.union([z.string(), z.array(z.string())]).optional(),
+        tags: z
+          .array(z.string())
+          .optional()
+          .describe('Optional domain/topic tags to filter recalled pitfalls, blueprints, and skills'),
         include_global: z.boolean().optional().default(true),
         limit: z.number().int().min(1).max(20).optional().default(6),
       },
@@ -1371,18 +1453,21 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         const [pitfallHits, blueprintHits, skillHits, profileTraits] = await Promise.all([
           svc.driver.searchPitfalls(taskQuery, {
             groupIds,
+            tags: args.tags ?? null,
             queryVector,
             includeResolved: false,
             limit: args.limit,
           }),
           svc.driver.searchDesignBlueprints(taskQuery, {
             groupIds,
+            tags: args.tags ?? null,
             queryVector,
             includeSuperseded: false,
             limit: args.limit,
           }),
           svc.driver.searchSkills(taskQuery, {
             groupIds,
+            tags: args.tags ?? null,
             queryVector,
             includeDeprecated: false,
             limit: args.limit,
@@ -1409,6 +1494,144 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       } catch (err) {
         return jsonTextResult(
           { error: `Error recalling guardrails: ${err instanceof Error ? err.message : String(err)}` },
+          true,
+        );
+      }
+    },
+  );
+
+  // 25. get_ingestion_job
+  server.registerTool(
+    'get_ingestion_job',
+    {
+      description:
+        'Check the execution status, errors, and extracted entity/edge/community result of an async add_memory or build_communities job by job_id.',
+      inputSchema: {
+        job_id: z.string().min(1).max(128).describe('The job_id returned by add_memory or build_communities'),
+      },
+    },
+    async (args) => {
+      try {
+        const job = await svc.driver.getIngestionJob(args.job_id);
+        if (!job) {
+          return jsonTextResult({ error: `Ingestion job '${args.job_id}' not found` }, true);
+        }
+
+        let liveQueueState: unknown = null;
+        if (
+          (job.status === 'queued' || job.status === 'running') &&
+          job.job_type === 'episode' &&
+          svc.env.GROUP_QUEUE_DO
+        ) {
+          try {
+            const stub = svc.env.GROUP_QUEUE_DO.get(svc.env.GROUP_QUEUE_DO.idFromName(job.group_id));
+            const res = await stub.fetch('https://group-queue.internal/state');
+            if (res.ok) {
+              liveQueueState = await res.json();
+            }
+          } catch {
+            // Optional live queue inspection must not fail job status lookup
+          }
+        }
+
+        return jsonTextResult({
+          job_id: job.job_id,
+          group_id: job.group_id,
+          job_type: job.job_type,
+          status: job.status,
+          workflow_instance_id: job.workflow_instance_id,
+          payload: job.payload,
+          result: job.result,
+          error_message: job.error_message ? redactErrorSecrets(job.error_message) : null,
+          created_at: job.created_at.toISOString(),
+          started_at: job.started_at ? job.started_at.toISOString() : null,
+          completed_at: job.completed_at ? job.completed_at.toISOString() : null,
+          queue_state: liveQueueState,
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: `Error fetching ingestion job: ${err instanceof Error ? err.message : String(err)}` },
+          true,
+        );
+      }
+    },
+  );
+
+  // 26. delete_learning_record
+  server.registerTool(
+    'delete_learning_record',
+    {
+      description:
+        'Clean up an accidental, test, or stale learning record (skill, pitfall, blueprint, or session_digest) by uuid or (group_id + slug_or_session_id).',
+      inputSchema: {
+        kind: z
+          .enum(['skill', 'pitfall', 'blueprint', 'session_digest'])
+          .describe('Kind of learning record to delete'),
+        uuid: z.string().min(1).max(128).optional().describe('Exact record UUID'),
+        group_id: z.string().min(1).max(128).optional().describe('Partition group_id when resolving by slug/session_id'),
+        slug_or_session_id: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('Slug (for skill/pitfall/blueprint) or session_id (for session_digest)'),
+      },
+    },
+    async (args) => {
+      try {
+        const inputUuid = args.uuid?.trim() || '';
+        const explicitGroup = args.group_id?.trim() || '';
+        const identifier = args.slug_or_session_id?.trim() || '';
+
+        if (!inputUuid && !identifier) {
+          return jsonTextResult(
+            { error: 'Either uuid or slug_or_session_id must be provided' },
+            true,
+          );
+        }
+
+        const resolved = await svc.driver.resolveLearningRecordUuid(args.kind, {
+          uuid: inputUuid || null,
+          groupId: explicitGroup || (inputUuid ? null : svc.defaultGroupId),
+          identifier: identifier || null,
+        });
+
+        if (!resolved) {
+          return jsonTextResult(
+            { error: `No matching ${args.kind} found for identifier '${identifier || inputUuid}'` },
+            true,
+          );
+        }
+
+        const targetUuid = resolved.uuid;
+        let deleted = false;
+        if (args.kind === 'skill') {
+          deleted = await svc.driver.deleteSkill(targetUuid);
+        } else if (args.kind === 'pitfall') {
+          deleted = await svc.driver.deletePitfall(targetUuid);
+        } else if (args.kind === 'blueprint') {
+          deleted = await svc.driver.deleteDesignBlueprint(targetUuid);
+        } else {
+          deleted = await svc.driver.deleteSessionDigest(targetUuid);
+        }
+
+        if (!deleted) {
+          return jsonTextResult(
+            { error: `Failed to delete ${args.kind} '${targetUuid}' (not found)` },
+            true,
+          );
+        }
+
+        return jsonTextResult({
+          message: `Deleted ${args.kind} record '${targetUuid}' in group '${resolved.group_id}'`,
+          kind: args.kind,
+          group_id: resolved.group_id,
+          uuid: targetUuid,
+          deleted: true,
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: `Error deleting learning record: ${err instanceof Error ? err.message : String(err)}` },
           true,
         );
       }

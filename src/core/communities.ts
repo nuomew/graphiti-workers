@@ -163,8 +163,6 @@ export async function buildCommunitiesForGroups(
   const targetGroups =
     groupIds && groupIds.length > 0 ? groupIds : await driver.listGroupIds();
 
-  await driver.removeCommunities(targetGroups.length > 0 ? targetGroups : null);
-
   const clusters: EntityNode[][] = [];
   for (const groupId of targetGroups) {
     const projection = await driver.getEntityNeighborProjection(groupId);
@@ -176,9 +174,17 @@ export async function buildCommunitiesForGroups(
     }
   }
 
-  const built = await Promise.all(
-    clusters.map((cluster) => buildCommunityFromCluster(llmClient, cluster)),
-  );
+  // Bound concurrency so large graphs do not exceed Cloudflare subrequest limits;
+  // generate all summaries & embeddings before clearing prior communities so failures never lose existing data.
+  const built: Array<{ node: CommunityNode; edges: CommunityEdge[] }> = [];
+  const batchSize = 4;
+  for (let i = 0; i < clusters.length; i += batchSize) {
+    const slice = clusters.slice(i, i + batchSize);
+    const batchRes = await Promise.all(
+      slice.map((cluster) => buildCommunityFromCluster(llmClient, cluster)),
+    );
+    built.push(...batchRes);
+  }
 
   const communities = built.map((b) => b.node);
   const communityEdges = built.flatMap((b) => b.edges);
@@ -190,6 +196,7 @@ export async function buildCommunitiesForGroups(
     }
   }
 
+  await driver.removeCommunities(targetGroups.length > 0 ? targetGroups : null);
   await driver.saveCommunityNodesBulk(communities);
   await driver.saveCommunityEdgesBulk(communityEdges);
 

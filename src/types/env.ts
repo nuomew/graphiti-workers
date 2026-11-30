@@ -16,6 +16,7 @@ export interface EpisodeIngestionJobParams {
   customExtractionInstructions?: string | null;
   previousEpisodeUuids?: string[] | null;
   updateCommunities: boolean;
+  strictEdgeTypes?: boolean;
   saga?: string | null;
   sagaPreviousEpisodeUuid?: string | null;
 }

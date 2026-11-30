@@ -1,6 +1,6 @@
 /**
  * Complete 1:1 TypeScript port of Graphiti 0.32.1 hybrid search & reranking engine:
- * - All 15 official search recipes (COMBINED_*, EDGE_*, NODE_*, COMMUNITY_*)
+ * - All 16 official search recipes (COMBINED_*, EDGE_*, NODE_*, COMMUNITY_*)
  * - Hybrid retrieval across BM25 fulltext, binary cosine similarity, and iterative BFS
  * - All 5 rerankers: RRF, MMR, Node Distance, Episode Mentions, CrossEncoder
  */
@@ -231,7 +231,7 @@ async function runEdgeSearch(
   if (config.search_methods.includes('bm25')) {
     tasks.push(driver.edgeFulltextSearch(query, searchFilter, groupIds, 2 * limit));
   }
-  if (config.search_methods.includes('cosine_similarity')) {
+  if (config.search_methods.includes('cosine_similarity') && queryVector.length > 0) {
     tasks.push(
       driver.edgeSimilaritySearch(queryVector, null, null, searchFilter, groupIds, 2 * limit, minSim),
     );
@@ -260,7 +260,11 @@ async function runEdgeSearch(
   let rerankedUuids: string[] = [];
   let scores: number[] = [];
 
-  if (config.reranker === 'reciprocal_rank_fusion' || config.reranker === 'episode_mentions') {
+  if (
+    config.reranker === 'reciprocal_rank_fusion' ||
+    config.reranker === 'episode_mentions' ||
+    (config.reranker === 'mmr' && queryVector.length === 0)
+  ) {
     const res = rrf(uuidLists, 1, rerankerMinScore);
     rerankedUuids = res.uuids;
     scores = res.scores;
@@ -276,17 +280,19 @@ async function runEdgeSearch(
     scores = res.scores;
   } else if (config.reranker === 'cross_encoder') {
     const seeded = rrf(uuidLists, 1, rerankerMinScore).uuids.slice(0, 2 * limit);
-    const factToUuid = new Map<string, string>();
+    const factToUuids = new Map<string, string[]>();
     for (const u of seeded) {
       const e = edgeMap.get(u);
-      if (e && !factToUuid.has(e.fact)) factToUuid.set(e.fact, e.uuid);
+      if (!e) continue;
+      const bucket = factToUuids.get(e.fact);
+      if (bucket) bucket.push(e.uuid);
+      else factToUuids.set(e.fact, [e.uuid]);
     }
-    if (crossEncoder && factToUuid.size > 0) {
-      const ranked = await crossEncoder.rank(query, Array.from(factToUuid.keys()));
+    if (crossEncoder && factToUuids.size > 0) {
+      const ranked = await crossEncoder.rank(query, Array.from(factToUuids.keys()));
       for (const [fact, score] of ranked) {
         if (score >= rerankerMinScore) {
-          const id = factToUuid.get(fact);
-          if (id) {
+          for (const id of factToUuids.get(fact) ?? []) {
             rerankedUuids.push(id);
             scores.push(score);
           }
@@ -361,7 +367,7 @@ async function runNodeSearch(
   if (config.search_methods.includes('bm25')) {
     tasks.push(driver.nodeFulltextSearch(query, searchFilter, groupIds, 2 * limit));
   }
-  if (config.search_methods.includes('cosine_similarity')) {
+  if (config.search_methods.includes('cosine_similarity') && queryVector.length > 0) {
     tasks.push(driver.nodeSimilaritySearch(queryVector, searchFilter, groupIds, 2 * limit, minSim));
   }
   if (config.search_methods.includes('breadth_first_search') && bfsOriginNodeUuids && bfsOriginNodeUuids.length > 0) {
@@ -386,7 +392,10 @@ async function runNodeSearch(
   let rerankedUuids: string[] = [];
   let scores: number[] = [];
 
-  if (config.reranker === 'reciprocal_rank_fusion') {
+  if (
+    config.reranker === 'reciprocal_rank_fusion' ||
+    (config.reranker === 'mmr' && queryVector.length === 0)
+  ) {
     const res = rrf(uuidLists, 1, rerankerMinScore);
     rerankedUuids = res.uuids;
     scores = res.scores;
@@ -401,16 +410,17 @@ async function runNodeSearch(
     rerankedUuids = res.uuids;
     scores = res.scores;
   } else if (config.reranker === 'cross_encoder') {
-    const nameToUuid = new Map<string, string>();
+    const nameToUuids = new Map<string, string[]>();
     for (const node of nodeMap.values()) {
-      if (!nameToUuid.has(node.name)) nameToUuid.set(node.name, node.uuid);
+      const bucket = nameToUuids.get(node.name);
+      if (bucket) bucket.push(node.uuid);
+      else nameToUuids.set(node.name, [node.uuid]);
     }
-    if (crossEncoder && nameToUuid.size > 0) {
-      const ranked = await crossEncoder.rank(query, Array.from(nameToUuid.keys()));
+    if (crossEncoder && nameToUuids.size > 0) {
+      const ranked = await crossEncoder.rank(query, Array.from(nameToUuids.keys()));
       for (const [name, score] of ranked) {
         if (score >= rerankerMinScore) {
-          const id = nameToUuid.get(name);
-          if (id) {
+          for (const id of nameToUuids.get(name) ?? []) {
             rerankedUuids.push(id);
             scores.push(score);
           }
@@ -463,21 +473,25 @@ async function runEpisodeSearch(
 
   if (config.reranker === 'cross_encoder' && crossEncoder && eps.length > 0) {
     const seeded = rrf(uuidLists, 1, rerankerMinScore).uuids.slice(0, limit);
-    const contentToUuid = new Map<string, string>();
+    const contentToUuids = new Map<string, string[]>();
     for (const u of seeded) {
       const ep = epMap.get(u);
-      if (ep && !contentToUuid.has(ep.content)) contentToUuid.set(ep.content, ep.uuid);
+      if (!ep) continue;
+      const bucket = contentToUuids.get(ep.content);
+      if (bucket) bucket.push(ep.uuid);
+      else contentToUuids.set(ep.content, [ep.uuid]);
     }
-    const ranked = await crossEncoder.rank(query, Array.from(contentToUuid.keys()));
+    const ranked = await crossEncoder.rank(query, Array.from(contentToUuids.keys()));
     const outEps: EpisodicNode[] = [];
     const outScores: number[] = [];
     for (const [content, score] of ranked) {
       if (score >= rerankerMinScore) {
-        const id = contentToUuid.get(content);
-        const ep = id ? epMap.get(id) : undefined;
-        if (ep) {
-          outEps.push(ep);
-          outScores.push(score);
+        for (const id of contentToUuids.get(content) ?? []) {
+          const ep = epMap.get(id);
+          if (ep) {
+            outEps.push(ep);
+            outScores.push(score);
+          }
         }
       }
     }
@@ -508,7 +522,7 @@ async function runCommunitySearch(
   if (config.search_methods.includes('bm25')) {
     tasks.push(driver.communityFulltextSearch(query, groupIds, 2 * limit));
   }
-  if (config.search_methods.includes('cosine_similarity')) {
+  if (config.search_methods.includes('cosine_similarity') && queryVector.length > 0) {
     tasks.push(driver.communitySimilaritySearch(queryVector, groupIds, 2 * limit, minSim));
   }
 
@@ -522,7 +536,10 @@ async function runCommunitySearch(
   let rerankedUuids: string[] = [];
   let scores: number[] = [];
 
-  if (config.reranker === 'reciprocal_rank_fusion') {
+  if (
+    config.reranker === 'reciprocal_rank_fusion' ||
+    (config.reranker === 'mmr' && queryVector.length === 0)
+  ) {
     const res = rrf(uuidLists, 1, rerankerMinScore);
     rerankedUuids = res.uuids;
     scores = res.scores;
@@ -537,20 +554,25 @@ async function runCommunitySearch(
     rerankedUuids = res.uuids;
     scores = res.scores;
   } else if (config.reranker === 'cross_encoder' && crossEncoder && commMap.size > 0) {
-    const nameToUuid = new Map<string, string>();
+    const nameToUuids = new Map<string, string[]>();
     for (const c of commMap.values()) {
-      if (!nameToUuid.has(c.name)) nameToUuid.set(c.name, c.uuid);
+      const bucket = nameToUuids.get(c.name);
+      if (bucket) bucket.push(c.uuid);
+      else nameToUuids.set(c.name, [c.uuid]);
     }
-    const ranked = await crossEncoder.rank(query, Array.from(nameToUuid.keys()));
+    const ranked = await crossEncoder.rank(query, Array.from(nameToUuids.keys()));
     for (const [name, score] of ranked) {
       if (score >= rerankerMinScore) {
-        const id = nameToUuid.get(name);
-        if (id) {
+        for (const id of nameToUuids.get(name) ?? []) {
           rerankedUuids.push(id);
           scores.push(score);
         }
       }
     }
+  } else if (config.reranker === 'cross_encoder') {
+    const res = rrf(uuidLists, 1, rerankerMinScore);
+    rerankedUuids = res.uuids;
+    scores = res.scores;
   }
 
   const communities = rerankedUuids
@@ -591,7 +613,8 @@ export async function executeHybridSearch(params: {
     if (params.queryVector && params.queryVector.length > 0) {
       searchVector = params.queryVector;
     } else if (embedder) {
-      searchVector = await embedder.create(query.replace(/\n/g, ' '));
+      // Degrade gracefully to pure BM25 + BFS if embedding provider fails or quota is exhausted
+      searchVector = await embedder.create(query.replace(/\n/g, ' ')).catch(() => []);
     }
   }
 
