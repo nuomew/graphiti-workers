@@ -1,22 +1,10 @@
 /**
- * Complete 1:1 port of `getzep/graphiti` MCP Server (1.1.5) over stateless
- * Web Standard Streamable HTTP (`/mcp` and `/mcp/`) for Cloudflare Workers
- * and Cloudflare Zero Trust MCP Portals.
+ * Complete 1:1 port of `getzep/graphiti` MCP Server (1.1.5) + Hermes-style Learning Loop
+ * & Engineering Compounding over stateless Web Standard Streamable HTTP (`/mcp` and `/mcp/`)
+ * for Cloudflare Workers and Cloudflare Zero Trust MCP Portals.
  *
- * Implements all 13 upstream MCP tools:
- *  1. add_memory
- *  2. search_nodes
- *  3. search_memory_facts
- *  4. delete_entity_edge
- *  5. delete_episode
- *  6. get_entity_edge
- *  7. get_episodes
- *  8. summarize_saga
- *  9. build_communities
- * 10. add_triplet
- * 11. get_episode_entities
- * 12. clear_graph
- * 13. get_status
+ * Implements all 26 MCP tools (13 upstream Graphiti + 8 learning loop + 3 compounding
+ * + 2 operational tools) and 2 native workflow prompts.
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -35,6 +23,7 @@ import {
 } from '../core/learning.js';
 import { cloneRecipe } from '../core/search.js';
 import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../core/temporal.js';
+import { isGroupAllowed, resolveScopedGroupFilter } from '../runtime/auth.js';
 import { redactErrorSecrets } from '../runtime/config-store.js';
 import type { RequestServiceContext } from '../runtime/service.js';
 import type {
@@ -114,6 +103,94 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
   );
 
+  const checkWriteAllowed = (toolName: string) => {
+    if (svc.auth?.role === 'readonly') {
+      return jsonTextResult(
+        { error: `Permission denied: readonly token cannot invoke write tool '${toolName}'` },
+        true,
+      );
+    }
+    return null;
+  };
+
+  const checkDestructiveAllowed = (toolName: string) => {
+    if (svc.auth?.role === 'readonly') {
+      return jsonTextResult(
+        { error: `Permission denied: readonly token cannot invoke destructive tool '${toolName}'` },
+        true,
+      );
+    }
+    if (svc.auth?.blockDestructive) {
+      return jsonTextResult(
+        {
+          error: `Destructive tool '${toolName}' is blocked by MCP safety lock (mcp_block_destructive) or scoped token policy`,
+        },
+        true,
+      );
+    }
+    return null;
+  };
+
+  const checkGroupWrite = (groupId: string) => {
+    if (!isGroupAllowed(groupId, svc.auth)) {
+      return jsonTextResult(
+        { error: `Permission denied: group_id '${groupId}' is outside token allowed_groups scope` },
+        true,
+      );
+    }
+    return null;
+  };
+
+  const resolveScopedGraphGroups = (
+    explicit: string[] | null,
+    fallbackDefault: string | null,
+  ): { groups: string[] } | { error: ReturnType<typeof jsonTextResult> } => {
+    const allowed = svc.auth?.allowedGroups;
+    if (!allowed || allowed.length === 0) {
+      return { groups: explicit ?? (fallbackDefault ? [fallbackDefault] : []) };
+    }
+    if (!explicit || explicit.length === 0) {
+      return { groups: [...allowed] };
+    }
+    const { groups, denied } = resolveScopedGroupFilter(explicit, svc.auth);
+    if (denied.length > 0) {
+      return {
+        error: jsonTextResult(
+          { error: `Permission denied: group_id(s) outside token scope: ${denied.join(', ')}` },
+          true,
+        ),
+      };
+    }
+    return { groups: groups ?? [] };
+  };
+
+  const resolveScopedLearningGroups = (
+    explicit: string[] | null,
+    includeGlobal: boolean,
+  ): { groups: string[] } | { error: ReturnType<typeof jsonTextResult> } => {
+    const allowed = svc.auth?.allowedGroups;
+    if (!allowed || allowed.length === 0) {
+      return { groups: resolveLearningGroupIds(explicit, svc.defaultGroupId, includeGlobal) };
+    }
+    if (!explicit || explicit.length === 0) {
+      return { groups: [...allowed] };
+    }
+    const { groups, denied } = resolveScopedGroupFilter(explicit, svc.auth);
+    if (denied.length > 0) {
+      return {
+        error: jsonTextResult(
+          { error: `Permission denied: group_id(s) outside token scope: ${denied.join(', ')}` },
+          true,
+        ),
+      };
+    }
+    const base = groups ? [...groups] : [];
+    if (includeGlobal && isGroupAllowed(GLOBAL_LEARNING_GROUP, svc.auth) && !base.includes(GLOBAL_LEARNING_GROUP)) {
+      base.push(GLOBAL_LEARNING_GROUP);
+    }
+    return { groups: base };
+  };
+
   // 1. add_memory
   server.registerTool(
     'add_memory',
@@ -125,7 +202,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         episode_body: z
           .string()
           .min(1)
-          .describe('Content of the episode (escaped JSON string when source="json")'),
+          .max(262144)
+          .describe('Content of the episode (escaped JSON string when source="json", max 256KB)'),
         group_id: z
           .string()
           .max(128)
@@ -173,8 +251,12 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('add_memory');
+        if (writeDenied) return writeDenied;
         const parsedRef = parseIsoTimestamp(args.reference_time) ?? new Date();
         const effectiveGroupId = args.group_id?.trim() || svc.defaultGroupId;
+        const groupDenied = checkGroupWrite(effectiveGroupId);
+        if (groupDenied) return groupDenied;
         const normalizedSource = (args.source || 'text').trim().toLowerCase();
         const episodeType: EpisodeType =
           normalizedSource === 'json' ||
@@ -237,21 +319,30 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     async (args) => {
       try {
         const coerced = coerceGroupIds(args.group_ids);
-        const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : []);
+        const scoped = resolveScopedGraphGroups(coerced, svc.defaultGroupId || null);
+        if ('error' in scoped) return scoped.error;
+        const effectiveGroupIds = scoped.groups;
         const filters: SearchFilters = {};
         if (args.entity_types && args.entity_types.length > 0) {
           validateNodeLabels(args.entity_types);
           filters.node_labels = args.entity_types;
         }
+        let effectiveCenterNodeUuid: string | null = args.center_node_uuid ?? null;
+        if (effectiveCenterNodeUuid && svc.auth?.allowedGroups && svc.auth.allowedGroups.length > 0) {
+          const centerNode = await svc.driver.getEntityNodeByUuid(effectiveCenterNodeUuid);
+          if (!centerNode || !isGroupAllowed(centerNode.group_id, svc.auth)) {
+            effectiveCenterNodeUuid = null;
+          }
+        }
         const config = cloneRecipe(
-          args.center_node_uuid ? 'NODE_HYBRID_SEARCH_NODE_DISTANCE' : 'NODE_HYBRID_SEARCH_RRF',
+          effectiveCenterNodeUuid ? 'NODE_HYBRID_SEARCH_NODE_DISTANCE' : 'NODE_HYBRID_SEARCH_RRF',
           args.max_nodes,
         );
         const results = await svc.engine.search_({
           query: args.query,
           config,
           groupIds: effectiveGroupIds,
-          centerNodeUuid: args.center_node_uuid ?? null,
+          centerNodeUuid: effectiveCenterNodeUuid,
           searchFilter: filters,
         });
         const nodes = results.nodes.slice(0, args.max_nodes).map(toNodeResult);
@@ -277,7 +368,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       inputSchema: {
         query: z.string().min(1).describe('The search query'),
         group_ids: z.union([z.string(), z.array(z.string())]).optional(),
-        max_facts: z.number().int().optional().default(10),
+        max_facts: z.number().int().min(1).max(100).optional().default(10),
         center_node_uuid: z.string().optional(),
         edge_types: z.array(z.string()).optional(),
         valid_at_after: z.string().optional(),
@@ -290,6 +381,13 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
       try {
         if (args.max_facts <= 0) {
           return jsonTextResult({ error: 'max_facts must be a positive integer' }, true);
+        }
+        let effectiveCenterNodeUuid: string | null = args.center_node_uuid ?? null;
+        if (effectiveCenterNodeUuid && svc.auth?.allowedGroups && svc.auth.allowedGroups.length > 0) {
+          const centerNode = await svc.driver.getEntityNodeByUuid(effectiveCenterNodeUuid);
+          if (!centerNode || !isGroupAllowed(centerNode.group_id, svc.auth)) {
+            effectiveCenterNodeUuid = null;
+          }
         }
         let searchFilter: SearchFilters;
         try {
@@ -308,12 +406,14 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         }
 
         const coerced = coerceGroupIds(args.group_ids);
-        const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : []);
+        const scoped = resolveScopedGraphGroups(coerced, svc.defaultGroupId || null);
+        if ('error' in scoped) return scoped.error;
+        const effectiveGroupIds = scoped.groups;
         const edges = await svc.engine.search({
           query: args.query,
           groupIds: effectiveGroupIds,
           numResults: args.max_facts,
-          centerNodeUuid: args.center_node_uuid ?? null,
+          centerNodeUuid: effectiveCenterNodeUuid,
           searchFilter,
         });
         const facts = edges.map(formatFactResult);
@@ -342,9 +442,15 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId || null;
+        const denied = checkDestructiveAllowed('delete_entity_edge');
+        if (denied) return denied;
+        const effectiveGroup = args.group_id?.trim() || (svc.auth?.allowedGroups ? null : svc.defaultGroupId || null);
+        if (effectiveGroup) {
+          const groupDenied = checkGroupWrite(effectiveGroup);
+          if (groupDenied) return groupDenied;
+        }
         const edge = await svc.driver.getEntityEdgeByUuid(args.uuid, effectiveGroup);
-        if (!edge) {
+        if (!edge || !isGroupAllowed(edge.group_id, svc.auth)) {
           return jsonTextResult({ error: `Entity edge '${args.uuid}' not found` }, true);
         }
         await svc.driver.deleteEntityEdge(args.uuid);
@@ -375,7 +481,19 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId || null;
+        const denied = checkDestructiveAllowed('delete_episode');
+        if (denied) return denied;
+        const effectiveGroup = args.group_id?.trim() || (svc.auth?.allowedGroups ? null : svc.defaultGroupId || null);
+        if (effectiveGroup) {
+          const groupDenied = checkGroupWrite(effectiveGroup);
+          if (groupDenied) return groupDenied;
+        }
+        if (svc.auth?.allowedGroups && svc.auth.allowedGroups.length > 0) {
+          const existing = await svc.driver.getEpisodicNodeByUuid(args.uuid, effectiveGroup);
+          if (!existing || !isGroupAllowed(existing.group_id, svc.auth)) {
+            return jsonTextResult({ error: `Episode '${args.uuid}' not found` }, true);
+          }
+        }
         await svc.engine.removeEpisode(args.uuid, effectiveGroup);
         return jsonTextResult({ message: `Episode with UUID ${args.uuid} deleted successfully` });
       } catch (err) {
@@ -399,9 +517,13 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId || null;
+        const effectiveGroup = args.group_id?.trim() || (svc.auth?.allowedGroups ? null : svc.defaultGroupId || null);
+        if (effectiveGroup) {
+          const groupDenied = checkGroupWrite(effectiveGroup);
+          if (groupDenied) return groupDenied;
+        }
         const edge = await svc.driver.getEntityEdgeByUuid(args.uuid, effectiveGroup);
-        if (!edge) {
+        if (!edge || !isGroupAllowed(edge.group_id, svc.auth)) {
           return jsonTextResult({ error: `Entity edge '${args.uuid}' not found` }, true);
         }
         return jsonTextResult(formatFactResult(edge));
@@ -420,23 +542,34 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
   server.registerTool(
     'get_episodes',
     {
-      description: 'Retrieve recent episodes from graph memory for the specified group(s).',
+      description: 'Retrieve recent episodes from graph memory for the specified group(s) with offset pagination.',
       inputSchema: {
         group_ids: z.union([z.string(), z.array(z.string())]).optional(),
         max_episodes: z.number().int().min(1).max(200).optional().default(10),
+        offset: z.number().int().min(0).optional().default(0).describe('Pagination offset (default 0)'),
       },
     },
     async (args) => {
       try {
         const coerced = coerceGroupIds(args.group_ids);
-        const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : []);
-        const episodes =
+        const scoped = resolveScopedGraphGroups(coerced, svc.defaultGroupId || null);
+        if ('error' in scoped) return scoped.error;
+        const effectiveGroupIds = scoped.groups;
+        const offset = Math.max(0, args.offset ?? 0);
+        const [episodes, total] =
           effectiveGroupIds.length > 0
-            ? await svc.driver.getEpisodicNodesByGroupIds(effectiveGroupIds, args.max_episodes)
-            : [];
+            ? await Promise.all([
+                svc.driver.getEpisodicNodesByGroupIds(effectiveGroupIds, args.max_episodes, null, offset),
+                svc.driver.countEpisodicNodes(effectiveGroupIds, null),
+              ])
+            : [[], 0];
         return jsonTextResult({
           message:
             episodes.length > 0 ? 'Episodes retrieved successfully' : 'No episodes found',
+          total,
+          offset,
+          limit: args.max_episodes,
+          has_more: offset + episodes.length < total,
           episodes: episodes.map(formatEpisodeResult),
         });
       } catch (err) {
@@ -460,6 +593,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('summarize_saga');
+        if (writeDenied) return writeDenied;
         const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId;
         if (!effectiveGroup) {
           return jsonTextResult(
@@ -467,6 +602,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
             true,
           );
         }
+        const groupDenied = checkGroupWrite(effectiveGroup);
+        if (groupDenied) return groupDenied;
         const sagas = await svc.driver.getSagasByGroupIds([effectiveGroup]);
         const match = sagas.find((s) => s.name === args.saga_name);
         if (!match) {
@@ -504,8 +641,12 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('build_communities');
+        if (writeDenied) return writeDenied;
         const coerced = coerceGroupIds(args.group_ids);
-        const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : null);
+        const scoped = resolveScopedGraphGroups(coerced, svc.defaultGroupId || null);
+        if ('error' in scoped) return scoped.error;
+        const effectiveGroupIds = scoped.groups.length > 0 ? scoped.groups : null;
 
         if (args.async && svc.env.COMMUNITY_WORKFLOW) {
           const jobId = crypto.randomUUID();
@@ -598,6 +739,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('add_triplet');
+        if (writeDenied) return writeDenied;
         const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId;
         if (!effectiveGroup) {
           return jsonTextResult(
@@ -605,6 +748,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
             true,
           );
         }
+        const groupDenied = checkGroupWrite(effectiveGroup);
+        if (groupDenied) return groupDenied;
         const now = new Date();
         const validAt = parseIsoTimestamp(args.valid_at) ?? now;
         const invalidAt = parseIsoTimestamp(args.invalid_at);
@@ -677,7 +822,18 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const effectiveGroup = args.group_id?.trim() || svc.defaultGroupId || null;
+        const effectiveGroup =
+          args.group_id?.trim() || (svc.auth?.allowedGroups ? null : svc.defaultGroupId || null);
+        if (effectiveGroup) {
+          const groupDenied = checkGroupWrite(effectiveGroup);
+          if (groupDenied) return groupDenied;
+        }
+        if (svc.auth?.allowedGroups && svc.auth.allowedGroups.length > 0) {
+          const eps = await svc.driver.getEpisodicNodesByUuids(args.episode_uuids, effectiveGroup);
+          if (eps.some((ep) => !isGroupAllowed(ep.group_id, svc.auth))) {
+            return jsonTextResult({ error: 'One or more requested episodes were not found' }, true);
+          }
+        }
         const results = await svc.engine.getNodesAndEdgesByEpisode(
           args.episode_uuids,
           effectiveGroup,
@@ -709,8 +865,12 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const denied = checkDestructiveAllowed('clear_graph');
+        if (denied) return denied;
         const coerced = coerceGroupIds(args.group_ids);
-        const effectiveGroupIds = coerced ?? (svc.defaultGroupId ? [svc.defaultGroupId] : []);
+        const scoped = resolveScopedGraphGroups(coerced, svc.defaultGroupId || null);
+        if ('error' in scoped) return scoped.error;
+        const effectiveGroupIds = scoped.groups;
         if (effectiveGroupIds.length === 0) {
           return jsonTextResult({ error: 'No group IDs specified for clearing' }, true);
         }
@@ -744,13 +904,16 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           });
         }
         const learningLoop = await svc.driver
-          .getLearningStats(null)
+          .getLearningStats(svc.auth?.allowedGroups ?? null)
           .catch(() => null);
         return jsonTextResult({
           status: 'ok',
           message: `Graphiti MCP server is running and connected to ${svc.driver.providerName} database`,
           backend: svc.driver.providerName,
           default_group_id: svc.defaultGroupId,
+          auth_role: svc.auth?.role ?? 'admin',
+          destructive_blocked: Boolean(svc.auth?.blockDestructive),
+          ...(svc.auth?.allowedGroups ? { allowed_groups: svc.auth.allowedGroups } : {}),
           ...(learningLoop ? { learning_loop: learningLoop } : {}),
         });
       } catch (err) {
@@ -775,7 +938,7 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     'search_skills',
     {
       description:
-        'Search cloud self-improving skills by task description or tags (hybrid lexical + vector similarity). Automatically merges project group(s) with global `main` skills.',
+        'Search cloud self-improving skills by task description or tags (hybrid lexical + vector + feedback quality ranking) with offset pagination. Automatically merges project group(s) with global `main` skills.',
       inputSchema: {
         query: z
           .string()
@@ -793,26 +956,30 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           .describe('Also include cross-project skills stored in group `main`'),
         tags: z.array(z.string()).optional().describe('Optional tag filter'),
         include_deprecated: z.boolean().optional().default(false),
-        limit: z.number().int().min(1).max(50).optional().default(10),
+        limit: z.number().int().min(1).max(100).optional().default(10),
+        offset: z.number().int().min(0).optional().default(0).describe('Pagination offset (default 0)'),
       },
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         let queryVector: number[] | null = null;
         if (args.query.trim() && svc.engine.embedder) {
           queryVector = await svc.engine.embedder.create(args.query.trim()).catch(() => null);
         }
-        const hits = await svc.driver.searchSkills(args.query, {
+        const offset = Math.max(0, args.offset ?? 0);
+        const { hits, total } = await svc.driver.searchSkillsPaged(args.query, {
           groupIds,
           tags: args.tags ?? null,
           queryVector,
           includeDeprecated: args.include_deprecated,
           limit: args.limit,
+          offset,
         });
 
         const nudges = hits
@@ -826,9 +993,13 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         return jsonTextResult({
           message:
             hits.length > 0
-              ? `Retrieved ${hits.length} matching skill(s)`
+              ? `Retrieved ${hits.length} of ${total} matching skill(s)`
               : 'No matching skills found',
           group_ids: groupIds,
+          total,
+          offset,
+          limit: args.limit,
+          has_more: offset + hits.length < total,
           skills: hits.map((h) =>
             formatSkillResult(h.skill, { includeContent: false, score: h.score }),
           ),
@@ -862,15 +1033,18 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         const skill = await svc.driver.getSkillBySlugOrUuid(args.identifier, groupIds);
         if (!skill) {
           return jsonTextResult({ error: `Skill '${args.identifier}' not found` }, true);
         }
+        const skillGroupDenied = checkGroupWrite(skill.group_id);
+        if (skillGroupDenied) return skillGroupDenied;
         const nudge = skillNeedsAttention(skill)
           ? `Skill '${skill.slug}' (v${skill.version}) has ${skill.failure_count} failure(s). If you adjust any step during execution, save v${skill.version + 1} via upsert_skill.`
           : null;
@@ -914,7 +1088,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('upsert_skill');
+        if (writeDenied) return writeDenied;
         const groupId = args.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+        const groupDenied = checkGroupWrite(groupId);
+        if (groupDenied) return groupDenied;
         let embedding: number[] | null | undefined = undefined;
         if (svc.engine.embedder) {
           const doc = buildSkillSearchDocument({
@@ -973,11 +1151,14 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const writeDenied = checkWriteAllowed('record_skill_feedback');
+        if (writeDenied) return writeDenied;
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         const updated = await svc.driver.recordSkillFeedback(args.identifier, args.outcome, groupIds);
         if (!updated) {
           return jsonTextResult({ error: `Skill '${args.identifier}' not found` }, true);
@@ -1013,11 +1194,12 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         const traits = await svc.driver.listUserProfileTraits(groupIds, args.category ?? null);
         const formatted = traits.map(formatProfileTraitResult);
         const byCategory: Record<string, ReturnType<typeof formatProfileTraitResult>[]> = {};
@@ -1080,7 +1262,15 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('upsert_user_profile');
+        if (writeDenied) return writeDenied;
+        if (args.traits.some((t) => t.delete)) {
+          const delDenied = checkDestructiveAllowed('upsert_user_profile(delete)');
+          if (delDenied) return delDenied;
+        }
         const groupId = args.group_id?.trim() || GLOBAL_LEARNING_GROUP;
+        const groupDenied = checkGroupWrite(groupId);
+        if (groupDenied) return groupDenied;
         const upserted: ReturnType<typeof formatProfileTraitResult>[] = [];
         const deleted: string[] = [];
 
@@ -1153,7 +1343,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('save_session_digest');
+        if (writeDenied) return writeDenied;
         const groupId = args.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+        const groupDenied = checkGroupWrite(groupId);
+        if (groupDenied) return groupDenied;
         const sessionId =
           args.session_id?.trim() || `sess-${new Date().toISOString().replace(/[:.]/g, '-')}`;
         const { session, created } = await svc.driver.saveSessionDigest({
@@ -1166,7 +1360,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           skills_used: args.skills_used,
         });
 
-        const scopeGroups = resolveLearningGroupIds([groupId], svc.defaultGroupId, true);
+        const scopeRes = resolveScopedLearningGroups([groupId], true);
+        const scopeGroups = 'error' in scopeRes ? [groupId] : scopeRes.groups;
         const [stats, profileTraits] = await Promise.all([
           svc.driver.getLearningStats(scopeGroups),
           svc.driver.listUserProfileTraits(scopeGroups, null),
@@ -1218,11 +1413,12 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         const [sessionHits, episodes] = await Promise.all([
           svc.driver.searchSessionDigests(args.query, groupIds, args.limit),
           args.include_episodes
@@ -1289,7 +1485,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('record_pitfall');
+        if (writeDenied) return writeDenied;
         const groupId = args.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+        const groupDenied = checkGroupWrite(groupId);
+        if (groupDenied) return groupDenied;
         let embedding: number[] | null | undefined = undefined;
         if (svc.engine.embedder) {
           const doc = buildPitfallSearchDocument({
@@ -1371,7 +1571,11 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const writeDenied = checkWriteAllowed('record_design_blueprint');
+        if (writeDenied) return writeDenied;
         const groupId = args.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+        const groupDenied = checkGroupWrite(groupId);
+        if (groupDenied) return groupDenied;
         let embedding: number[] | null | undefined = undefined;
         if (svc.engine.embedder) {
           const doc = buildBlueprintSearchDocument({
@@ -1439,18 +1643,19 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
-        const groupIds = resolveLearningGroupIds(
+        const scoped = resolveScopedLearningGroups(
           coerceGroupIds(args.group_ids),
-          svc.defaultGroupId,
           args.include_global,
         );
+        if ('error' in scoped) return scoped.error;
+        const groupIds = scoped.groups;
         const taskQuery = args.task.trim();
         let queryVector: number[] | null = null;
         if (taskQuery && svc.engine.embedder) {
           queryVector = await svc.engine.embedder.create(taskQuery).catch(() => null);
         }
 
-        const [pitfallHits, blueprintHits, skillHits, profileTraits] = await Promise.all([
+        const [pitfallHits, blueprintHits, skillPage, profileTraits] = await Promise.all([
           svc.driver.searchPitfalls(taskQuery, {
             groupIds,
             tags: args.tags ?? null,
@@ -1465,25 +1670,37 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
             includeSuperseded: false,
             limit: args.limit,
           }),
-          svc.driver.searchSkills(taskQuery, {
+          svc.driver.searchSkillsPaged(taskQuery, {
             groupIds,
             tags: args.tags ?? null,
             queryVector,
             includeDeprecated: false,
             limit: args.limit,
+            offset: 0,
           }),
           svc.driver.listUserProfileTraits(groupIds, null),
         ]);
 
+        const skillHits = skillPage.hits;
+        const hasMoreSkills = skillHits.length < skillPage.total;
         const warnings = buildGuardrailWarnings(
           pitfallHits.map((h) => h.pitfall),
           blueprintHits.map((h) => h.blueprint),
         );
+        const nudges: string[] = [];
+        if (hasMoreSkills) {
+          nudges.push(
+            `Showing top ${skillHits.length} of ${skillPage.total} matching skills; call search_skills(query=..., offset=${skillHits.length}) to browse more.`,
+          );
+        }
 
         return jsonTextResult({
-          message: `Recalled ${pitfallHits.length} pitfall(s), ${blueprintHits.length} blueprint(s), ${skillHits.length} skill(s), and ${profileTraits.length} profile trait(s)`,
+          message: `Recalled ${pitfallHits.length} pitfall(s), ${blueprintHits.length} blueprint(s), ${skillHits.length}/${skillPage.total} skill(s), and ${profileTraits.length} profile trait(s)`,
           group_ids: groupIds,
           warnings,
+          total_skills: skillPage.total,
+          has_more_skills: hasMoreSkills,
+          ...(nudges.length > 0 ? { nudges } : {}),
           pitfalls: pitfallHits.map((h) => formatPitfallResult(h.pitfall, h.score)),
           blueprints: blueprintHits.map((h) => formatBlueprintResult(h.blueprint, h.score)),
           skills: skillHits.map((h) =>
@@ -1516,6 +1733,13 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
         if (!job) {
           return jsonTextResult({ error: `Ingestion job '${args.job_id}' not found` }, true);
         }
+        const jobGroups = job.group_id
+          .split(',')
+          .map((g) => g.trim())
+          .filter(Boolean);
+        if (jobGroups.length === 0 || jobGroups.some((g) => !isGroupAllowed(g, svc.auth))) {
+          return jsonTextResult({ error: `Ingestion job '${args.job_id}' not found` }, true);
+        }
 
         let liveQueueState: unknown = null;
         if (
@@ -1534,13 +1758,25 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           }
         }
 
+        const rawPayload = job.payload ?? {};
+        const rawContent = typeof rawPayload.content === 'string' ? rawPayload.content : '';
+        const { content: _omitContent, ...restPayload } = rawPayload;
+        const preview =
+          typeof rawPayload.content_preview === 'string'
+            ? rawPayload.content_preview
+            : rawContent.slice(0, 200);
+
         return jsonTextResult({
           job_id: job.job_id,
           group_id: job.group_id,
           job_type: job.job_type,
           status: job.status,
           workflow_instance_id: job.workflow_instance_id,
-          payload: job.payload,
+          can_retry: job.job_type === 'episode' && rawContent.trim().length > 0,
+          payload: {
+            ...restPayload,
+            ...(preview ? { content_preview: preview } : {}),
+          },
           result: job.result,
           error_message: job.error_message ? redactErrorSecrets(job.error_message) : null,
           created_at: job.created_at.toISOString(),
@@ -1579,6 +1815,8 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async (args) => {
       try {
+        const denied = checkDestructiveAllowed('delete_learning_record');
+        if (denied) return denied;
         const inputUuid = args.uuid?.trim() || '';
         const explicitGroup = args.group_id?.trim() || '';
         const identifier = args.slug_or_session_id?.trim() || '';
@@ -1589,14 +1827,40 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
             true,
           );
         }
+        if (explicitGroup) {
+          const groupDenied = checkGroupWrite(explicitGroup);
+          if (groupDenied) return groupDenied;
+        }
 
-        const resolved = await svc.driver.resolveLearningRecordUuid(args.kind, {
-          uuid: inputUuid || null,
-          groupId: explicitGroup || (inputUuid ? null : svc.defaultGroupId),
-          identifier: identifier || null,
-        });
+        let resolved: { uuid: string; group_id: string } | null = null;
+        if (!inputUuid && !explicitGroup && svc.auth?.allowedGroups && svc.auth.allowedGroups.length > 0) {
+          const scopedHits: Array<{ uuid: string; group_id: string }> = [];
+          for (const allowedGroup of svc.auth.allowedGroups) {
+            const hit = await svc.driver.resolveLearningRecordUuid(args.kind, {
+              uuid: null,
+              groupId: allowedGroup,
+              identifier: identifier || null,
+            });
+            if (hit) scopedHits.push(hit);
+          }
+          if (scopedHits.length > 1) {
+            return jsonTextResult(
+              {
+                error: `Multiple ${args.kind} records share identifier '${identifier}' across your permitted groups; provide group_id to disambiguate`,
+              },
+              true,
+            );
+          }
+          resolved = scopedHits[0] ?? null;
+        } else {
+          resolved = await svc.driver.resolveLearningRecordUuid(args.kind, {
+            uuid: inputUuid || null,
+            groupId: explicitGroup || (inputUuid ? null : svc.defaultGroupId),
+            identifier: identifier || null,
+          });
+        }
 
-        if (!resolved) {
+        if (!resolved || !isGroupAllowed(resolved.group_id, svc.auth)) {
           return jsonTextResult(
             { error: `No matching ${args.kind} found for identifier '${identifier || inputUuid}'` },
             true,

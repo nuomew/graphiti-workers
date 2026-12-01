@@ -6,27 +6,35 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
+  Edit3,
   Eye,
   EyeOff,
   FileCode2,
   GitBranch,
+  GitMerge,
+  KeyRound,
   Layers,
   Lock,
   PenLine,
   PlugZap,
   Power,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
   api,
   clearStoredPasscodeSession,
+  type CreatedScopedTokenDTO,
   type GraphSnapshotDTO,
   type JobDTO,
   type OntologyConfigDTO,
@@ -40,6 +48,9 @@ import {
   saveStoredToken,
 } from '../api';
 import type { SelectionTarget } from './GraphCanvas';
+import { splitMarkdownChunks } from '../utils/markdown';
+
+const INGEST_MODES = ['episode', 'triplet', 'queue'] as const;
 
 const RECIPE_LABELS: Record<string, string> = {
   COMBINED_HYBRID_SEARCH_RRF: '综合混合检索 · RRF 融合（推荐）',
@@ -110,15 +121,40 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const [confirmDeleteNode, setConfirmDeleteNode] = useState(false);
+  const [editingNode, setEditingNode] = useState(false);
+  const [editNodeName, setEditNodeName] = useState('');
+  const [editNodeLabels, setEditNodeLabels] = useState('');
+  const [editNodeSummary, setEditNodeSummary] = useState('');
+  const [mergingNode, setMergingNode] = useState(false);
+  const [mergeTargetUuid, setMergeTargetUuid] = useState('');
+  const [mergeKeepSummary, setMergeKeepSummary] = useState(true);
+  const [confirmMergeNode, setConfirmMergeNode] = useState(false);
+  const drawerId = useId();
 
   useEffect(() => {
     setConfirmDeleteNode(false);
+    setEditingNode(false);
+    setMergingNode(false);
+    setConfirmMergeNode(false);
+    setMergeTargetUuid('');
+    if (selection?.kind === 'node') {
+      setEditNodeName(selection.item.name);
+      setEditNodeLabels(selection.item.labels.filter((l) => l !== 'Entity').join(', '));
+      setEditNodeSummary(selection.item.summary ?? '');
+    }
   }, [selection]);
 
   const nodeLookup = useMemo(
     () => new Map((snapshot?.nodes ?? []).map((n) => [n.uuid, n])),
     [snapshot?.nodes],
   );
+
+  const sameGroupMergeCandidates = useMemo(() => {
+    if (selection?.kind !== 'node') return [];
+    return (snapshot?.nodes ?? [])
+      .filter((n) => n.group_id === selection.item.group_id && n.uuid !== selection.item.uuid)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [selection, snapshot?.nodes]);
 
   const connectedEdges = useMemo(() => {
     if (selection?.kind !== 'node') return [];
@@ -144,6 +180,54 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
       setConfirmDeleteNode(false);
       onSelect(null);
       onNotify('ok', res.message || '实体节点已删除', res);
+      await onMutated();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateNode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selection?.kind !== 'node' || !editNodeName.trim()) return;
+    setBusy(true);
+    try {
+      const labels = editNodeLabels
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api.updateNode(selection.item.uuid, {
+        name: editNodeName.trim(),
+        labels: labels.length > 0 ? labels : ['Entity'],
+        summary: editNodeSummary.trim(),
+      });
+      setEditingNode(false);
+      onSelect({ kind: 'node', item: res.node });
+      onNotify('ok', res.message, res);
+      await onMutated();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMergeNode = async () => {
+    if (selection?.kind !== 'node' || !mergeTargetUuid) return;
+    setBusy(true);
+    try {
+      const res = await api.mergeNodes({
+        source_uuid: selection.item.uuid,
+        target_uuid: mergeTargetUuid,
+        group_id: selection.item.group_id,
+        merge_summary: mergeKeepSummary,
+      });
+      setMergingNode(false);
+      setConfirmMergeNode(false);
+      setMergeTargetUuid('');
+      onSelect(res.target_node ? { kind: 'node', item: res.target_node } : null);
+      onNotify('ok', res.message, res);
       await onMutated();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
@@ -242,6 +326,163 @@ export const DetailDrawer: React.FC<DetailDrawerProps> = ({
                   <Copy size={13} /> 复制 UUID
                 </button>
               </div>
+              <div className="grid-2">
+                <button
+                  type="button"
+                  className={`btn-sm ${editingNode ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-expanded={editingNode}
+                  disabled={busy}
+                  onClick={() => {
+                    if (!editingNode) {
+                      setEditNodeName(selection.item.name);
+                      setEditNodeLabels(
+                        selection.item.labels.filter((l) => l !== 'Entity').join(', '),
+                      );
+                      setEditNodeSummary(selection.item.summary ?? '');
+                    }
+                    setEditingNode((v) => !v);
+                    setMergingNode(false);
+                  }}
+                >
+                  <Edit3 size={13} /> 编辑实体
+                </button>
+                <button
+                  type="button"
+                  className={`btn-sm ${mergingNode ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-expanded={mergingNode}
+                  disabled={busy || sameGroupMergeCandidates.length === 0}
+                  title={
+                    sameGroupMergeCandidates.length === 0
+                      ? '当前分区暂无其他可合并的实体节点'
+                      : '将此节点合并到同分区另一个重复实体中'
+                  }
+                  onClick={() => {
+                    setMergingNode((v) => !v);
+                    setEditingNode(false);
+                    setConfirmMergeNode(false);
+                  }}
+                >
+                  <GitMerge size={13} /> 合并重复节点
+                </button>
+              </div>
+
+              {editingNode && (
+                <form className="list-tile" style={{ gap: 8 }} onSubmit={handleUpdateNode}>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${drawerId}-node-name`}>实体名称</label>
+                    <input
+                      id={`${drawerId}-node-name`}
+                      name="node_name"
+                      className="input"
+                      value={editNodeName}
+                      onChange={(e) => setEditNodeName(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${drawerId}-node-labels`}>标签（英文标识符，逗号分隔）</label>
+                    <input
+                      id={`${drawerId}-node-labels`}
+                      name="node_labels"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      value={editNodeLabels}
+                      onChange={(e) => setEditNodeLabels(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${drawerId}-node-summary`}>实体摘要</label>
+                    <textarea
+                      id={`${drawerId}-node-summary`}
+                      name="node_summary"
+                      className="textarea"
+                      style={{ minHeight: 72 }}
+                      value={editNodeSummary}
+                      onChange={(e) => setEditNodeSummary(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                    <button type="button" className="btn-ghost btn-sm" onClick={() => setEditingNode(false)}>
+                      取消
+                    </button>
+                    <button type="submit" className="btn-primary btn-sm" disabled={busy}>
+                      <Save size={12} /> 保存修改
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {mergingNode && (
+                <div className="list-tile" style={{ gap: 8 }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    将当前节点「<strong>{selection.item.name}</strong>」的全部关系边、剧集提及与社区归属无损迁移至目标节点，并删除当前重复节点：
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${drawerId}-merge-target`}>合并到目标节点（同分区）</label>
+                    <select
+                      id={`${drawerId}-merge-target`}
+                      name="merge_target_uuid"
+                      className="select"
+                      value={mergeTargetUuid}
+                      onChange={(e) => {
+                        setMergeTargetUuid(e.target.value);
+                        setConfirmMergeNode(false);
+                      }}
+                    >
+                      <option value="">请选择要保留的目标节点...</option>
+                      {sameGroupMergeCandidates.map((cand) => (
+                        <option key={cand.uuid} value={cand.uuid}>
+                          {cand.name} (#{cand.uuid.slice(0, 8)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <label className="check-row" htmlFor={`${drawerId}-merge-summary`}>
+                    <input
+                      id={`${drawerId}-merge-summary`}
+                      type="checkbox"
+                      checked={mergeKeepSummary}
+                      onChange={(e) => setMergeKeepSummary(e.target.checked)}
+                    />
+                    同时将当前节点摘要拼接到目标节点
+                  </label>
+                  {!confirmMergeNode ? (
+                    <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                      <button type="button" className="btn-ghost btn-sm" onClick={() => setMergingNode(false)}>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        disabled={busy || !mergeTargetUuid}
+                        onClick={() => setConfirmMergeNode(true)}
+                      >
+                        <GitMerge size={12} /> 执行合并
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="passcode-confirm-bar" style={{ justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleMergeNode()}
+                      >
+                        确认不可逆合并
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() => setConfirmMergeNode(false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               {!confirmDeleteNode ? (
                 <button
                   type="button"
@@ -748,6 +989,14 @@ export const IngestView: React.FC<IngestViewProps> = ({
   const [epSaga, setEpSaga] = useState('');
   const [epUpdateComm, setEpUpdateComm] = useState(false);
   const [epSyncMode, setEpSyncMode] = useState(false);
+  const [epAutoChunk, setEpAutoChunk] = useState(false);
+  const [chunkProgress, setChunkProgress] = useState<{ current: number; total: number } | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+
+  const previewChunks = useMemo(
+    () => (epAutoChunk ? splitMarkdownChunks(epBody, 340) : []),
+    [epAutoChunk, epBody],
+  );
 
   const [triSrc, setTriSrc] = useState('');
   const [triRel, setTriRel] = useState('RELATES_TO');
@@ -755,58 +1004,141 @@ export const IngestView: React.FC<IngestViewProps> = ({
   const [triFact, setTriFact] = useState('');
 
   const [jobs, setJobs] = useState<JobDTO[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
   const [doQueueState, setDoQueueState] = useState<unknown>(null);
   const ingestId = useId();
+  const jobsReqRef = useRef(0);
+  const ingestTabRefs = useRef<Partial<Record<(typeof INGEST_MODES)[number], HTMLButtonElement | null>>>({});
 
   const loadJobs = async () => {
-    setBusy(true);
+    const reqId = ++jobsReqRef.current;
+    setJobsLoading(true);
     try {
       const res = await api.listJobs(activeGroup);
+      if (reqId !== jobsReqRef.current) return;
       setJobs(res.jobs);
       setDoQueueState(res.do_queue_state);
     } catch (err) {
+      if (reqId !== jobsReqRef.current) return;
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (reqId === jobsReqRef.current) {
+        setJobsLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    jobsReqRef.current++;
     setConfirmResetQueue(false);
-  }, [activeGroup, mode]);
+    setJobs([]);
+    setJobsLoading(false);
+    setDoQueueState(null);
+  }, [activeGroup]);
 
   useEffect(() => {
+    setConfirmResetQueue(false);
     if (mode === 'queue') void loadJobs();
   }, [mode, activeGroup]);
+
+  const handleIngestTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = INGEST_MODES.indexOf(mode);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % INGEST_MODES.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + INGEST_MODES.length) % INGEST_MODES.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = INGEST_MODES.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextMode = INGEST_MODES[nextIdx]!;
+      setMode(nextMode);
+      ingestTabRefs.current[nextMode]?.focus();
+    }
+  };
 
   const handleIngestEpisode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!epName.trim() || !epBody.trim()) return;
     setBusy(true);
+    let succeededCount = 0;
+    let totalChunks = 1;
     try {
-      const res = await api.ingestEpisode({
-        name: epName.trim(),
-        episode_body: epBody.trim(),
-        source: epSource,
-        source_description: '控制台录入',
-        group_id: activeGroup,
-        reference_time: epRefTime.trim() || undefined,
-        saga: epSaga.trim() || undefined,
-        update_communities: epUpdateComm,
-        sync: epSyncMode,
-      });
-      onNotify(
-        'ok',
-        epSyncMode ? `记忆便签「${epName}」已同步入图` : `记忆便签「${epName}」已排队写入`,
-        res,
-      );
+      const chunks = epAutoChunk ? splitMarkdownChunks(epBody, 340) : [epBody.trim()];
+      totalChunks = chunks.length;
+      if (chunks.length > 1) {
+        setChunkProgress({ current: 0, total: chunks.length });
+        const results: unknown[] = [];
+        for (let i = 0; i < chunks.length; i++) {
+          const chunkName = `${epName.trim()} (${i + 1}/${chunks.length})`.slice(0, 191);
+          const res = await api.ingestEpisode({
+            name: chunkName,
+            episode_body: chunks[i]!,
+            source: epSource,
+            source_description: `控制台分片录入 (${i + 1}/${chunks.length})`,
+            group_id: activeGroup,
+            reference_time: epRefTime.trim() || undefined,
+            saga: epSaga.trim() || undefined,
+            update_communities: epUpdateComm && i === chunks.length - 1,
+            sync: epSyncMode,
+          });
+          results.push(res);
+          succeededCount = i + 1;
+          setChunkProgress({ current: succeededCount, total: chunks.length });
+        }
+        onNotify(
+          'ok',
+          `长文档「${epName}」已自动切分为 ${chunks.length} 片并全部${epSyncMode ? '同步入图' : '顺序入队'}`,
+          results,
+        );
+      } else {
+        const res = await api.ingestEpisode({
+          name: epName.trim(),
+          episode_body: epBody.trim(),
+          source: epSource,
+          source_description: '控制台录入',
+          group_id: activeGroup,
+          reference_time: epRefTime.trim() || undefined,
+          saga: epSaga.trim() || undefined,
+          update_communities: epUpdateComm,
+          sync: epSyncMode,
+        });
+        succeededCount = 1;
+        onNotify(
+          'ok',
+          epSyncMode ? `记忆便签「${epName}」已同步入图` : `记忆便签「${epName}」已排队写入`,
+          res,
+        );
+      }
       setEpName('');
       setEpBody('');
       await onMutated();
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (totalChunks > 1 && succeededCount > 0) {
+        onNotify(
+          'error',
+          `分片提交中断：前 ${succeededCount} / ${totalChunks} 片已提交，第 ${succeededCount + 1} 片失败：${msg}（请勿整篇重复提交，可前往队列检查）`,
+        );
+        await onMutated();
+      } else {
+        onNotify('error', msg);
+      }
+    } finally {
+      setChunkProgress(null);
+      setBusy(false);
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    setRetryingJobId(jobId);
+    try {
+      const res = await api.retryJob(jobId);
+      onNotify('ok', res.message, res);
+      await loadJobs();
+    } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      setRetryingJobId(null);
     }
   };
 
@@ -840,8 +1172,11 @@ export const IngestView: React.FC<IngestViewProps> = ({
       const res = await api.buildCommunities([activeGroup], workflowsEnabled);
       if (res.mode === 'workflow') {
         onNotify('ok', `已提交异步星云聚类任务（#${String(res.job_id ?? '').slice(0, 8)}），可在队列页查看进度`, res);
-        setMode('queue');
-        await loadJobs();
+        if (mode === 'queue') {
+          await loadJobs();
+        } else {
+          setMode('queue');
+        }
       } else {
         onNotify('ok', `分区「${activeGroup}」星云聚类已重建`, res);
         await onMutated();
@@ -882,29 +1217,52 @@ export const IngestView: React.FC<IngestViewProps> = ({
           </div>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div className="pill-tabs" role="tablist">
+            <div
+              className="pill-tabs"
+              role="tablist"
+              aria-label="记忆录入与任务队列视图切换"
+              onKeyDown={handleIngestTabKeyDown}
+            >
               <button
+                ref={(el) => {
+                  ingestTabRefs.current.episode = el;
+                }}
+                id={`${ingestId}-tab-episode`}
                 type="button"
                 role="tab"
                 aria-selected={mode === 'episode'}
+                aria-controls={`${ingestId}-panel-episode`}
+                tabIndex={mode === 'episode' ? 0 : -1}
                 className={`pill-tab ${mode === 'episode' ? 'active' : ''}`}
                 onClick={() => setMode('episode')}
               >
                 记忆事件入图
               </button>
               <button
+                ref={(el) => {
+                  ingestTabRefs.current.triplet = el;
+                }}
+                id={`${ingestId}-tab-triplet`}
                 type="button"
                 role="tab"
                 aria-selected={mode === 'triplet'}
+                aria-controls={`${ingestId}-panel-triplet`}
+                tabIndex={mode === 'triplet' ? 0 : -1}
                 className={`pill-tab ${mode === 'triplet' ? 'active' : ''}`}
                 onClick={() => setMode('triplet')}
               >
                 直写三元组 & 社区
               </button>
               <button
+                ref={(el) => {
+                  ingestTabRefs.current.queue = el;
+                }}
+                id={`${ingestId}-tab-queue`}
                 type="button"
                 role="tab"
                 aria-selected={mode === 'queue'}
+                aria-controls={`${ingestId}-panel-queue`}
+                tabIndex={mode === 'queue' ? 0 : -1}
                 className={`pill-tab ${mode === 'queue' ? 'active' : ''}`}
                 onClick={() => setMode('queue')}
               >
@@ -918,7 +1276,13 @@ export const IngestView: React.FC<IngestViewProps> = ({
         <div className="schale-page-body split-right-tip">
           <div className="window-main-pane">
             {mode === 'episode' && (
-              <form className="moe-subcard" onSubmit={handleIngestEpisode}>
+              <form
+                id={`${ingestId}-panel-episode`}
+                role="tabpanel"
+                aria-labelledby={`${ingestId}-tab-episode`}
+                className="moe-subcard"
+                onSubmit={handleIngestEpisode}
+              >
                 <div className="moe-subcard-head">
                   <div>
                     <div className="card-title">写入双时态记忆便签</div>
@@ -957,7 +1321,13 @@ export const IngestView: React.FC<IngestViewProps> = ({
                 </div>
 
                 <div className="field">
-                  <label className="field-label" htmlFor={`${ingestId}-ep-body`}>记忆正文</label>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <label className="field-label" htmlFor={`${ingestId}-ep-body`}>记忆正文</label>
+                    <span className="mono muted" style={{ fontSize: 11 }}>
+                      当前 {epBody.trim().length} 字
+                      {epAutoChunk && previewChunks.length > 0 ? ` · 将切分为 ${previewChunks.length} 片` : ''}
+                    </span>
+                  </div>
                   <textarea
                     id={`${ingestId}-ep-body`}
                     name="episode_body"
@@ -968,6 +1338,18 @@ export const IngestView: React.FC<IngestViewProps> = ({
                     placeholder="写下想让小樱牢记在云端图谱中的事实、决策或排障要点..."
                     required
                   />
+                  {!epAutoChunk && epBody.trim().length > 420 && (
+                    <div className="feedback-box loading" style={{ padding: '7px 10px', fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span>正文超过 420 字，推荐开启「长文档智能分片入队」以契合 Workers Free CPU 上限并提升召回精度。</span>
+                      <button
+                        type="button"
+                        className="btn-candy-sky btn-sm"
+                        onClick={() => setEpAutoChunk(true)}
+                      >
+                        一键开启分片
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid-2">
@@ -1001,8 +1383,33 @@ export const IngestView: React.FC<IngestViewProps> = ({
                   </div>
                 </div>
 
+                {chunkProgress && (
+                  <div className="feedback-box loading" role="status" aria-live="polite" style={{ gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                      <span>正在顺序分片提交至队列...</span>
+                      <strong className="mono">{chunkProgress.current} / {chunkProgress.total}</strong>
+                    </div>
+                    <progress
+                      className="schale-progress"
+                      aria-label="长文档分片提交进度"
+                      value={chunkProgress.current}
+                      max={chunkProgress.total}
+                    />
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                    <label className="check-row" htmlFor={`${ingestId}-ep-chunk`}>
+                      <input
+                        id={`${ingestId}-ep-chunk`}
+                        name="auto_chunk"
+                        type="checkbox"
+                        checked={epAutoChunk}
+                        onChange={(e) => setEpAutoChunk(e.target.checked)}
+                      />
+                      长文档智能分片（~340 字/片）
+                    </label>
                     <label className="check-row" htmlFor={`${ingestId}-ep-comm`}>
                       <input
                         id={`${ingestId}-ep-comm`}
@@ -1026,14 +1433,22 @@ export const IngestView: React.FC<IngestViewProps> = ({
                   </div>
 
                   <button type="submit" className="btn-primary" disabled={busy}>
-                    <Power size={14} /> 提交记忆入图
+                    <Power size={14} />{' '}
+                    {epAutoChunk && previewChunks.length > 1
+                      ? `分片提交 (${previewChunks.length} 片)`
+                      : '提交记忆入图'}
                   </button>
                 </div>
               </form>
             )}
 
             {mode === 'triplet' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div
+                id={`${ingestId}-panel-triplet`}
+                role="tabpanel"
+                aria-labelledby={`${ingestId}-tab-triplet`}
+                style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+              >
                 <form className="moe-subcard" onSubmit={handleAddTriplet}>
                   <div className="moe-subcard-head">
                     <div className="card-title">直接写入事实三元组</div>
@@ -1119,7 +1534,12 @@ export const IngestView: React.FC<IngestViewProps> = ({
             )}
 
             {mode === 'queue' && (
-              <div className="moe-subcard">
+              <div
+                id={`${ingestId}-panel-queue`}
+                role="tabpanel"
+                aria-labelledby={`${ingestId}-tab-queue`}
+                className="moe-subcard"
+              >
                 <div className="moe-subcard-head">
                   <div style={{ minWidth: 0 }}>
                     <div className="card-title">Workflows + DO 串行队列状态</div>
@@ -1156,7 +1576,7 @@ export const IngestView: React.FC<IngestViewProps> = ({
                         </button>
                       </>
                     )}
-                    <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void loadJobs()}>
+                    <button type="button" className="btn-ghost btn-sm" disabled={busy || jobsLoading} onClick={() => void loadJobs()}>
                       <RefreshCw size={13} /> 刷新
                     </button>
                   </div>
@@ -1166,44 +1586,72 @@ export const IngestView: React.FC<IngestViewProps> = ({
                     {JSON.stringify(doQueueState, null, 2)}
                   </pre>
                 )}
-                {jobs.length === 0 ? (
+                {jobsLoading && jobs.length === 0 ? (
+                  <div className="empty-box" role="status" aria-live="polite">
+                    正在同步分区「{activeGroup}」队列任务记录...
+                  </div>
+                ) : jobs.length === 0 ? (
                   <div className="empty-box shojo-empty-chibi">
                     <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="empty-chibi-img" />
                     <div className="muted">当前分区暂无异步任务记录。</div>
                   </div>
                 ) : (
-                  jobs.map((job) => (
-                    <button
-                      key={job.job_id}
-                      type="button"
-                      className="list-tile clickable"
-                      onClick={() => onNotify('ok', `已载入任务 ${job.job_id.slice(0, 8)} 详情`, job)}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <strong style={{ color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>
-                          {job.job_type === 'episode' ? '记忆便签入图' : '星云聚类构建'}{' '}
-                          <span className="mono muted" style={{ fontSize: 11.5 }}>
-                            #{job.job_id.slice(0, 8)}
-                          </span>
-                        </strong>
-                        <span
-                          className={`chip ${
-                            job.status === 'completed'
-                              ? 'mint'
-                              : job.status === 'failed'
-                                ? 'rose'
-                                : 'amber'
-                          }`}
-                        >
-                          {JOB_STATUS_TEXT[job.status]}
-                        </span>
+                  jobs.map((job) => {
+                    const canRetry =
+                      job.status === 'failed' &&
+                      job.job_type === 'episode' &&
+                      (job.can_retry === true ||
+                        (typeof job.payload?.content === 'string' &&
+                          job.payload.content.trim().length > 0));
+                    return (
+                      <div key={job.job_id} className="list-tile" style={{ gap: 6 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="job-title-btn"
+                            onClick={() => onNotify('ok', `已载入任务 ${job.job_id.slice(0, 8)} 详情`, job)}
+                          >
+                            <strong style={{ color: 'var(--text-strong)', minWidth: 0, overflowWrap: 'anywhere' }}>
+                              {job.job_type === 'episode'
+                                ? String(job.payload?.name || '记忆便签入图')
+                                : '星云聚类构建'}{' '}
+                              <span className="mono muted" style={{ fontSize: 11.5 }}>
+                                #{job.job_id.slice(0, 8)}
+                              </span>
+                            </strong>
+                          </button>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                            {canRetry && (
+                              <button
+                                type="button"
+                                className="btn-candy-sky btn-sm"
+                                disabled={retryingJobId === job.job_id}
+                                onClick={() => void handleRetryJob(job.job_id)}
+                              >
+                                <RotateCcw size={12} />{' '}
+                                {retryingJobId === job.job_id ? '重入队中...' : '一键重试'}
+                              </button>
+                            )}
+                            <span
+                              className={`chip ${
+                                job.status === 'completed'
+                                  ? 'mint'
+                                  : job.status === 'failed'
+                                    ? 'rose'
+                                    : 'amber'
+                              }`}
+                            >
+                              {JOB_STATUS_TEXT[job.status]}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mono muted" style={{ fontSize: 11 }}>
+                          {job.group_id} · {job.created_at.slice(0, 19).replace('T', ' ')}
+                        </div>
+                        {job.error_message && <div className="feedback-box error">{job.error_message}</div>}
                       </div>
-                      <div className="mono muted" style={{ fontSize: 11 }}>
-                        {job.group_id} · {job.created_at.slice(0, 19).replace('T', ' ')}
-                      </div>
-                      {job.error_message && <div className="feedback-box error">{job.error_message}</div>}
-                    </button>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1277,7 +1725,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLockConsole,
   onNotify,
 }) => {
-  const [section, setSection] = useState<'db' | 'llm' | 'passcode' | 'mcp' | 'ontology'>('db');
+  const [section, setSection] = useState<'db' | 'llm' | 'passcode' | 'mcp' | 'backup' | 'ontology'>('db');
   const [busy, setBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<
     | null
@@ -1292,6 +1740,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     | 'save-passcode'
     | 'clear-passcode'
     | 'clear-group'
+    | 'export-backup'
+    | 'import-backup'
   >(null);
   const [confirmClearDb, setConfirmClearDb] = useState(false);
   const [confirmClearToken, setConfirmClearToken] = useState(false);
@@ -1357,11 +1807,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [authToken, setAuthToken] = useState(loadStoredToken());
   const [ontologyText, setOntologyText] = useState('');
 
+  // Scoped API tokens & destructive MCP soft-lock state
+  const [scopedLabel, setScopedLabel] = useState('');
+  const [scopedRole, setScopedRole] = useState<'readonly' | 'readwrite'>('readonly');
+  const [scopedGroupsCsv, setScopedGroupsCsv] = useState('');
+  const [scopedBlockDestructive, setScopedBlockDestructive] = useState(true);
+  const [createdScopedToken, setCreatedScopedToken] = useState<CreatedScopedTokenDTO | null>(null);
+  const [confirmRevokeTokenId, setConfirmRevokeTokenId] = useState<string | null>(null);
+
+  // Portable JSON backup export/restore state
+  const [exportScope, setExportScope] = useState<'active' | 'all'>('all');
+  const [backupFileName, setBackupFileName] = useState('');
+  const [backupParsed, setBackupParsed] = useState<Record<string, unknown> | null>(null);
+  const [backupPreview, setBackupPreview] = useState<{
+    format: string;
+    exportedAt: string;
+    groups: string[];
+    counts: Record<string, number>;
+  } | null>(null);
+  const [backupImportMode, setBackupImportMode] = useState<'merge' | 'replace_groups'>('merge');
+  const [confirmImportBackup, setConfirmImportBackup] = useState(false);
+  const [backupDragging, setBackupDragging] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{ kind: 'loading' | 'ok' | 'error'; lines: string[] } | null>(null);
+  const settingsExtraId = useId();
+
   useEffect(() => {
     setConfirmClearGroup(false);
     setConfirmClearDb(false);
     setConfirmClearToken(false);
     setConfirmDisablePasscode(false);
+    setCreatedScopedToken(null);
+    setConfirmRevokeTokenId(null);
+    setConfirmImportBackup(false);
   }, [activeGroup, section]);
 
   const applyRuntimeConfig = (cfg: RuntimeConfigDTO) => {
@@ -1688,7 +2165,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       : 'https://your-worker.workers.dev/mcp';
 
   const navMenus: Array<{
-    id: 'db' | 'llm' | 'passcode' | 'mcp' | 'ontology';
+    id: 'db' | 'llm' | 'passcode' | 'mcp' | 'backup' | 'ontology';
     label: string;
     sub: string;
     badge?: string;
@@ -1718,8 +2195,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     {
       id: 'mcp',
       label: 'MCP 26 工具接入',
-      sub: '地址与 API 令牌',
+      sub: '令牌、软锁与子权限',
+      badge: runtimeCfg?.mcp_block_destructive ? '护锁' : undefined,
       icon: PlugZap,
+    },
+    {
+      id: 'backup',
+      label: '数据备份与恢复',
+      sub: '无密钥 JSON 迁移',
+      icon: Download,
     },
     {
       id: 'ontology',
@@ -1728,6 +2212,123 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       icon: FileCode2,
     },
   ];
+
+  const handleLoadBackupFile = async (file: File) => {
+    setBackupFeedback(null);
+    setConfirmImportBackup(false);
+    try {
+      const text = await file.text();
+      const rawParsed: unknown = JSON.parse(text);
+      if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+        throw new Error('备份文件根节点必须为 JSON 对象');
+      }
+      const parsed = rawParsed as Record<string, unknown>;
+      if (parsed.format !== 'graphiti-workers-backup/v1') {
+        throw new Error('文件缺少有效的 graphiti-workers-backup/v1 格式头');
+      }
+      const graph = (parsed.graph ?? {}) as Record<string, unknown[]>;
+      const learning = (parsed.learning ?? {}) as Record<string, unknown[]>;
+      const groups = Array.isArray(parsed.group_ids)
+        ? parsed.group_ids.map((g) => String(g))
+        : [];
+      setBackupFileName(file.name);
+      setBackupParsed(parsed);
+      setBackupPreview({
+        format: String(parsed.format),
+        exportedAt: String(parsed.exported_at ?? ''),
+        groups,
+        counts: {
+          剧集便签: Array.isArray(graph.episodes) ? graph.episodes.length : 0,
+          实体节点: Array.isArray(graph.entities) ? graph.entities.length : 0,
+          事实边: Array.isArray(graph.edges) ? graph.edges.length : 0,
+          社区聚类: Array.isArray(graph.communities) ? graph.communities.length : 0,
+          云端技能: Array.isArray(learning.skills) ? learning.skills.length : 0,
+          避坑记录: Array.isArray(learning.pitfalls) ? learning.pitfalls.length : 0,
+          架构蓝图: Array.isArray(learning.blueprints) ? learning.blueprints.length : 0,
+          画像与会话:
+            (Array.isArray(learning.user_profiles) ? learning.user_profiles.length : 0) +
+            (Array.isArray(learning.session_digests) ? learning.session_digests.length : 0),
+        },
+      });
+      onNotify('ok', `已载入备份文件「${file.name}」，请确认恢复模式后执行导入`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupFileName('');
+      setBackupParsed(null);
+      setBackupPreview(null);
+      setBackupFeedback({ kind: 'error', lines: [`✘ 解析备份失败：${msg}`] });
+      onNotify('error', `解析备份失败：${msg}`);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setBusy(true);
+    setPendingAction('export-backup');
+    setBackupFeedback({ kind: 'loading', lines: ['正在打包可移植 JSON 快照（不含凭据与向量）...'] });
+    try {
+      const targetGroup = exportScope === 'active' ? activeGroup : '__all__';
+      const data = await api.exportBackup(targetGroup);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `graphiti-backup-${exportScope === 'active' ? activeGroup : 'all'}-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const truncated = Boolean((data as { truncated?: boolean }).truncated);
+      setBackupFeedback({
+        kind: 'ok',
+        lines: [
+          `✔ 已导出 JSON 备份文件（范围：${exportScope === 'active' ? activeGroup : '全部分区'}，零凭据/零密钥）`,
+          ...(truncated
+            ? ['⚠ 提示：当前数据量已触达单次导出上限（truncated=true），建议按单个分区分别导出以确保完整。']
+            : []),
+        ],
+      });
+      onNotify('ok', truncated ? 'JSON 备份已导出（提示：部分表触发上限，建议按分区导出）' : 'JSON 备份快照已导出下载');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupFeedback({ kind: 'error', lines: [`✘ 导出失败：${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      setBusy(false);
+      setPendingAction(null);
+    }
+  };
+
+  const handleImportBackup = async () => {
+    if (!backupParsed) return;
+    setBusy(true);
+    setPendingAction('import-backup');
+    setBackupFeedback({ kind: 'loading', lines: ['正在按选定模式恢复备份数据，请稍候...'] });
+    try {
+      const res = await api.importBackup(backupParsed, backupImportMode);
+      setConfirmImportBackup(false);
+      setBackupParsed(null);
+      setBackupPreview(null);
+      setBackupFileName('');
+      setBackupFeedback({
+        kind: 'ok',
+        lines: [
+          `✔ ${res.message}`,
+          `涉及分区：${res.summary.affected_groups.join(', ') || '无'}`,
+          '提示：备份刻意省略向量二进制以保证轻便；若需立即使用语义检索，请前往「大模型与 Workers AI」点击「重建不一致向量」。',
+        ],
+      });
+      onNotify('ok', res.message, res.summary);
+      await onMutated();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupFeedback({ kind: 'error', lines: [`✘ 恢复失败：${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      setBusy(false);
+      setPendingAction(null);
+    }
+  };
 
   return (
     <div className="schale-scroll">
@@ -1757,6 +2358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   key={id}
                   type="button"
+                  aria-current={section === id ? 'page' : undefined}
                   className={`settings-menu-item ${section === id ? 'active' : ''}`}
                   onClick={() => setSection(id)}
                 >
@@ -2552,7 +3154,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onClick={() => {
                         void navigator.clipboard
                           .writeText(mcpUrl)
-                          .then(() => onNotify('ok', '已复制 MCP 接入地址'));
+                          .then(() => onNotify('ok', '已复制 MCP 接入地址'))
+                          .catch(() => onNotify('error', '浏览器拒绝写入剪贴板，请手动复制输入框内容'));
                       }}
                     >
                       <Copy size={14} /> 复制
@@ -2683,6 +3286,472 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       保存
                     </button>
                   </div>
+                </div>
+
+                {/* Destructive MCP Soft-Lock */}
+                <div className="list-tile" style={{ gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <strong style={{ color: 'var(--text-strong)', fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <ShieldAlert size={14} style={{ color: 'var(--rose)' }} /> MCP 破坏性工具软锁（防 AI 误删）
+                      </strong>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                        开启后，/mcp 端拒绝执行 clear_graph、delete_episode、delete_entity_edge、delete_learning_record；Web 控制台管理员不受影响。
+                      </div>
+                    </div>
+                    <label className="check-row" htmlFor={`${settingsExtraId}-mcp-soft-lock`}>
+                      <input
+                        id={`${settingsExtraId}-mcp-soft-lock`}
+                        name="mcp_block_destructive"
+                        type="checkbox"
+                        disabled={busy || !runtimeCfg}
+                        checked={Boolean(runtimeCfg?.mcp_block_destructive)}
+                        onChange={async (e) => {
+                          const nextVal = e.target.checked;
+                          setBusy(true);
+                          try {
+                            const res = await api.saveConfig({ mcp_block_destructive: nextVal });
+                            applyRuntimeConfig(res.config);
+                            onNotify(
+                              'ok',
+                              nextVal ? '已开启 MCP 破坏性工具软锁' : '已关闭 MCP 破坏性工具软锁',
+                              res,
+                            );
+                            await onMutated();
+                          } catch (err) {
+                            onNotify('error', err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      />
+                      <strong>{runtimeCfg?.mcp_block_destructive ? '已启用保护' : '未启用'}</strong>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Scoped / Read-Only API Tokens */}
+                <div className="list-tile" style={{ gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div>
+                      <strong style={{ color: 'var(--text-strong)', fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <KeyRound size={14} style={{ color: 'var(--azure)' }} /> 作用域与只读 API 子令牌（最多 20 个）
+                      </strong>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                        为不同项目或外部只读 Agent 签发独立令牌，严格限定可读写分区与写/删权限；明文仅在创建时显示一次。
+                      </div>
+                    </div>
+                    <span className="chip sky">
+                      {runtimeCfg?.scoped_api_tokens?.length ?? 0} / 20
+                    </span>
+                  </div>
+
+                  {createdScopedToken && (
+                    <div className="one-time-token-box" role="status" aria-live="polite">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
+                          ✦ 新子令牌「{createdScopedToken.label}」明文（关闭后将不再显示）
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          onClick={() => setCreatedScopedToken(null)}
+                        >
+                          已保存并关闭
+                        </button>
+                      </div>
+                      <div className="input-row">
+                        <input
+                          className="input mono"
+                          readOnly
+                          aria-label="新创建的一次性子令牌明文"
+                          value={createdScopedToken.token}
+                        />
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm"
+                          onClick={() => {
+                            void navigator.clipboard
+                              .writeText(createdScopedToken.token)
+                              .then(() => onNotify('ok', '已复制一次性子令牌明文'))
+                              .catch(() => onNotify('error', '浏览器拒绝写入剪贴板，请手动选中上方明文复制'));
+                          }}
+                        >
+                          <Copy size={12} /> 复制明文
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <form
+                    className="grid-2"
+                    style={{ alignItems: 'end' }}
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!scopedLabel.trim()) return;
+                      setBusy(true);
+                      try {
+                        const allowed = scopedGroupsCsv
+                          .split(/[,，\n]/)
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        const res = await api.saveConfig({
+                          add_scoped_token: {
+                            label: scopedLabel.trim(),
+                            role: scopedRole,
+                            allowed_groups: allowed,
+                            block_destructive: scopedRole === 'readonly' ? true : scopedBlockDestructive,
+                          },
+                        });
+                        applyRuntimeConfig(res.config);
+                        if (res.created_scoped_token) {
+                          setCreatedScopedToken(res.created_scoped_token);
+                        }
+                        setScopedLabel('');
+                        setScopedGroupsCsv('');
+                        onNotify('ok', res.message);
+                        await onMutated();
+                      } catch (err) {
+                        onNotify('error', err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-tok-label`}>令牌用途备注 *</label>
+                      <input
+                        id={`${settingsExtraId}-tok-label`}
+                        name="scoped_token_label"
+                        className="input"
+                        value={scopedLabel}
+                        onChange={(e) => setScopedLabel(e.target.value)}
+                        placeholder="如：CI 只读巡检 / 日常聊天专用"
+                        required
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-tok-role`}>权限角色</label>
+                      <select
+                        id={`${settingsExtraId}-tok-role`}
+                        name="scoped_token_role"
+                        className="select"
+                        value={scopedRole}
+                        onChange={(e) => setScopedRole(e.target.value as 'readonly' | 'readwrite')}
+                      >
+                        <option value="readonly">只读（readonly · 仅检索与召回）</option>
+                        <option value="readwrite">读写（readwrite · 允许记忆写入）</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-tok-groups`}>允许分区（逗号分隔，留空为不限）</label>
+                      <input
+                        id={`${settingsExtraId}-tok-groups`}
+                        name="scoped_token_groups"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="input mono"
+                        value={scopedGroupsCsv}
+                        onChange={(e) => setScopedGroupsCsv(e.target.value)}
+                        placeholder="main, my-app"
+                      />
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {scopedRole === 'readwrite' ? (
+                        <label className="check-row" htmlFor={`${settingsExtraId}-tok-nodel`}>
+                          <input
+                            id={`${settingsExtraId}-tok-nodel`}
+                            type="checkbox"
+                            checked={scopedBlockDestructive}
+                            onChange={(e) => setScopedBlockDestructive(e.target.checked)}
+                          />
+                          禁止破坏性删除
+                        </label>
+                      ) : (
+                        <span className="muted" style={{ fontSize: 11.5 }}>只读令牌自动禁止全部写入与删除</span>
+                      )}
+                      <button type="submit" className="btn-primary btn-sm" disabled={busy || !scopedLabel.trim()}>
+                        <KeyRound size={12} /> 签发子令牌
+                      </button>
+                    </div>
+                  </form>
+
+                  {(runtimeCfg?.scoped_api_tokens?.length ?? 0) === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      尚未签发任何作用域或只读子令牌；可按需在上方为外部 Agent 或特定项目签发受限令牌。
+                    </div>
+                  ) : (
+                    <div className="token-table-wrap">
+                      <table className="token-table">
+                        <thead>
+                          <tr>
+                            <th>备注</th>
+                            <th>尾号</th>
+                            <th>权限</th>
+                            <th>限定分区</th>
+                            <th>操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {runtimeCfg!.scoped_api_tokens!.map((tok) => (
+                            <tr key={tok.id}>
+                              <td><strong>{tok.label}</strong></td>
+                              <td className="mono">{tok.token_hint ?? '••••'}</td>
+                              <td>
+                                <span className={`chip ${tok.role === 'readonly' ? 'sky' : 'violet'}`}>
+                                  {tok.role === 'readonly' ? '只读' : '读写'}
+                                </span>{' '}
+                                {tok.block_destructive && <span className="chip mint">禁删</span>}
+                              </td>
+                              <td className="mono" style={{ fontSize: 11.5 }}>
+                                {tok.allowed_groups.length > 0 ? tok.allowed_groups.join(', ') : '全部分区'}
+                              </td>
+                              <td>
+                                {confirmRevokeTokenId !== tok.id ? (
+                                  <button
+                                    type="button"
+                                    className="btn-danger btn-sm"
+                                    disabled={busy}
+                                    onClick={() => setConfirmRevokeTokenId(tok.id)}
+                                  >
+                                    吊销
+                                  </button>
+                                ) : (
+                                  <div style={{ display: 'flex', gap: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="btn-danger btn-sm"
+                                      disabled={busy}
+                                      onClick={async () => {
+                                        setBusy(true);
+                                        try {
+                                          const res = await api.saveConfig({ revoke_scoped_token_id: tok.id });
+                                          applyRuntimeConfig(res.config);
+                                          setConfirmRevokeTokenId(null);
+                                          onNotify('ok', `已吊销子令牌「${tok.label}」`);
+                                          await onMutated();
+                                        } catch (err) {
+                                          onNotify('error', err instanceof Error ? err.message : String(err));
+                                        } finally {
+                                          setBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      确认
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm"
+                                      onClick={() => setConfirmRevokeTokenId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {section === 'backup' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div className="moe-subcard">
+                  <div className="moe-subcard-head">
+                    <div>
+                      <div className="card-title">导出可移植 JSON 备份（零凭据）</div>
+                      <div className="card-sub">
+                        完整包含图谱实体、双时态事实边、剧集、社区、故事线、本体与全部学习闭环资产；自动剔除密码、API Key 与体积庞大的向量二进制。
+                      </div>
+                    </div>
+                    <span className="chip mint">BACKUP v1</span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="导出备份范围"
+                    style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}
+                  >
+                    <label className="check-row" htmlFor={`${settingsExtraId}-exp-all`}>
+                      <input
+                        id={`${settingsExtraId}-exp-all`}
+                        type="radio"
+                        name="export_scope"
+                        checked={exportScope === 'all'}
+                        onChange={() => setExportScope('all')}
+                      />
+                      全部分区（全量快照）
+                    </label>
+                    <label className="check-row" htmlFor={`${settingsExtraId}-exp-active`}>
+                      <input
+                        id={`${settingsExtraId}-exp-active`}
+                        type="radio"
+                        name="export_scope"
+                        checked={exportScope === 'active'}
+                        onChange={() => setExportScope('active')}
+                      />
+                      仅当前分区（{activeGroup}）
+                    </label>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ marginLeft: 'auto' }}
+                      disabled={busy}
+                      onClick={() => void handleExportBackup()}
+                    >
+                      <Download size={14} />{' '}
+                      {pendingAction === 'export-backup' ? '导出打包中...' : '下载 JSON 备份'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="moe-subcard">
+                  <div className="moe-subcard-head">
+                    <div>
+                      <div className="card-title">从 JSON 备份恢复 / 迁移</div>
+                      <div className="card-sub">
+                        上传由本系统导出的备份文件，核对预览条目数后选择「增量合并」或「按分区覆盖重建（图谱+学习资产）」恢复。
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`dropzone-box ${backupDragging ? 'dragging' : ''}`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setBackupDragging(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setBackupDragging(false);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setBackupDragging(false);
+                      const file = e.dataTransfer.files?.[0];
+                      if (file) void handleLoadBackupFile(file);
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <span className="muted" style={{ fontSize: 12.5 }}>
+                        {backupFileName ? `已载入：${backupFileName}` : '将 .json 备份文件拖入此处，或点击右侧按钮选择'}
+                      </span>
+                      <label htmlFor={`${settingsExtraId}-backup-file`} className="btn-ghost btn-sm" style={{ cursor: 'pointer' }}>
+                        <Upload size={13} /> 选择 JSON 文件
+                        <input
+                          id={`${settingsExtraId}-backup-file`}
+                          name="backup_json_file"
+                          type="file"
+                          accept=".json,application/json"
+                          className="visually-hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) void handleLoadBackupFile(file);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {backupPreview && (
+                    <div className="list-tile" style={{ gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <strong style={{ color: 'var(--text-strong)', fontSize: 13 }}>
+                          备份快照预览（导出时间：{backupPreview.exportedAt.slice(0, 19).replace('T', ' ')}）
+                        </strong>
+                        <span className="chip sky">涉及分区：{backupPreview.groups.join(', ') || '无'}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {Object.entries(backupPreview.counts).map(([k, v]) => (
+                          <span key={k} className="chip">
+                            {k}: <strong className="mono">{v}</strong>
+                          </span>
+                        ))}
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label="备份导入模式"
+                        style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}
+                      >
+                        <label className="check-row" htmlFor={`${settingsExtraId}-imp-merge`}>
+                          <input
+                            id={`${settingsExtraId}-imp-merge`}
+                            type="radio"
+                            name="backup_import_mode"
+                            checked={backupImportMode === 'merge'}
+                            onChange={() => {
+                              setBackupImportMode('merge');
+                              setConfirmImportBackup(false);
+                            }}
+                          />
+                          增量合并（merge · 推荐，保留现有无关记录）
+                        </label>
+                        <label className="check-row" htmlFor={`${settingsExtraId}-imp-replace`}>
+                          <input
+                            id={`${settingsExtraId}-imp-replace`}
+                            type="radio"
+                            name="backup_import_mode"
+                            checked={backupImportMode === 'replace_groups'}
+                            onChange={() => {
+                              setBackupImportMode('replace_groups');
+                              setConfirmImportBackup(false);
+                            }}
+                          />
+                          按分区覆盖重建（replace_groups · 先清对应分区图谱、本体与学习资产后导入）
+                        </label>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                        {!confirmImportBackup ? (
+                          <button
+                            type="button"
+                            className={backupImportMode === 'replace_groups' ? 'btn-danger' : 'btn-primary'}
+                            disabled={busy}
+                            onClick={() => setConfirmImportBackup(true)}
+                          >
+                            <Upload size={14} /> 开始导入恢复
+                          </button>
+                        ) : (
+                          <div className="passcode-confirm-bar">
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              {backupImportMode === 'replace_groups'
+                                ? '将先清空所涉分区的图谱、本体与学习资产再导入，确认执行？'
+                                : '确认执行增量合并导入？'}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-danger btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleImportBackup()}
+                            >
+                              {pendingAction === 'import-backup' ? '恢复中...' : '确认执行'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setConfirmImportBackup(false)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {backupFeedback && (
+                    <div className={`feedback-box ${backupFeedback.kind}`} role="status" aria-live="polite">
+                      {backupFeedback.lines.map((l, i) => (
+                        <div key={i}>{l}</div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

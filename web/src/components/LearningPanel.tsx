@@ -1,13 +1,16 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
   Compass,
   Copy,
+  FileUp,
+  HeartPulse,
   History,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -18,13 +21,26 @@ import {
   api,
   type DesignBlueprintDTO,
   type LearningOverviewDTO,
+  type MemoryHealthReportDTO,
   type PitfallDTO,
   type SessionDigestDTO,
   type SkillDTO,
   type UserProfileTraitDTO,
 } from '../api';
+import { computeLineDiff, parseSkillMarkdown } from '../utils/markdown';
 
-type ArmoryTab = 'skills' | 'pitfalls' | 'blueprints' | 'profile' | 'sessions';
+const ARMORY_TABS: readonly ArmoryTab[] = [
+  'skills',
+  'pitfalls',
+  'blueprints',
+  'profile',
+  'sessions',
+  'health',
+];
+const MAX_SKILL_MD_BYTES = 2 * 1024 * 1024;
+
+type ArmoryTab = 'skills' | 'pitfalls' | 'blueprints' | 'profile' | 'sessions' | 'health';
+const SKILL_PAGE_SIZE = 24;
 type ModalKind =
   | null
   | 'skill-edit'
@@ -245,10 +261,47 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
   const [domainFilter, setDomainFilter] = useState<string>('all');
   const [recallQuery, setRecallQuery] = useState('');
   const [recallBusy, setRecallBusy] = useState(false);
+  const [sessionSearchBusy, setSessionSearchBusy] = useState(false);
   const [recallResult, setRecallResult] = useState<RecallResultState | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [overview, setOverview] = useState<LearningOverviewDTO | null>(null);
+  const [skillPage, setSkillPage] = useState(1);
+  const [expandAllSkills, setExpandAllSkills] = useState(false);
+  const [loadingMoreSkills, setLoadingMoreSkills] = useState(false);
+
+  // Skill read modal: version diff & non-destructive rollback
+  const [diffVersion, setDiffVersion] = useState<number | null>(null);
+  const [confirmRollbackVer, setConfirmRollbackVer] = useState<number | null>(null);
+  const [skillDetailLoading, setSkillDetailLoading] = useState(false);
+
+  // Skill edit modal: SKILL.md parser / drag-drop prefill
+  const [showMdImporter, setShowMdImporter] = useState(false);
+  const [mdImportDraft, setMdImportDraft] = useState('');
+  const [mdDragging, setMdDragging] = useState(false);
+
+  // Health Audit tab state
+  const [healthStaleDays, setHealthStaleDays] = useState(90);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [healthReport, setHealthReport] = useState<MemoryHealthReportDTO | null>(null);
+  const [selectedOrphans, setSelectedOrphans] = useState<Set<string>>(new Set());
+  const [selectedInvalidEdges, setSelectedInvalidEdges] = useState<Set<string>>(new Set());
+  const [selectedDeprecateSkills, setSelectedDeprecateSkills] = useState<Set<string>>(new Set());
+  const [confirmCleanupAction, setConfirmCleanupAction] = useState<
+    null | 'delete_orphan_nodes' | 'delete_invalidated_edges' | 'deprecate_skills'
+  >(null);
+
+  // Monotonic request sequence refs preventing stale cross-group / cross-skill race overwrites
+  const overviewReqRef = useRef(0);
+  const healthReqRef = useRef(0);
+  const skillDetailReqRef = useRef(0);
+  const extractReqRef = useRef(0);
+  const sessionSearchReqRef = useRef(0);
+  const tabButtonRefs = useRef<Partial<Record<ArmoryTab, HTMLButtonElement | null>>>({});
+  const activeModalPanelRef = useRef<HTMLElement | null>(null);
+  const modalReturnFocusRef = useRef<HTMLElement | null>(null);
+  const prevModalRef = useRef<typeof modal>(null);
 
   // Pitfall modal form
   const [pfGroup, setPfGroup] = useState(activeGroup);
@@ -303,23 +356,296 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
   const [sessDecisions, setSessDecisions] = useState('');
 
   const loadOverview = async () => {
+    const reqId = ++overviewReqRef.current;
     setLoading(true);
     try {
-      const data = await api.getLearningOverview(selectedGroup);
+      const data = await api.getLearningOverview(selectedGroup, {
+        skills_limit: 200,
+        skills_offset: 0,
+      });
+      if (reqId !== overviewReqRef.current) return;
       setOverview(data);
       onOverviewLoaded?.(data);
     } catch (err) {
+      if (reqId !== overviewReqRef.current) return;
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (reqId === overviewReqRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const loadMoreServerSkills = async () => {
+    if (!overview) return;
+    const currentOffset = overview.skills.length;
+    const total = overview.skills_total ?? currentOffset;
+    if (currentOffset >= total) return;
+    const reqId = overviewReqRef.current;
+    setLoadingMoreSkills(true);
+    try {
+      const nextChunk = await api.getLearningOverview(selectedGroup, {
+        skills_limit: 200,
+        skills_offset: currentOffset,
+      });
+      if (reqId !== overviewReqRef.current) return;
+      setOverview((prev) => {
+        if (!prev) return nextChunk;
+        const seen = new Set(prev.skills.map((s) => s.uuid));
+        const merged = [...prev.skills];
+        for (const sk of nextChunk.skills) {
+          if (!seen.has(sk.uuid)) {
+            seen.add(sk.uuid);
+            merged.push(sk);
+          }
+        }
+        return {
+          ...prev,
+          skills_total: nextChunk.skills_total ?? prev.skills_total,
+          skills: merged,
+        };
+      });
+    } catch (err) {
+      if (reqId !== overviewReqRef.current) return;
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === overviewReqRef.current) {
+        setLoadingMoreSkills(false);
+      }
+    }
+  };
+
+  const loadHealthAudit = async (daysOverride?: number) => {
+    const reqId = ++healthReqRef.current;
+    setHealthLoading(true);
+    setHealthError(null);
+    setConfirmCleanupAction(null);
+    setSelectedOrphans(new Set());
+    setSelectedInvalidEdges(new Set());
+    setSelectedDeprecateSkills(new Set());
+    try {
+      const report = await api.getHealthAudit(selectedGroup, daysOverride ?? healthStaleDays);
+      if (reqId !== healthReqRef.current) return;
+      setHealthReport(report);
+    } catch (err) {
+      if (reqId !== healthReqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setHealthError(msg);
+      onNotify('error', msg);
+    } finally {
+      if (reqId === healthReqRef.current) {
+        setHealthLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    healthReqRef.current++;
+    skillDetailReqRef.current++;
+    extractReqRef.current++;
+    sessionSearchReqRef.current++;
     void loadOverview();
+    setLoadingMoreSkills(false);
+    setHealthLoading(false);
+    setSkillDetailLoading(false);
+    setRecallBusy(false);
+    setSessionSearchBusy(false);
     setSessionSearchResults(null);
     setRecallResult(null);
+    setSkillPage(1);
+    setExpandAllSkills(false);
+    setHealthReport(null);
+    setHealthError(null);
+    setSelectedOrphans(new Set());
+    setSelectedInvalidEdges(new Set());
+    setSelectedDeprecateSkills(new Set());
+    setConfirmCleanupAction(null);
+    setModal(null);
+    setReadingSkill(null);
+    setReadingBlueprint(null);
+    setDiffVersion(null);
+    setConfirmRollbackVer(null);
   }, [selectedGroup]);
+
+  useEffect(() => {
+    setSkillPage(1);
+  }, [domainFilter]);
+
+  useEffect(() => {
+    setConfirmCleanupAction(null);
+    if (tab === 'health') {
+      void loadHealthAudit();
+    }
+  }, [tab, selectedGroup]);
+
+  // Move focus into opened dialog and restore focus to trigger button on close
+  useEffect(() => {
+    const prev = prevModalRef.current;
+    prevModalRef.current = modal;
+    if (modal && !prev) {
+      modalReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    if (modal) {
+      const raf = window.requestAnimationFrame(() => {
+        const panel = activeModalPanelRef.current;
+        if (!panel) return;
+        const firstFocusable = panel.querySelector<HTMLElement>(
+          'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (firstFocusable ?? panel).focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    if (!modal && prev) {
+      const trigger = modalReturnFocusRef.current;
+      modalReturnFocusRef.current = null;
+      if (trigger && trigger.isConnected) {
+        trigger.focus();
+      }
+    }
+    return undefined;
+  }, [modal]);
+
+  // Escape key closes active modal safely & Tab/Shift+Tab traps keyboard focus inside dialog
+  useEffect(() => {
+    if (!modal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        setModal(null);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const panel = activeModalPanelRef.current;
+        if (!panel) return;
+        const focusables = Array.from(
+          panel.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          panel.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !panel.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !panel.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modal, busy]);
+
+  const handleTabListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = ARMORY_TABS.indexOf(tab);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ARMORY_TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + ARMORY_TABS.length) % ARMORY_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = ARMORY_TABS.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextTab = ARMORY_TABS[nextIdx]!;
+      setTab(nextTab);
+      tabButtonRefs.current[nextTab]?.focus();
+    }
+  };
+
+  const openReadSkillModal = async (skill: SkillDTO) => {
+    const reqId = ++skillDetailReqRef.current;
+    setReadingSkill(skill);
+    setDiffVersion(null);
+    setConfirmRollbackVer(null);
+    setModal('skill-read');
+    if (!skill.history || skill.content === undefined) {
+      setSkillDetailLoading(true);
+      try {
+        const res = await api.getSkillDetail(skill.uuid);
+        if (reqId !== skillDetailReqRef.current) return;
+        setReadingSkill(res.skill);
+      } catch (err) {
+        if (reqId !== skillDetailReqRef.current) return;
+        onNotify('error', `拉取完整历史版本失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        if (reqId === skillDetailReqRef.current) {
+          setSkillDetailLoading(false);
+        }
+      }
+    }
+  };
+
+  const handleRollbackSkill = async (skill: SkillDTO, targetVersion: number) => {
+    setBusy(true);
+    try {
+      const res = await api.rollbackSkill(skill.uuid, targetVersion);
+      setReadingSkill(res.skill);
+      setDiffVersion(null);
+      setConfirmRollbackVer(null);
+      onNotify('ok', res.message, res);
+      await loadOverview();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyParsedSkillMarkdown = (raw: string, filename?: string) => {
+    if (!raw.trim()) return;
+    const parsed = parseSkillMarkdown(raw, filename);
+    setSkillSlug(parsed.slug);
+    setSkillName(parsed.name);
+    setSkillDesc(parsed.description);
+    setSkillTriggers(parsed.triggers.join(', '));
+    setSkillTags(parsed.tags.join(', '));
+    setSkillContent(parsed.content);
+    setShowMdImporter(false);
+    setMdImportDraft('');
+    const warnSuffix = parsed.warnings.length > 0 ? `（提示：${parsed.warnings.join('；')}）` : '';
+    onNotify('ok', `已解析 SKILL.md 并填充表单（slug: ${parsed.slug}）${warnSuffix}`);
+  };
+
+  const handleSkillMarkdownFile = async (file: File) => {
+    if (file.size > MAX_SKILL_MD_BYTES) {
+      onNotify('error', `文件过大（${Math.round(file.size / 1024)} KB），SKILL.md 导入限制 2 MB 以内`);
+      return;
+    }
+    try {
+      const txt = await file.text();
+      applyParsedSkillMarkdown(txt, file.name);
+    } catch (err) {
+      onNotify('error', `读取 SKILL.md 文件失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleHealthCleanup = async (
+    action: 'delete_orphan_nodes' | 'delete_invalidated_edges' | 'deprecate_skills',
+    uuids: string[],
+  ) => {
+    if (uuids.length === 0) return;
+    setBusy(true);
+    try {
+      const res = await api.cleanupHealthAudit(action, uuids);
+      setConfirmCleanupAction(null);
+      onNotify('ok', res.message, res);
+      await Promise.all([loadHealthAudit(), loadOverview()]);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const activeDomainTag = useMemo(
     () => KNOWLEDGE_DOMAINS.find((d) => d.key === domainFilter)?.tag ?? '',
@@ -337,6 +663,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
   const handleExtractRecall = async (e?: React.FormEvent, overrideQuery?: string) => {
     if (e) e.preventDefault();
+    const reqId = ++extractReqRef.current;
     const q = (overrideQuery ?? recallQuery).trim();
     const domainObj = KNOWLEDGE_DOMAINS.find((d) => d.key === domainFilter);
     const effectiveQuery = q || (domainObj ? domainObj.label : '');
@@ -348,6 +675,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
         ...(activeDomainTag ? { tags: [activeDomainTag] } : {}),
         limit: 12,
       });
+      if (reqId !== extractReqRef.current) return;
       setRecallResult({
         query: effectiveQuery || '全部核心资料',
         warnings: res.warnings,
@@ -362,9 +690,12 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
         res,
       );
     } catch (err) {
+      if (reqId !== extractReqRef.current) return;
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setRecallBusy(false);
+      if (reqId === extractReqRef.current) {
+        setRecallBusy(false);
+      }
     }
   };
 
@@ -407,6 +738,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
     setSkillTriggers('');
     setSkillContent('');
     setSkillChangelog('');
+    setShowMdImporter(false);
+    setMdImportDraft('');
     setModal('skill-edit');
   };
 
@@ -419,6 +752,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
     setSkillTriggers(skill.triggers.join(', '));
     setSkillContent(skill.content ?? '');
     setSkillChangelog('');
+    setShowMdImporter(false);
+    setMdImportDraft('');
     setModal('skill-edit');
   };
 
@@ -526,15 +861,20 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
   const handleSearchSessions = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
+    const reqId = ++sessionSearchReqRef.current;
+    setSessionSearchBusy(true);
     try {
       const res = await api.searchSessions(sessionQuery.trim(), selectedGroup);
+      if (reqId !== sessionSearchReqRef.current) return;
       setSessionSearchResults(res.sessions);
       onNotify('ok', `命中 ${res.sessions.length} 篇历史会话摘要`, res);
     } catch (err) {
+      if (reqId !== sessionSearchReqRef.current) return;
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (reqId === sessionSearchReqRef.current) {
+        setSessionSearchBusy(false);
+      }
     }
   };
 
@@ -743,6 +1083,42 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
       matchesKnowledgeDomain(domainFilter, s.tags, `${s.name} ${s.description} ${s.triggers.join(' ')}`),
     );
   }, [overview?.skills, domainFilter]);
+
+  const totalSkillPages = Math.max(1, Math.ceil(filteredSkills.length / SKILL_PAGE_SIZE));
+  const safeSkillPage = Math.min(skillPage, totalSkillPages);
+  const pagedSkills = useMemo(() => {
+    if (expandAllSkills) return filteredSkills;
+    const start = (safeSkillPage - 1) * SKILL_PAGE_SIZE;
+    return filteredSkills.slice(start, start + SKILL_PAGE_SIZE);
+  }, [filteredSkills, safeSkillPage, expandAllSkills]);
+  const hasMoreServerSkills =
+    (overview?.skills_total ?? 0) > (overview?.skills.length ?? 0);
+
+  const activeDiffResult = useMemo(() => {
+    if (!readingSkill || diffVersion === null) return null;
+    const target = readingSkill.history?.find((h) => h.version === diffVersion);
+    if (!target) return null;
+    return computeLineDiff(target.content, readingSkill.content ?? '');
+  }, [readingSkill, diffVersion]);
+
+  const healthSkillUuids = useMemo(() => {
+    if (!healthReport) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const s of healthReport.low_success_skills) {
+      if (!seen.has(s.uuid)) {
+        seen.add(s.uuid);
+        out.push(s.uuid);
+      }
+    }
+    for (const s of healthReport.stale_skills) {
+      if (!seen.has(s.uuid)) {
+        seen.add(s.uuid);
+        out.push(s.uuid);
+      }
+    }
+    return out;
+  }, [healthReport]);
 
   const filteredProfile = useMemo(() => {
     const list = overview?.profile ?? [];
@@ -1008,10 +1384,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                           <button
                             type="button"
                             className="btn-ghost btn-sm"
-                            onClick={() => {
-                              setReadingSkill(sk);
-                              setModal('skill-read');
-                            }}
+                            onClick={() => void openReadSkillModal(sk)}
                           >
                             全文
                           </button>
@@ -1035,51 +1408,113 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
         {/* Clean Top Action Bar */}
         <div className="section-bar">
-          <div className="pill-tabs" role="tablist">
+          <div
+            className="pill-tabs"
+            role="tablist"
+            aria-label="图鉴库视图切换"
+            onKeyDown={handleTabListKeyDown}
+          >
             <button
+              ref={(el) => {
+                tabButtonRefs.current.skills = el;
+              }}
+              id={`${idPrefix}-tab-skills`}
               type="button"
               role="tab"
               aria-selected={tab === 'skills'}
+              aria-controls={`${idPrefix}-panel-skills`}
+              tabIndex={tab === 'skills' ? 0 : -1}
               className={`pill-tab ${tab === 'skills' ? 'active' : ''}`}
               onClick={() => setTab('skills')}
             >
-              ✦ 技能与步骤 ({filteredSkills.length})
+              ✦ 技能与步骤 ({filteredSkills.length}
+              {domainFilter === 'all' && overview?.skills_total && overview.skills_total > filteredSkills.length
+                ? `/${overview.skills_total}`
+                : ''}
+              )
             </button>
             <button
+              ref={(el) => {
+                tabButtonRefs.current.pitfalls = el;
+              }}
+              id={`${idPrefix}-tab-pitfalls`}
               type="button"
               role="tab"
               aria-selected={tab === 'pitfalls'}
+              aria-controls={`${idPrefix}-panel-pitfalls`}
+              tabIndex={tab === 'pitfalls' ? 0 : -1}
               className={`pill-tab ${tab === 'pitfalls' ? 'active' : ''}`}
               onClick={() => setTab('pitfalls')}
             >
               ⚠ 故障避坑本 ({filteredPitfalls.length})
             </button>
             <button
+              ref={(el) => {
+                tabButtonRefs.current.blueprints = el;
+              }}
+              id={`${idPrefix}-tab-blueprints`}
               type="button"
               role="tab"
               aria-selected={tab === 'blueprints'}
+              aria-controls={`${idPrefix}-panel-blueprints`}
+              tabIndex={tab === 'blueprints' ? 0 : -1}
               className={`pill-tab ${tab === 'blueprints' ? 'active' : ''}`}
               onClick={() => setTab('blueprints')}
             >
               ❖ 设计蓝图库 ({filteredBlueprints.length})
             </button>
             <button
+              ref={(el) => {
+                tabButtonRefs.current.profile = el;
+              }}
+              id={`${idPrefix}-tab-profile`}
               type="button"
               role="tab"
               aria-selected={tab === 'profile'}
+              aria-controls={`${idPrefix}-panel-profile`}
+              tabIndex={tab === 'profile' ? 0 : -1}
               className={`pill-tab ${tab === 'profile' ? 'active' : ''}`}
               onClick={() => setTab('profile')}
             >
               ♥ 用户偏好档案 ({overview?.profile.length ?? 0})
             </button>
             <button
+              ref={(el) => {
+                tabButtonRefs.current.sessions = el;
+              }}
+              id={`${idPrefix}-tab-sessions`}
               type="button"
               role="tab"
               aria-selected={tab === 'sessions'}
+              aria-controls={`${idPrefix}-panel-sessions`}
+              tabIndex={tab === 'sessions' ? 0 : -1}
               className={`pill-tab ${tab === 'sessions' ? 'active' : ''}`}
               onClick={() => setTab('sessions')}
             >
               ◈ 跨会话记忆 ({overview?.sessions.length ?? 0})
+            </button>
+            <button
+              ref={(el) => {
+                tabButtonRefs.current.health = el;
+              }}
+              id={`${idPrefix}-tab-health`}
+              type="button"
+              role="tab"
+              aria-selected={tab === 'health'}
+              aria-controls={`${idPrefix}-panel-health`}
+              tabIndex={tab === 'health' ? 0 : -1}
+              className={`pill-tab ${tab === 'health' ? 'active' : ''}`}
+              onClick={() => setTab('health')}
+            >
+              <HeartPulse size={13} /> 健康度体检
+              {healthReport
+                ? ` (${
+                    healthReport.counts.orphan_nodes +
+                    healthReport.counts.invalidated_edges +
+                    healthReport.counts.low_success_skills +
+                    healthReport.counts.stale_skills
+                  })`
+                : ''}
             </button>
           </div>
 
@@ -1087,10 +1522,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
             <button
               type="button"
               className="btn-ghost btn-sm"
-              disabled={loading}
-              onClick={() => void loadOverview()}
+              disabled={loading || healthLoading}
+              onClick={() => void (tab === 'health' ? loadHealthAudit() : loadOverview())}
             >
-              <RefreshCw size={13} /> {loading ? '同步中' : '刷新'}
+              <RefreshCw size={13} /> {loading || healthLoading ? '同步中' : '刷新'}
             </button>
             {tab === 'skills' && (
               <button type="button" className="btn-primary btn-sm" onClick={openNewSkillModal}>
@@ -1122,7 +1557,12 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
         {/* Tab 1: Full-Width Anime Skill Armory Card Grid */}
         {tab === 'skills' && (
-          <>
+          <div
+            id={`${idPrefix}-panel-skills`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-skills`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
             {filteredSkills.length === 0 ? (
               <div className="moe-subcard" style={{ alignItems: 'center', textAlign: 'center', padding: 44 }}>
                 <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="empty-chibi-img" />
@@ -1138,132 +1578,193 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="armory-grid">
-                {filteredSkills.map((skill) => {
-                  const warn =
-                    skill.failure_count >= 2 ||
-                    (skill.success_rate !== null && skill.use_count >= 2 && skill.success_rate < 65);
-                  const ratePct = skill.success_rate ?? 100;
-                  return (
-                    <article key={skill.uuid} className={`skill-card ${warn ? 'warn' : ''}`}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
-                        <div>
-                          <div className="card-title">{skill.name}</div>
-                          <div className="mono muted" style={{ fontSize: 11, marginTop: 2 }}>
-                            {skill.slug}
+              <>
+                <div className="armory-grid">
+                  {pagedSkills.map((skill) => {
+                    const warn =
+                      skill.failure_count >= 2 ||
+                      (skill.success_rate !== null && skill.use_count >= 2 && skill.success_rate < 65);
+                    const ratePct = skill.success_rate ?? 100;
+                    return (
+                      <article key={skill.uuid} className={`skill-card ${warn ? 'warn' : ''}`}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
+                          <div>
+                            <div className="card-title">{skill.name}</div>
+                            <div className="mono muted" style={{ fontSize: 11, marginTop: 2 }}>
+                              {skill.slug}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 5 }}>
+                            <span className="chip sky">{skill.group_id}</span>
+                            <span className="chip violet">Lv.{skill.version}</span>
                           </div>
                         </div>
-                        <div style={{ display: 'flex', gap: 5 }}>
-                          <span className="chip sky">{skill.group_id}</span>
-                          <span className="chip violet">Lv.{skill.version}</span>
-                        </div>
-                      </div>
 
-                      <div style={{ fontSize: 13, color: 'var(--text-primary)', flex: 1 }}>
-                        {skill.description}
-                      </div>
-
-                      {skill.tags.length > 0 && (
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          {skill.tags.map((t) => (
-                            <span key={t} className="chip">
-                              #{t}
-                            </span>
-                          ))}
+                        <div style={{ fontSize: 13, color: 'var(--text-primary)', flex: 1 }}>
+                          {skill.description}
                         </div>
-                      )}
 
-                      {/* Practical Win-Rate Energy Bar */}
-                      <div>
-                        <div
-                          className="mono muted"
-                          style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 5 }}
-                        >
-                          <span>实战可靠度</span>
-                          <span style={{ color: warn ? 'var(--rose)' : 'var(--mint)', fontWeight: 700 }}>
-                            {skill.use_count === 0
-                              ? '尚未实战检验'
-                              : `${skill.success_count}/${skill.use_count} 成功 (${ratePct}%)`}
-                          </span>
-                        </div>
-                        <div className="energy-track">
+                        {skill.tags.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {skill.tags.map((t) => (
+                              <span key={t} className="chip">
+                                #{t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Practical Win-Rate Energy Bar */}
+                        <div>
                           <div
-                            className="energy-fill"
-                            style={{
-                              width: `${skill.use_count === 0 ? 100 : ratePct}%`,
-                              background: warn
-                                ? 'linear-gradient(90deg, #fb7185, #fbbf24)'
-                                : 'linear-gradient(90deg, #ff6aa8, #a879ff)',
-                            }}
-                          />
+                            className="mono muted"
+                            style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 5 }}
+                          >
+                            <span>实战可靠度</span>
+                            <span style={{ color: warn ? 'var(--rose)' : 'var(--mint)', fontWeight: 700 }}>
+                              {skill.use_count === 0
+                                ? '尚未实战检验'
+                                : `${skill.success_count}/${skill.use_count} 成功 (${ratePct}%)`}
+                            </span>
+                          </div>
+                          <div className="energy-track">
+                            <div
+                              className="energy-fill"
+                              style={{
+                                width: `${skill.use_count === 0 ? 100 : ratePct}%`,
+                                background: warn
+                                  ? 'linear-gradient(90deg, #fb7185, #fbbf24)'
+                                  : 'linear-gradient(90deg, #ff6aa8, #a879ff)',
+                              }}
+                            />
+                          </div>
                         </div>
-                      </div>
 
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 4 }}>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 4 }}>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => void openReadSkillModal(skill)}
+                          >
+                            <BookOpen size={12} /> 阅读手册
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => void copyMarkdown(formatSkillMarkdown(skill), skill.name)}
+                          >
+                            <Copy size={12} /> 复制 MD
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => openEditSkillModal(skill)}
+                          >
+                            迭代升版
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleFeedback(skill, 'success')}
+                            title="记录实战成功"
+                          >
+                            <CheckCircle2 size={12} /> +成功
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleFeedback(skill, 'failure')}
+                            title="记录实战失败并触发提醒"
+                          >
+                            <AlertTriangle size={12} /> +失败
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-danger btn-sm"
+                            style={{ marginLeft: 'auto' }}
+                            aria-label="删除该技能档案"
+                            disabled={busy}
+                            onClick={() => void handleDeleteSkill(skill.uuid)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {(totalSkillPages > 1 || hasMoreServerSkills) && (
+                  <nav className="pagination-bar" aria-label="技能卡片分页">
+                    <span className="mono muted" style={{ fontSize: 12 }}>
+                      {expandAllSkills
+                        ? `已展开全部 ${filteredSkills.length} 条`
+                        : `第 ${safeSkillPage} / ${totalSkillPages} 页 · 当前已加载 ${filteredSkills.length} 条`}
+                      {overview?.skills_total ? `（云端共 ${overview.skills_total} 条）` : ''}
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {!expandAllSkills && totalSkillPages > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={safeSkillPage <= 1}
+                            onClick={() => setSkillPage((p) => Math.max(1, p - 1))}
+                          >
+                            上一页
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={safeSkillPage >= totalSkillPages}
+                            onClick={() => setSkillPage((p) => Math.min(totalSkillPages, p + 1))}
+                          >
+                            下一页
+                          </button>
+                        </>
+                      )}
+                      {totalSkillPages > 1 && (
                         <button
                           type="button"
                           className="btn-ghost btn-sm"
                           onClick={() => {
-                            setReadingSkill(skill);
-                            setModal('skill-read');
+                            setExpandAllSkills((v) => !v);
+                            setSkillPage(1);
                           }}
                         >
-                          <BookOpen size={12} /> 阅读手册
+                          {expandAllSkills ? '恢复分页' : `展开全部 (${filteredSkills.length})`}
                         </button>
+                      )}
+                      {hasMoreServerSkills && (
                         <button
                           type="button"
-                          className="btn-ghost btn-sm"
-                          onClick={() => void copyMarkdown(formatSkillMarkdown(skill), skill.name)}
+                          className="btn-candy-sky btn-sm"
+                          disabled={loadingMoreSkills || loading}
+                          onClick={() => void loadMoreServerSkills()}
                         >
-                          <Copy size={12} /> 复制 MD
+                          {loadingMoreSkills
+                            ? '正在追加拉取...'
+                            : `加载更多 (${overview?.skills.length ?? 0}/${overview?.skills_total ?? 0})`}
                         </button>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm"
-                          onClick={() => openEditSkillModal(skill)}
-                        >
-                          迭代升版
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm"
-                          disabled={busy}
-                          onClick={() => void handleFeedback(skill, 'success')}
-                          title="记录实战成功"
-                        >
-                          <CheckCircle2 size={12} /> +成功
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm"
-                          disabled={busy}
-                          onClick={() => void handleFeedback(skill, 'failure')}
-                          title="记录实战失败并触发提醒"
-                        >
-                          <AlertTriangle size={12} /> +失败
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-danger btn-sm"
-                          style={{ marginLeft: 'auto' }}
-                          aria-label="删除该技能档案"
-                          disabled={busy}
-                          onClick={() => void handleDeleteSkill(skill.uuid)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
+                      )}
+                    </div>
+                  </nav>
+                )}
+              </>
             )}
-          </>
+          </div>
         )}
 
         {/* Tab 2: Engineering Pitfalls & Corrections Ledger */}
         {tab === 'pitfalls' && (
-          <>
+          <div
+            id={`${idPrefix}-panel-pitfalls`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-pitfalls`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {(
                 [
@@ -1386,12 +1887,17 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 })}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {/* Tab 3: Architecture Design Blueprints (ADRs) */}
         {tab === 'blueprints' && (
-          <>
+          <div
+            id={`${idPrefix}-panel-blueprints`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-blueprints`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {(
                 [
@@ -1510,12 +2016,17 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 })}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {/* Tab 4: Master Bond Profile Dossier */}
         {tab === 'profile' && (
-          <>
+          <div
+            id={`${idPrefix}-panel-profile`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-profile`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -1589,12 +2100,17 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 ))}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {/* Tab 3: Cross-Session Fulltext Recall */}
         {tab === 'sessions' && (
-          <>
+          <div
+            id={`${idPrefix}-panel-sessions`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-sessions`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
             <form className="hero-search-form" onSubmit={handleSearchSessions} style={{ maxWidth: 760 }}>
               <Search size={16} style={{ color: 'var(--sky)', flexShrink: 0 }} aria-hidden="true" />
               <input
@@ -1622,8 +2138,8 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   重置
                 </button>
               )}
-              <button type="submit" className="btn-primary btn-sm" disabled={busy}>
-                全文检索
+              <button type="submit" className="btn-primary btn-sm" disabled={sessionSearchBusy}>
+                {sessionSearchBusy ? '检索中...' : '全文检索'}
               </button>
             </form>
 
@@ -1675,18 +2191,421 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 ))}
               </div>
             )}
-          </>
+          </div>
+        )}
+
+        {/* Tab 6: Memory Health Audit & Selective Cleanup */}
+        {tab === 'health' && (
+          <div
+            id={`${idPrefix}-panel-health`}
+            role="tabpanel"
+            aria-labelledby={`${idPrefix}-tab-health`}
+            style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
+            <div className="moe-subcard">
+              <div className="moe-subcard-head">
+                <div>
+                  <div className="card-title">记忆健康度体检与选择性治理</div>
+                  <div className="card-sub">
+                    自动巡检孤立实体节点、历史失效事实边、低成功率技能与长期未使用的陈旧技能（勾选后按需清理，绝不自动误删）
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label className="muted" htmlFor={`${idPrefix}-stale-days`} style={{ fontSize: 12 }}>
+                    陈旧阈值
+                  </label>
+                  <select
+                    id={`${idPrefix}-stale-days`}
+                    name="health_stale_days"
+                    className="select"
+                    style={{ width: 'auto', minWidth: 108 }}
+                    value={healthStaleDays}
+                    onChange={(e) => {
+                      const days = Number.parseInt(e.target.value, 10) || 90;
+                      setHealthStaleDays(days);
+                      void loadHealthAudit(days);
+                    }}
+                  >
+                    <option value={30}>30 天未用</option>
+                    <option value={60}>60 天未用</option>
+                    <option value={90}>90 天未用</option>
+                    <option value={180}>180 天未用</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    disabled={healthLoading}
+                    onClick={() => void loadHealthAudit()}
+                  >
+                    <HeartPulse size={13} /> {healthLoading ? '体检扫描中...' : '重新体检'}
+                  </button>
+                </div>
+              </div>
+
+              {healthLoading && !healthReport ? (
+                <div className="empty-box" role="status" aria-live="polite">
+                  正在扫描图谱节点、双时态边与技能活跃度...
+                </div>
+              ) : healthError && !healthReport ? (
+                <div className="feedback-box error" role="alert">
+                  <span>体检扫描失败：{healthError}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() => void loadHealthAudit()}
+                  >
+                    重试扫描
+                  </button>
+                </div>
+              ) : healthReport ? (
+                <>
+                  <div className="health-metric-grid">
+                    <div className="list-tile">
+                      <span className="muted" style={{ fontSize: 11.5 }}>孤立实体节点</span>
+                      <strong className="mono" style={{ fontSize: 22, color: healthReport.counts.orphan_nodes > 0 ? 'var(--amber)' : 'var(--mint)' }}>
+                        {healthReport.counts.orphan_nodes}
+                      </strong>
+                    </div>
+                    <div className="list-tile">
+                      <span className="muted" style={{ fontSize: 11.5 }}>历史失效事实边</span>
+                      <strong className="mono" style={{ fontSize: 22, color: healthReport.counts.invalidated_edges > 0 ? 'var(--sky)' : 'var(--mint)' }}>
+                        {healthReport.counts.invalidated_edges}
+                      </strong>
+                    </div>
+                    <div className="list-tile">
+                      <span className="muted" style={{ fontSize: 11.5 }}>低成功率待修技能</span>
+                      <strong className="mono" style={{ fontSize: 22, color: healthReport.counts.low_success_skills > 0 ? 'var(--rose)' : 'var(--mint)' }}>
+                        {healthReport.counts.low_success_skills}
+                      </strong>
+                    </div>
+                    <div className="list-tile">
+                      <span className="muted" style={{ fontSize: 11.5 }}>陈旧未用技能（&gt;{healthReport.stale_days}天）</span>
+                      <strong className="mono" style={{ fontSize: 22, color: healthReport.counts.stale_skills > 0 ? 'var(--violet)' : 'var(--mint)' }}>
+                        {healthReport.counts.stale_skills}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="grid-2" style={{ alignItems: 'start' }}>
+                    {/* 1. Orphan Nodes */}
+                    <div className="list-tile" style={{ gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ color: 'var(--text-strong)', fontSize: 13.5 }}>
+                          孤立实体节点 ({healthReport.orphan_nodes.length})
+                        </strong>
+                        {healthReport.orphan_nodes.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => {
+                              setConfirmCleanupAction(null);
+                              if (selectedOrphans.size === healthReport.orphan_nodes.length) {
+                                setSelectedOrphans(new Set());
+                              } else {
+                                setSelectedOrphans(new Set(healthReport.orphan_nodes.map((n) => n.uuid)));
+                              }
+                            }}
+                          >
+                            {selectedOrphans.size === healthReport.orphan_nodes.length ? '取消全选' : '全选'}
+                          </button>
+                        )}
+                      </div>
+                      {healthReport.orphan_nodes.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12 }}>✔ 无孤立实体节点。</div>
+                      ) : (
+                        <>
+                          <div className="health-scroll-list">
+                            {healthReport.orphan_nodes.map((n) => (
+                              <label key={n.uuid} className="health-list-row">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedOrphans.has(n.uuid)}
+                                  onChange={(e) => {
+                                    setConfirmCleanupAction(null);
+                                    const next = new Set(selectedOrphans);
+                                    if (e.target.checked) next.add(n.uuid);
+                                    else next.delete(n.uuid);
+                                    setSelectedOrphans(next);
+                                  }}
+                                />
+                                <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                                  <strong>{n.name}</strong>{' '}
+                                  <span className="mono muted" style={{ fontSize: 11 }}>
+                                    [{n.group_id}] · {n.created_at.slice(0, 10)}
+                                  </span>
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                          {selectedOrphans.size > 0 && (
+                            confirmCleanupAction !== 'delete_orphan_nodes' ? (
+                              <button
+                                type="button"
+                                className="btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={() => setConfirmCleanupAction('delete_orphan_nodes')}
+                              >
+                                <Trash2 size={12} /> 清理已选孤立节点 ({selectedOrphans.size})
+                              </button>
+                            ) : (
+                              <div className="passcode-confirm-bar">
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleHealthCleanup('delete_orphan_nodes', Array.from(selectedOrphans))
+                                  }
+                                >
+                                  确认删除 {selectedOrphans.size} 项
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  onClick={() => setConfirmCleanupAction(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {/* 2. Invalidated Edges */}
+                    <div className="list-tile" style={{ gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ color: 'var(--text-strong)', fontSize: 13.5 }}>
+                          历史失效事实边 ({healthReport.invalidated_edges.length})
+                        </strong>
+                        {healthReport.invalidated_edges.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => {
+                              setConfirmCleanupAction(null);
+                              if (selectedInvalidEdges.size === healthReport.invalidated_edges.length) {
+                                setSelectedInvalidEdges(new Set());
+                              } else {
+                                setSelectedInvalidEdges(
+                                  new Set(healthReport.invalidated_edges.map((e) => e.uuid)),
+                                );
+                              }
+                            }}
+                          >
+                            {selectedInvalidEdges.size === healthReport.invalidated_edges.length ? '取消全选' : '全选'}
+                          </button>
+                        )}
+                      </div>
+                      {healthReport.invalidated_edges.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12 }}>✔ 无已失效的历史边。</div>
+                      ) : (
+                        <>
+                          <div className="health-scroll-list">
+                            {healthReport.invalidated_edges.map((edge) => (
+                              <label key={edge.uuid} className="health-list-row">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedInvalidEdges.has(edge.uuid)}
+                                  onChange={(e) => {
+                                    setConfirmCleanupAction(null);
+                                    const next = new Set(selectedInvalidEdges);
+                                    if (e.target.checked) next.add(edge.uuid);
+                                    else next.delete(edge.uuid);
+                                    setSelectedInvalidEdges(next);
+                                  }}
+                                />
+                                <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                                  <span className="chip sakura">{edge.name}</span> {edge.fact}
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                          {selectedInvalidEdges.size > 0 && (
+                            confirmCleanupAction !== 'delete_invalidated_edges' ? (
+                              <button
+                                type="button"
+                                className="btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={() => setConfirmCleanupAction('delete_invalidated_edges')}
+                              >
+                                <Trash2 size={12} /> 清理已选失效边 ({selectedInvalidEdges.size})
+                              </button>
+                            ) : (
+                              <div className="passcode-confirm-bar">
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleHealthCleanup(
+                                      'delete_invalidated_edges',
+                                      Array.from(selectedInvalidEdges),
+                                    )
+                                  }
+                                >
+                                  确认删除 {selectedInvalidEdges.size} 条
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  onClick={() => setConfirmCleanupAction(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {/* 3. Low-Success & Stale Skills */}
+                    <div className="list-tile" style={{ gap: 10, gridColumn: '1 / -1' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ color: 'var(--text-strong)', fontSize: 13.5 }}>
+                          低成功率 &amp; 陈旧活跃技能（待修订或归档停用 · 共 {healthSkillUuids.length} 项）
+                        </strong>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          {healthSkillUuids.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => {
+                                setConfirmCleanupAction(null);
+                                if (selectedDeprecateSkills.size === healthSkillUuids.length) {
+                                  setSelectedDeprecateSkills(new Set());
+                                } else {
+                                  setSelectedDeprecateSkills(new Set(healthSkillUuids));
+                                }
+                              }}
+                            >
+                              {selectedDeprecateSkills.size === healthSkillUuids.length ? '取消全选' : '全选'}
+                            </button>
+                          )}
+                          {selectedDeprecateSkills.size > 0 && (
+                            confirmCleanupAction !== 'deprecate_skills' ? (
+                              <button
+                                type="button"
+                                className="btn-danger btn-sm"
+                                disabled={busy}
+                                onClick={() => setConfirmCleanupAction('deprecate_skills')}
+                              >
+                                批量归档为停用 ({selectedDeprecateSkills.size})
+                              </button>
+                            ) : (
+                              <div className="passcode-confirm-bar">
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleHealthCleanup(
+                                      'deprecate_skills',
+                                      Array.from(selectedDeprecateSkills),
+                                    )
+                                  }
+                                >
+                                  确认停用 {selectedDeprecateSkills.size} 项
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  onClick={() => setConfirmCleanupAction(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      </div>
+                      {healthReport.low_success_skills.length === 0 &&
+                      healthReport.stale_skills.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          ✔ 所有活跃技能均健康且近期有效。
+                        </div>
+                      ) : (
+                        <div className="health-scroll-list">
+                          {healthReport.low_success_skills.map((s) => (
+                            <label key={`low-${s.uuid}`} className="health-list-row">
+                              <input
+                                type="checkbox"
+                                checked={selectedDeprecateSkills.has(s.uuid)}
+                                onChange={(e) => {
+                                  setConfirmCleanupAction(null);
+                                  const next = new Set(selectedDeprecateSkills);
+                                  if (e.target.checked) next.add(s.uuid);
+                                  else next.delete(s.uuid);
+                                  setSelectedDeprecateSkills(next);
+                                }}
+                              />
+                              <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                                <span className="chip rose">低胜率 {s.success_rate}%</span>{' '}
+                                <strong>{s.name}</strong>{' '}
+                                <span className="mono muted" style={{ fontSize: 11 }}>
+                                  {s.slug} (v{s.version} · 失败 {s.failure_count}/{s.use_count})
+                                </span>
+                              </span>
+                            </label>
+                          ))}
+                          {healthReport.stale_skills
+                            .filter((st) => !healthReport.low_success_skills.some((lo) => lo.uuid === st.uuid))
+                            .map((s) => (
+                              <label key={`stale-${s.uuid}`} className="health-list-row">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedDeprecateSkills.has(s.uuid)}
+                                  onChange={(e) => {
+                                    setConfirmCleanupAction(null);
+                                    const next = new Set(selectedDeprecateSkills);
+                                    if (e.target.checked) next.add(s.uuid);
+                                    else next.delete(s.uuid);
+                                    setSelectedDeprecateSkills(next);
+                                  }}
+                                />
+                                <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+                                  <span className="chip violet">陈旧未用</span>{' '}
+                                  <strong>{s.name}</strong>{' '}
+                                  <span className="mono muted" style={{ fontSize: 11 }}>
+                                    {s.slug} (v{s.version} · 最近活跃 {(s.last_used_at ?? s.updated_at).slice(0, 10)})
+                                  </span>
+                                </span>
+                              </label>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="empty-box">点击右上角「重新体检」扫描当前记忆库健康度。</div>
+              )}
+            </div>
+          </div>
         )}
         </div>
       </section>
 
       {/* Centered Glass Modal: Read Full Skill Playbook & Evolution Timeline */}
       {modal === 'skill-read' && readingSkill && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
+          <div
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
+            className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-skill-read-title`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-head">
               <div>
-                <div className="card-title">
+                <div id={`${idPrefix}-modal-skill-read-title`} className="card-title">
                   ✦ {readingSkill.name}{' '}
                   <span className="chip violet">Lv.{readingSkill.version}</span>
                 </div>
@@ -1694,7 +2613,13 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   {readingSkill.group_id} / {readingSkill.slug} · {readingSkill.changelog}
                 </div>
               </div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                aria-label="关闭弹窗"
+                disabled={busy}
+                onClick={() => setModal(null)}
+              >
                 <X size={15} />
               </button>
             </div>
@@ -1702,20 +2627,99 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               <div style={{ fontSize: 13.5, color: 'var(--text-primary)' }}>
                 {readingSkill.description}
               </div>
-              <pre className="code-box" style={{ maxHeight: 360 }}>
+              <pre className="code-box" style={{ maxHeight: 340 }}>
                 {readingSkill.content}
               </pre>
+              {skillDetailLoading && (
+                <div className="muted" style={{ fontSize: 12 }} role="status" aria-live="polite">
+                  正在拉取完整历史版本快照...
+                </div>
+              )}
               {readingSkill.history && readingSkill.history.length > 0 && (
-                <div className="glass-card" style={{ padding: 14 }}>
+                <div className="glass-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5 }}>
                     <History size={14} style={{ color: 'var(--sky)' }} /> 演化版本时间轴（最近{' '}
-                    {readingSkill.history.length} 版）
+                    {readingSkill.history.length} 版 · 支持对比与无损回滚）
                   </div>
-                  {readingSkill.history.map((h) => (
-                    <div key={h.version} className="mono muted" style={{ fontSize: 11.5 }}>
-                      v{h.version} · {h.updated_at.slice(0, 10)} · {h.changelog}
-                    </div>
-                  ))}
+                  {[...readingSkill.history].reverse().map((h) => {
+                    const isDiffOpen = diffVersion === h.version;
+                    return (
+                      <div key={h.version} className="list-tile" style={{ gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <div className="mono muted" style={{ fontSize: 11.5 }}>
+                            <strong style={{ color: 'var(--text-strong)' }}>v{h.version}</strong> ·{' '}
+                            {h.updated_at.slice(0, 10)} · {h.changelog}
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className={`btn-sm ${isDiffOpen ? 'btn-primary' : 'btn-ghost'}`}
+                              onClick={() => setDiffVersion(isDiffOpen ? null : h.version)}
+                            >
+                              {isDiffOpen ? '收起对比' : `对比 v${h.version} → v${readingSkill.version}`}
+                            </button>
+                            {confirmRollbackVer !== h.version ? (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                disabled={busy}
+                                onClick={() => setConfirmRollbackVer(h.version)}
+                              >
+                                <RotateCcw size={12} /> 回滚至此版
+                              </button>
+                            ) : (
+                              <div className="passcode-confirm-bar">
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={() => void handleRollbackSkill(readingSkill, h.version)}
+                                >
+                                  确认发布 v{readingSkill.version + 1}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  onClick={() => setConfirmRollbackVer(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {isDiffOpen && activeDiffResult && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div className="mono muted" style={{ fontSize: 11.5, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                              {activeDiffResult.identical ? (
+                                <span>✔ v{h.version} 与当前版本正文内容完全一致</span>
+                              ) : (
+                                <>
+                                  <span>差异统计：+{activeDiffResult.added} 行 / -{activeDiffResult.removed} 行</span>
+                                  {activeDiffResult.degraded && (
+                                    <span>（文档较大，已自动切换为轻量逐行对比模式）</span>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                            <div className="diff-viewer mono" role="region" aria-label={`v${h.version} 与当前版本差异对比`}>
+                              {activeDiffResult.lines.map((line, idx) => (
+                                <div
+                                  key={idx}
+                                  className={`diff-line diff-line-${line.type === 'same' ? 'ctx' : line.type}`}
+                                >
+                                  <span className="diff-marker">
+                                    {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
+                                  </span>
+                                  <span>{line.text || ' '}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
@@ -1741,19 +2745,107 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Create / Evolve Skill */}
       {modal === 'skill-edit' && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
           <form
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
             className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-skill-edit-title`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveSkill}
           >
             <div className="modal-head">
-              <div className="card-title">✦ 沉淀 / 演化云端技能卡</div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
-                <X size={15} />
-              </button>
+              <div id={`${idPrefix}-modal-skill-edit-title`} className="card-title">✦ 沉淀 / 演化云端技能卡</div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`btn-sm ${showMdImporter ? 'btn-primary' : 'btn-ghost'}`}
+                  aria-expanded={showMdImporter}
+                  onClick={() => setShowMdImporter((v) => !v)}
+                >
+                  <FileUp size={13} /> 从 SKILL.md 预填
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  aria-label="关闭弹窗"
+                  disabled={busy}
+                  onClick={() => setModal(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
             <div className="modal-body">
+              {showMdImporter && (
+                <div
+                  className={`dropzone-box ${mdDragging ? 'dragging' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setMdDragging(true);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setMdDragging(false);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setMdDragging(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) {
+                      void handleSkillMarkdownFile(file);
+                    }
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
+                      拖入本地 <code className="mono">SKILL.md</code> 文件，或粘贴含 YAML Frontmatter 的全文一键解析
+                    </strong>
+                    <label htmlFor={`${idPrefix}-skill-md-file`} className="btn-ghost btn-sm" style={{ cursor: 'pointer' }}>
+                      <FileUp size={12} /> 选择 .md 文件
+                      <input
+                        id={`${idPrefix}-skill-md-file`}
+                        name="skill_md_file"
+                        type="file"
+                        accept=".md,.markdown,.txt,text/markdown,text/plain"
+                        className="visually-hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            void handleSkillMarkdownFile(file);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-skill-md-draft`}
+                    name="skill_md_draft"
+                    aria-label="粘贴 SKILL.md 原文用于解析预填"
+                    className="textarea mono"
+                    style={{ minHeight: 88 }}
+                    value={mdImportDraft}
+                    onChange={(e) => setMdImportDraft(e.target.value)}
+                    placeholder={'---\nname: my-skill\ndescription: 适用场景...\ntriggers: [deploy, build]\ntags: [步骤记录]\n---\n# 操作步骤...'}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      disabled={!mdImportDraft.trim()}
+                      onClick={() => applyParsedSkillMarkdown(mdImportDraft)}
+                    >
+                      解析并填充表单
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="grid-2">
                 <div className="field">
                   <label className="field-label" htmlFor={`${idPrefix}-skill-group`}>所属分组（main 为全局）</label>
@@ -1846,7 +2938,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" className="btn-ghost" onClick={() => setModal(null)}>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={() => setModal(null)}>
                   取消
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>
@@ -1860,16 +2952,23 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Add Profile Trait */}
       {modal === 'profile-add' && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
           <form
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
             className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-profile-title`}
             style={{ maxWidth: 560 }}
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveProfile}
           >
             <div className="modal-head">
-              <div className="card-title">♥ 新增 / 印证用户偏好画像</div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <div id={`${idPrefix}-modal-profile-title`} className="card-title">♥ 新增 / 印证用户偏好画像</div>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" disabled={busy} onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -1953,7 +3052,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" className="btn-ghost" onClick={() => setModal(null)}>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={() => setModal(null)}>
                   取消
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>
@@ -1967,15 +3066,22 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Create / Reinforce Pitfall */}
       {modal === 'pitfall-edit' && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
           <form
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
             className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-pitfall-title`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSavePitfall}
           >
             <div className="modal-head">
-              <div className="card-title">⚠ 记录 / 加固纠错避坑卡</div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <div id={`${idPrefix}-modal-pitfall-title`} className="card-title">⚠ 记录 / 加固纠错避坑卡</div>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" disabled={busy} onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -2101,7 +3207,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               {renderDomainTagPicker(pfTags, setPfTags)}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" className="btn-ghost" onClick={() => setModal(null)}>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={() => setModal(null)}>
                   取消
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>
@@ -2115,11 +3221,21 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Read Architecture Blueprint */}
       {modal === 'blueprint-read' && readingBlueprint && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
+          <div
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
+            className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-bp-read-title`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-head">
               <div>
-                <div className="card-title">
+                <div id={`${idPrefix}-modal-bp-read-title`} className="card-title">
                   ❖ {readingBlueprint.title}{' '}
                   <span className="chip violet">v{readingBlueprint.version}</span>
                 </div>
@@ -2128,7 +3244,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                   {readingBlueprint.superseded_by ? ` → superseded by ${readingBlueprint.superseded_by}` : ''}
                 </div>
               </div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" disabled={busy} onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -2180,15 +3296,22 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Create / Evolve Architecture Blueprint */}
       {modal === 'blueprint-edit' && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
           <form
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
             className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-bp-edit-title`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveBlueprint}
           >
             <div className="modal-head">
-              <div className="card-title">❖ 新增 / 演进架构设计蓝图 (ADR)</div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <div id={`${idPrefix}-modal-bp-edit-title`} className="card-title">❖ 新增 / 演进架构设计蓝图 (ADR)</div>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" disabled={busy} onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -2296,7 +3419,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
               </div>
               {renderDomainTagPicker(bpTags, setBpTags)}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" className="btn-ghost" onClick={() => setModal(null)}>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={() => setModal(null)}>
                   取消
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>
@@ -2310,16 +3433,23 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
       {/* Centered Glass Modal: Save Session Digest */}
       {modal === 'session-add' && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
+        <div className="modal-backdrop" onClick={() => !busy && setModal(null)}>
           <form
+            ref={(el) => {
+              activeModalPanelRef.current = el;
+            }}
+            tabIndex={-1}
             className="modal-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${idPrefix}-modal-sess-title`}
             style={{ maxWidth: 580 }}
             onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveSession}
           >
             <div className="modal-head">
-              <div className="card-title">◈ 归档跨会话摘要 [{activeGroup}]</div>
-              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" onClick={() => setModal(null)}>
+              <div id={`${idPrefix}-modal-sess-title`} className="card-title">◈ 归档跨会话摘要 [{activeGroup}]</div>
+              <button type="button" className="btn-ghost btn-sm" aria-label="关闭弹窗" disabled={busy} onClick={() => setModal(null)}>
                 <X size={15} />
               </button>
             </div>
@@ -2369,7 +3499,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
                 />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <button type="button" className="btn-ghost" onClick={() => setModal(null)}>
+                <button type="button" className="btn-ghost" disabled={busy} onClick={() => setModal(null)}>
                   取消
                 </button>
                 <button type="submit" className="btn-primary" disabled={busy}>

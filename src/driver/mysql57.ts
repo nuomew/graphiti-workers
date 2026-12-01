@@ -20,6 +20,7 @@ import type {
   CommunityNode,
   DesignBlueprint,
   EntityEdge,
+  EntityMergeResult,
   EntityNode,
   EpisodicEdge,
   EpisodicNode,
@@ -30,6 +31,7 @@ import type {
   IngestionJobStatus,
   IngestionJobType,
   LearningStats,
+  MemoryHealthReport,
   NeighborCount,
   NextEpisodeEdge,
   OntologyConfig,
@@ -48,10 +50,12 @@ import type {
   SkillVersionEntry,
   UserProfileTrait,
 } from '../types/graph.js';
+import { validateNodeLabels } from '../types/graph.js';
 import {
   buildBlueprintSearchDocument,
   buildPitfallSearchDocument,
   buildSkillSearchDocument,
+  computeSkillFeedbackBoost,
   normalizeSkillSlug,
   PITFALL_SEVERITY_WEIGHT,
   pushSkillHistory,
@@ -451,17 +455,47 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     await this.closeRawConn(target);
   }
 
+  private inTransaction = false;
+
   private async withConnRecovery<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
     let conn = await this.getConn();
     try {
       return await fn(conn);
     } catch (err) {
-      if (!this.isTransientConnectionError(err)) {
+      if (this.inTransaction || !this.isTransientConnectionError(err)) {
         throw err;
       }
       await this.resetConn(conn);
       conn = await this.getConn();
       return await fn(conn);
+    }
+  }
+
+  private async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.inTransaction) return fn();
+    const conn = await this.getConn();
+    const txConn = conn as unknown as {
+      beginTransaction?: () => Promise<void>;
+      commit?: () => Promise<void>;
+      rollback?: () => Promise<void>;
+    };
+    const hasTx = typeof txConn.beginTransaction === 'function' && typeof txConn.commit === 'function';
+    if (!hasTx) {
+      return fn();
+    }
+    await txConn.beginTransaction!();
+    this.inTransaction = true;
+    try {
+      const result = await fn();
+      await txConn.commit!();
+      return result;
+    } catch (err) {
+      if (typeof txConn.rollback === 'function') {
+        await txConn.rollback().catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      this.inTransaction = false;
     }
   }
 
@@ -591,14 +625,20 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     groupIds: string[],
     limit?: number | null,
     uuidCursor?: string | null,
+    offset?: number,
   ): Promise<EpisodicNode[]> {
     if (groupIds.length === 0) return [];
     const cursor = await this.resolveCreatedAtCursor('episodic_nodes', uuidCursor);
     const params: unknown[] = [...groupIds, ...cursor.params];
     let sql = `SELECT * FROM episodic_nodes WHERE group_id IN (${placeholders(groupIds.length)})${cursor.clause} ORDER BY created_at DESC, uuid DESC`;
     if (limit !== null && limit !== undefined) {
+      const safeLimit = Math.max(0, Math.floor(limit));
       sql += ' LIMIT ?';
-      params.push(limit);
+      params.push(safeLimit);
+      if (offset && offset > 0) {
+        sql += ' OFFSET ?';
+        params.push(Math.floor(offset));
+      }
     }
     const rows = await this.queryRows(sql, params);
     return rows.map(mapEpisodicRow);
@@ -609,6 +649,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     lastN: number,
     groupIds?: string[] | null,
     source?: EpisodeType | null,
+    offset = 0,
   ): Promise<EpisodicNode[]> {
     const clauses = ['valid_at <= ?'];
     const params: unknown[] = [toMySqlDateTime(referenceTime)];
@@ -620,12 +661,33 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       clauses.push('source = ?');
       params.push(source);
     }
-    params.push(lastN);
+    const safeLimit = Math.max(0, Math.floor(lastN));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    params.push(safeLimit, safeOffset);
     const rows = await this.queryRows(
-      `SELECT * FROM episodic_nodes WHERE ${clauses.join(' AND ')} ORDER BY valid_at DESC, created_at DESC LIMIT ?`,
+      `SELECT * FROM episodic_nodes WHERE ${clauses.join(' AND ')} ORDER BY valid_at DESC, created_at DESC LIMIT ? OFFSET ?`,
       params,
     );
     return rows.map(mapEpisodicRow).reverse();
+  }
+
+  async countEpisodicNodes(
+    groupIds?: string[] | null,
+    source?: EpisodeType | null,
+  ): Promise<number> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (groupIds && groupIds.length > 0) {
+      clauses.push(`group_id IN (${placeholders(groupIds.length)})`);
+      params.push(...groupIds);
+    }
+    if (source) {
+      clauses.push('source = ?');
+      params.push(source);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = await this.queryRows(`SELECT COUNT(*) AS cnt FROM episodic_nodes ${where}`, params);
+    return Number(rows[0]?.cnt ?? 0);
   }
 
   async getEpisodicNodesByEntityUuid(entityUuid: string): Promise<EpisodicNode[]> {
@@ -663,12 +725,12 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         name_embedding, embedding_dim, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
+        name_embedding = IF(VALUES(name_embedding) IS NOT NULL, VALUES(name_embedding), IF(name <> VALUES(name), NULL, name_embedding)),
+        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(name <> VALUES(name), 0, embedding_dim)),
         name = VALUES(name),
         labels_json = VALUES(labels_json),
         summary = VALUES(summary),
-        attributes_json = VALUES(attributes_json),
-        name_embedding = COALESCE(VALUES(name_embedding), name_embedding),
-        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), embedding_dim)`,
+        attributes_json = VALUES(attributes_json)`,
       [
         node.uuid,
         node.group_id,
@@ -687,6 +749,317 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     for (const node of nodes) {
       await this.saveEntityNode(node);
     }
+  }
+
+  async updateEntityNode(
+    uuid: string,
+    patch: {
+      name?: string;
+      summary?: string;
+      labels?: string[];
+      attributes?: Record<string, unknown>;
+      name_embedding?: number[] | null;
+    },
+  ): Promise<EntityNode | null> {
+    const existing = await this.getEntityNodeByUuid(uuid);
+    if (!existing) return null;
+
+    const nextName = patch.name !== undefined ? patch.name.trim().slice(0, 191) : existing.name;
+    if (!nextName) {
+      throw new Error('Entity node name must be non-empty');
+    }
+    let nextLabels = existing.labels;
+    if (patch.labels !== undefined) {
+      validateNodeLabels(patch.labels);
+      nextLabels = Array.from(new Set(['Entity', ...patch.labels]));
+    }
+    const nextSummary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
+    const nextAttrs = patch.attributes !== undefined ? patch.attributes : existing.attributes;
+
+    const sets = ['name = ?', 'labels_json = ?', 'summary = ?', 'attributes_json = ?'];
+    const params: unknown[] = [
+      nextName,
+      JSON.stringify(nextLabels),
+      nextSummary,
+      JSON.stringify(nextAttrs),
+    ];
+
+    if (patch.name_embedding !== undefined) {
+      const blob = encodeVectorBlob(patch.name_embedding);
+      const dim = patch.name_embedding ? patch.name_embedding.length : 0;
+      sets.push('name_embedding = ?', 'embedding_dim = ?');
+      params.push(blob, dim);
+    }
+
+    params.push(uuid);
+    await this.exec(`UPDATE entity_nodes SET ${sets.join(', ')} WHERE uuid = ?`, params);
+
+    return {
+      ...existing,
+      name: nextName,
+      labels: nextLabels,
+      summary: nextSummary,
+      attributes: nextAttrs,
+      name_embedding: null,
+    };
+  }
+
+  async mergeEntityNodes(
+    sourceUuid: string,
+    targetUuid: string,
+    options?: { groupId?: string | null; mergeSummary?: boolean },
+  ): Promise<EntityMergeResult> {
+    if (sourceUuid === targetUuid) {
+      throw new Error('Cannot merge an entity node into itself');
+    }
+    const [source, target] = await Promise.all([
+      this.getEntityNodeByUuid(sourceUuid),
+      this.getEntityNodeByUuid(targetUuid),
+    ]);
+    if (!source) throw new Error(`Source entity node '${sourceUuid}' not found`);
+    if (!target) throw new Error(`Target entity node '${targetUuid}' not found`);
+    if (source.group_id !== target.group_id) {
+      throw new Error(
+        `Cannot merge nodes across groups ('${source.group_id}' vs '${target.group_id}')`,
+      );
+    }
+    if (options?.groupId && source.group_id !== options.groupId) {
+      throw new Error(`Entity nodes do not belong to group '${options.groupId}'`);
+    }
+
+    const [sourceEdges, targetEdges] = await Promise.all([
+      this.getEntityEdgesByNodeUuid(sourceUuid),
+      this.getEntityEdgesByNodeUuid(targetUuid),
+    ]);
+
+    const edgeKey = (
+      src: string,
+      tgt: string,
+      name: string,
+      fact: string,
+      inactive: boolean,
+    ) =>
+      JSON.stringify([
+        src,
+        tgt,
+        name.trim().toLowerCase(),
+        fact.trim().toLowerCase(),
+        inactive ? 'inactive' : 'active',
+      ]);
+
+    const targetEdgeMap = new Map<string, EntityEdge>();
+    for (const te of targetEdges) {
+      if (te.source_node_uuid === sourceUuid || te.target_node_uuid === sourceUuid) continue;
+      targetEdgeMap.set(
+        edgeKey(
+          te.source_node_uuid,
+          te.target_node_uuid,
+          te.name,
+          te.fact,
+          Boolean(te.invalid_at || te.expired_at),
+        ),
+        te,
+      );
+    }
+
+    let movedEdges = 0;
+    let deduplicatedEdges = 0;
+    let droppedSelfLoops = 0;
+    let movedMentions = 0;
+    let movedCommunities = 0;
+
+    const droppedEdgeUuids = new Set<string>();
+    const replacedEdgeMap = new Map<string, string>();
+    const affectedEpisodeUuids = new Set<string>();
+
+    await this.runInTransaction(async () => {
+      for (const edge of sourceEdges) {
+        const newSrc = edge.source_node_uuid === sourceUuid ? targetUuid : edge.source_node_uuid;
+        const newTgt = edge.target_node_uuid === sourceUuid ? targetUuid : edge.target_node_uuid;
+        for (const epId of edge.episodes) affectedEpisodeUuids.add(epId);
+
+        if (newSrc === newTgt) {
+          await this.exec('DELETE FROM entity_edges WHERE uuid = ?', [edge.uuid]);
+          droppedEdgeUuids.add(edge.uuid);
+          droppedSelfLoops++;
+          continue;
+        }
+
+        const inactive = Boolean(edge.invalid_at || edge.expired_at);
+        const key = edgeKey(newSrc, newTgt, edge.name, edge.fact, inactive);
+        const existing = targetEdgeMap.get(key);
+        if (existing) {
+          const mergedEpisodes = Array.from(new Set([...existing.episodes, ...edge.episodes]));
+          const mergedEdgeAttrs = { ...edge.attributes, ...existing.attributes };
+          const earliestValidAt =
+            existing.valid_at && edge.valid_at
+              ? existing.valid_at.getTime() <= edge.valid_at.getTime()
+                ? existing.valid_at
+                : edge.valid_at
+              : existing.valid_at ?? edge.valid_at;
+          existing.episodes = mergedEpisodes;
+          existing.attributes = mergedEdgeAttrs;
+          existing.valid_at = earliestValidAt;
+          await this.exec(
+            'UPDATE entity_edges SET episodes_json = ?, attributes_json = ?, valid_at = ? WHERE uuid = ?',
+            [
+              JSON.stringify(mergedEpisodes),
+              JSON.stringify(mergedEdgeAttrs),
+              toMySqlDateTime(earliestValidAt),
+              existing.uuid,
+            ],
+          );
+          await this.exec('DELETE FROM entity_edges WHERE uuid = ?', [edge.uuid]);
+          replacedEdgeMap.set(edge.uuid, existing.uuid);
+          deduplicatedEdges++;
+        } else {
+          await this.exec(
+            'UPDATE entity_edges SET source_node_uuid = ?, target_node_uuid = ? WHERE uuid = ?',
+            [newSrc, newTgt, edge.uuid],
+          );
+          targetEdgeMap.set(key, {
+            ...edge,
+            source_node_uuid: newSrc,
+            target_node_uuid: newTgt,
+          });
+          movedEdges++;
+        }
+      }
+
+      // Transfer episodic_edges (MENTIONS) safely via INSERT IGNORE respecting uq_episodic_edge_pair & group_id prefix
+      const [srcMentions, tgtMentions] = await Promise.all([
+        this.queryRows(
+          'SELECT group_id, source_node_uuid, created_at FROM episodic_edges WHERE group_id = ? AND target_node_uuid = ?',
+          [source.group_id, sourceUuid],
+        ),
+        this.queryRows(
+          'SELECT source_node_uuid FROM episodic_edges WHERE group_id = ? AND target_node_uuid = ?',
+          [target.group_id, targetUuid],
+        ),
+      ]);
+      const existingMentionSources = new Set(tgtMentions.map((r) => String(r.source_node_uuid)));
+      for (const row of srcMentions) {
+        const epUuid = String(row.source_node_uuid);
+        affectedEpisodeUuids.add(epUuid);
+        if (!existingMentionSources.has(epUuid)) {
+          await this.exec(
+            `INSERT IGNORE INTO episodic_edges (uuid, group_id, source_node_uuid, target_node_uuid, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              crypto.randomUUID(),
+              String(row.group_id),
+              epUuid,
+              targetUuid,
+              toMySqlDateTime(parseMySqlDate(row.created_at) ?? new Date()),
+            ],
+          );
+          existingMentionSources.add(epUuid);
+          movedMentions++;
+        }
+      }
+      await this.exec('DELETE FROM episodic_edges WHERE group_id = ? AND target_node_uuid = ?', [
+        source.group_id,
+        sourceUuid,
+      ]);
+
+      // Keep episodic_nodes.entity_edges_json synchronized so provenance & removeEpisode cascade stay intact
+      if ((droppedEdgeUuids.size > 0 || replacedEdgeMap.size > 0) && affectedEpisodeUuids.size > 0) {
+        const epList = await this.getEpisodicNodesByUuids(
+          Array.from(affectedEpisodeUuids),
+          source.group_id,
+        );
+        for (const ep of epList) {
+          let changed = false;
+          const nextEdges: string[] = [];
+          const seen = new Set<string>();
+          for (const eid of ep.entity_edges) {
+            if (droppedEdgeUuids.has(eid)) {
+              changed = true;
+              continue;
+            }
+            const mapped = replacedEdgeMap.get(eid) ?? eid;
+            if (mapped !== eid) changed = true;
+            if (!seen.has(mapped)) {
+              seen.add(mapped);
+              nextEdges.push(mapped);
+            } else {
+              changed = true;
+            }
+          }
+          if (changed) {
+            await this.exec('UPDATE episodic_nodes SET entity_edges_json = ? WHERE uuid = ?', [
+              JSON.stringify(nextEdges),
+              ep.uuid,
+            ]);
+          }
+        }
+      }
+
+      // Transfer community_edges safely via INSERT IGNORE respecting uq_community_edge_pair & group_id prefix
+      const [srcComms, tgtComms] = await Promise.all([
+        this.queryRows(
+          'SELECT group_id, source_node_uuid, created_at FROM community_edges WHERE group_id = ? AND target_node_uuid = ?',
+          [source.group_id, sourceUuid],
+        ),
+        this.queryRows(
+          'SELECT source_node_uuid FROM community_edges WHERE group_id = ? AND target_node_uuid = ?',
+          [target.group_id, targetUuid],
+        ),
+      ]);
+      const existingCommSources = new Set(tgtComms.map((r) => String(r.source_node_uuid)));
+      for (const row of srcComms) {
+        const commUuid = String(row.source_node_uuid);
+        if (!existingCommSources.has(commUuid)) {
+          await this.exec(
+            `INSERT IGNORE INTO community_edges (uuid, group_id, source_node_uuid, target_node_uuid, created_at)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              crypto.randomUUID(),
+              String(row.group_id),
+              commUuid,
+              targetUuid,
+              toMySqlDateTime(parseMySqlDate(row.created_at) ?? new Date()),
+            ],
+          );
+          existingCommSources.add(commUuid);
+          movedCommunities++;
+        }
+      }
+      await this.exec('DELETE FROM community_edges WHERE group_id = ? AND target_node_uuid = ?', [
+        source.group_id,
+        sourceUuid,
+      ]);
+
+      // Merge metadata into target node & remove source node
+      const mergedLabels = Array.from(new Set(['Entity', ...target.labels, ...source.labels]));
+      const mergedAttributes = { ...source.attributes, ...target.attributes };
+      let mergedSummary = target.summary;
+      if (options?.mergeSummary !== false && source.summary.trim()) {
+        const srcSum = source.summary.trim();
+        if (!mergedSummary.trim()) {
+          mergedSummary = srcSum;
+        } else if (!mergedSummary.includes(srcSum)) {
+          mergedSummary = `${mergedSummary}\n${srcSum}`;
+        }
+      }
+
+      await this.exec(
+        'UPDATE entity_nodes SET labels_json = ?, summary = ?, attributes_json = ? WHERE uuid = ?',
+        [JSON.stringify(mergedLabels), mergedSummary, JSON.stringify(mergedAttributes), targetUuid],
+      );
+      await this.exec('DELETE FROM entity_nodes WHERE uuid = ?', [sourceUuid]);
+    });
+
+    return {
+      target_uuid: targetUuid,
+      removed_uuid: sourceUuid,
+      group_id: target.group_id,
+      moved_edges: movedEdges,
+      deduplicated_edges: deduplicatedEdges,
+      dropped_self_loops: droppedSelfLoops,
+      moved_mentions: movedMentions,
+      moved_communities: movedCommunities,
+    };
   }
 
   async getEntityNodeByUuid(uuid: string): Promise<EntityNode | null> {
@@ -831,12 +1204,12 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         created_at, valid_at, invalid_at, expired_at, reference_time
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
+        fact_embedding = IF(VALUES(fact_embedding) IS NOT NULL, VALUES(fact_embedding), IF(fact <> VALUES(fact), NULL, fact_embedding)),
+        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(fact <> VALUES(fact), 0, embedding_dim)),
         source_node_uuid = VALUES(source_node_uuid),
         target_node_uuid = VALUES(target_node_uuid),
         name = VALUES(name),
         fact = VALUES(fact),
-        fact_embedding = COALESCE(VALUES(fact_embedding), fact_embedding),
-        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), embedding_dim),
         episodes_json = VALUES(episodes_json),
         attributes_json = VALUES(attributes_json),
         valid_at = VALUES(valid_at),
@@ -974,6 +1347,23 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     }
   }
 
+  async getEpisodicEdgesByGroupIds(groupIds?: string[] | null): Promise<EpisodicEdge[]> {
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const where = hasGroups ? `WHERE group_id IN (${placeholders(groupIds!.length)})` : '';
+    const rows = await this.queryRows(
+      `SELECT uuid, group_id, source_node_uuid, target_node_uuid, created_at
+       FROM episodic_edges ${where} ORDER BY created_at DESC LIMIT 20000`,
+      hasGroups ? groupIds! : [],
+    );
+    return rows.map((row) => ({
+      uuid: String(row.uuid),
+      group_id: String(row.group_id),
+      source_node_uuid: String(row.source_node_uuid),
+      target_node_uuid: String(row.target_node_uuid),
+      created_at: parseMySqlDate(row.created_at) ?? new Date(0),
+    }));
+  }
+
   async getMentionedNodesByEpisodeUuids(episodeUuids: string[]): Promise<EntityNode[]> {
     if (episodeUuids.length === 0) return [];
     const rows = await this.queryRows(
@@ -1006,11 +1396,11 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         uuid, group_id, name, labels_json, summary, name_embedding, embedding_dim, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
+        name_embedding = IF(VALUES(name_embedding) IS NOT NULL, VALUES(name_embedding), IF(name <> VALUES(name), NULL, name_embedding)),
+        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(name <> VALUES(name), 0, embedding_dim)),
         name = VALUES(name),
         labels_json = VALUES(labels_json),
-        summary = VALUES(summary),
-        name_embedding = COALESCE(VALUES(name_embedding), name_embedding),
-        embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), embedding_dim)`,
+        summary = VALUES(summary)`,
       [
         node.uuid,
         node.group_id,
@@ -1052,6 +1442,17 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     }
     const rows = await this.queryRows(sql, params);
     return rows.map((r) => mapCommunityRow(r, false));
+  }
+
+  async getCommunityEdgesByGroupIds(groupIds?: string[] | null): Promise<CommunityEdge[]> {
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const where = hasGroups ? `WHERE group_id IN (${placeholders(groupIds!.length)})` : '';
+    const rows = await this.queryRows(
+      `SELECT uuid, group_id, source_node_uuid, target_node_uuid, created_at
+       FROM community_edges ${where} ORDER BY created_at DESC LIMIT 20000`,
+      hasGroups ? groupIds! : [],
+    );
+    return rows.map(mapCommunityEdgeRow);
   }
 
   async getCommunitiesByEntityUuids(entityUuids: string[]): Promise<CommunityNode[]> {
@@ -1226,6 +1627,23 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     );
   }
 
+  async getHasEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<HasEpisodeEdge[]> {
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const where = hasGroups ? `WHERE group_id IN (${placeholders(groupIds!.length)})` : '';
+    const rows = await this.queryRows(
+      `SELECT uuid, group_id, source_node_uuid, target_node_uuid, created_at
+       FROM has_episode_edges ${where} ORDER BY created_at DESC LIMIT 20000`,
+      hasGroups ? groupIds! : [],
+    );
+    return rows.map((row) => ({
+      uuid: String(row.uuid),
+      group_id: String(row.group_id),
+      source_node_uuid: String(row.source_node_uuid),
+      target_node_uuid: String(row.target_node_uuid),
+      created_at: parseMySqlDate(row.created_at) ?? new Date(0),
+    }));
+  }
+
   async saveNextEpisodeEdge(edge: NextEpisodeEdge): Promise<void> {
     await this.exec(
       `INSERT INTO next_episode_edges (uuid, group_id, source_node_uuid, target_node_uuid, created_at)
@@ -1233,6 +1651,23 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
        ON DUPLICATE KEY UPDATE created_at = VALUES(created_at)`,
       [edge.uuid, edge.group_id, edge.source_node_uuid, edge.target_node_uuid, toMySqlDateTime(edge.created_at)],
     );
+  }
+
+  async getNextEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<NextEpisodeEdge[]> {
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const where = hasGroups ? `WHERE group_id IN (${placeholders(groupIds!.length)})` : '';
+    const rows = await this.queryRows(
+      `SELECT uuid, group_id, source_node_uuid, target_node_uuid, created_at
+       FROM next_episode_edges ${where} ORDER BY created_at DESC LIMIT 20000`,
+      hasGroups ? groupIds! : [],
+    );
+    return rows.map((row) => ({
+      uuid: String(row.uuid),
+      group_id: String(row.group_id),
+      source_node_uuid: String(row.source_node_uuid),
+      target_node_uuid: String(row.target_node_uuid),
+      created_at: parseMySqlDate(row.created_at) ?? new Date(0),
+    }));
   }
 
   async repairSagaOnEpisodeRemoval(episodeUuid: string, groupId: string): Promise<void> {
@@ -1992,6 +2427,139 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     }
   }
 
+  async clearGroupLearningAndOntology(groupIds: string[]): Promise<void> {
+    if (groupIds.length === 0) return;
+    const ph = placeholders(groupIds.length);
+    await this.exec(`DELETE FROM ontology_configs WHERE group_id IN (${ph})`, groupIds);
+    await this.withLearningTables(async () => {
+      for (const table of [
+        'agent_skills',
+        'user_profiles',
+        'session_digests',
+        'pitfall_records',
+        'design_blueprints',
+      ]) {
+        await this.exec(`DELETE FROM ${table} WHERE group_id IN (${ph})`, groupIds);
+      }
+    });
+  }
+
+  async findCrossGroupUuidConflicts(
+    checks: Array<{
+      table:
+        | 'episodic_nodes'
+        | 'entity_nodes'
+        | 'entity_edges'
+        | 'episodic_edges'
+        | 'community_nodes'
+        | 'community_edges'
+        | 'saga_nodes'
+        | 'has_episode_edges'
+        | 'next_episode_edges'
+        | 'agent_skills'
+        | 'user_profiles'
+        | 'session_digests'
+        | 'pitfall_records'
+        | 'design_blueprints';
+      items: Array<{ uuid: string; group_id: string }>;
+    }>,
+  ): Promise<Array<{ table: string; uuid: string }>> {
+    const learningTables = new Set([
+      'agent_skills',
+      'user_profiles',
+      'session_digests',
+      'pitfall_records',
+      'design_blueprints',
+    ]);
+    const conflicts: Array<{ table: string; uuid: string }> = [];
+    for (const check of checks) {
+      if (check.items.length === 0) continue;
+      const expectedGroupByUuid = new Map<string, string>();
+      for (const item of check.items) {
+        const prev = expectedGroupByUuid.get(item.uuid);
+        if (prev && prev !== item.group_id) {
+          conflicts.push({ table: check.table, uuid: item.uuid });
+        }
+        expectedGroupByUuid.set(item.uuid, item.group_id);
+      }
+      const allUuids = Array.from(expectedGroupByUuid.keys());
+      const queryChunk = async (chunk: string[]) => {
+        const rows = await this.queryRows(
+          `SELECT uuid, group_id FROM ${check.table} WHERE uuid IN (${placeholders(chunk.length)})`,
+          chunk,
+        );
+        for (const r of rows) {
+          const uuid = String(r.uuid);
+          const existingGroup = String(r.group_id);
+          const expectedGroup = expectedGroupByUuid.get(uuid);
+          if (expectedGroup && existingGroup !== expectedGroup) {
+            conflicts.push({ table: check.table, uuid });
+          }
+        }
+      };
+      for (let i = 0; i < allUuids.length; i += 500) {
+        const chunk = allUuids.slice(i, i + 500);
+        if (learningTables.has(check.table)) {
+          await this.withLearningTables(() => queryChunk(chunk));
+        } else {
+          await queryChunk(chunk);
+        }
+      }
+    }
+    return conflicts;
+  }
+
+  async deleteOrphanEntityNodesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }> {
+    if (uuids.length === 0) return { deletedCount: 0, forbiddenGroup: false };
+    const existing = await this.getEntityNodesByUuids(uuids, null);
+    if (allowedGroups && allowedGroups.length > 0) {
+      const allowedSet = new Set(allowedGroups);
+      if (existing.some((n) => !allowedSet.has(n.group_id))) {
+        return { deletedCount: 0, forbiddenGroup: true };
+      }
+    }
+    const candidateUuids = existing.map((n) => n.uuid);
+    if (candidateUuids.length === 0) return { deletedCount: 0, forbiddenGroup: false };
+    const orphanRows = await this.queryRows(
+      `SELECT n.uuid
+       FROM entity_nodes n
+       WHERE n.uuid IN (${placeholders(candidateUuids.length)})
+         AND NOT EXISTS (SELECT 1 FROM entity_edges e1 WHERE e1.group_id = n.group_id AND e1.source_node_uuid = n.uuid)
+         AND NOT EXISTS (SELECT 1 FROM entity_edges e2 WHERE e2.group_id = n.group_id AND e2.target_node_uuid = n.uuid)
+         AND NOT EXISTS (SELECT 1 FROM episodic_edges ee WHERE ee.group_id = n.group_id AND ee.target_node_uuid = n.uuid)`,
+      candidateUuids,
+    );
+    const orphanUuids = orphanRows.map((r) => String(r.uuid));
+    if (orphanUuids.length > 0) {
+      await this.deleteEntityNodesByUuids(orphanUuids);
+    }
+    return { deletedCount: orphanUuids.length, forbiddenGroup: false };
+  }
+
+  async deleteInvalidatedEntityEdgesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }> {
+    if (uuids.length === 0) return { deletedCount: 0, forbiddenGroup: false };
+    const existing = await this.getEntityEdgesByUuids(uuids, null);
+    if (allowedGroups && allowedGroups.length > 0) {
+      const allowedSet = new Set(allowedGroups);
+      if (existing.some((e) => !allowedSet.has(e.group_id))) {
+        return { deletedCount: 0, forbiddenGroup: true };
+      }
+    }
+    const invalidUuids = existing
+      .filter((e) => e.invalid_at !== null || e.expired_at !== null)
+      .map((e) => e.uuid);
+    if (invalidUuids.length > 0) {
+      await this.deleteEntityEdgesByUuids(invalidUuids);
+    }
+    return { deletedCount: invalidUuids.length, forbiddenGroup: false };
+  }
+
   async listGroupIds(): Promise<string[]> {
     const coreRows = await this.queryRows(
       `SELECT group_id FROM entity_nodes
@@ -2184,17 +2752,29 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     return rows[0] ? mapJobRow(rows[0]) : null;
   }
 
-  async listIngestionJobs(groupId?: string | null, limit = 50): Promise<IngestionJobRecord[]> {
+  async listIngestionJobs(
+    groupId?: string | null,
+    limit = 50,
+    allowedGroups?: string[] | null,
+  ): Promise<IngestionJobRecord[]> {
+    const safeLimit = Math.max(1, Math.floor(limit || 50));
     if (groupId) {
       const rows = await this.queryRows(
         'SELECT * FROM ingestion_jobs WHERE group_id = ? ORDER BY created_at DESC LIMIT ?',
-        [groupId, limit],
+        [groupId, safeLimit],
+      );
+      return rows.map(mapJobRow);
+    }
+    if (allowedGroups && allowedGroups.length > 0) {
+      const rows = await this.queryRows(
+        `SELECT * FROM ingestion_jobs WHERE group_id IN (${placeholders(allowedGroups.length)}) ORDER BY created_at DESC LIMIT ?`,
+        [...allowedGroups, safeLimit],
       );
       return rows.map(mapJobRow);
     }
     const rows = await this.queryRows(
       'SELECT * FROM ingestion_jobs ORDER BY created_at DESC LIMIT ?',
-      [limit],
+      [safeLimit],
     );
     return rows.map(mapJobRow);
   }
@@ -2212,6 +2792,22 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       edge_type_map: safeJsonParse(rows[0].edge_type_map_json, []),
       updated_at: parseMySqlDate(rows[0].updated_at) ?? undefined,
     };
+  }
+
+  async listOntologyConfigs(groupIds?: string[] | null): Promise<OntologyConfig[]> {
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const where = hasGroups ? `WHERE group_id IN (${placeholders(groupIds!.length)})` : '';
+    const rows = await this.queryRows(
+      `SELECT * FROM ontology_configs ${where} ORDER BY updated_at DESC LIMIT 500`,
+      hasGroups ? groupIds! : [],
+    );
+    return rows.map((row) => ({
+      group_id: String(row.group_id),
+      entity_types: safeJsonParse(row.entity_types_json, []),
+      edge_types: safeJsonParse(row.edge_types_json, []),
+      edge_type_map: safeJsonParse(row.edge_type_map_json, []),
+      updated_at: parseMySqlDate(row.updated_at) ?? undefined,
+    }));
   }
 
   async saveOntologyConfig(config: OntologyConfig): Promise<void> {
@@ -2391,6 +2987,68 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     });
   }
 
+  async restoreSkillSnapshot(skill: AgentSkill): Promise<void> {
+    await this.withLearningTables(async () => {
+      const groupId = skill.group_id.trim().slice(0, 128) || 'main';
+      const slug = normalizeSkillSlug(skill.slug);
+      const name = skill.name.trim().slice(0, 191);
+      const description = skill.description.trim();
+      const triggers = sanitizeStringList(skill.triggers);
+      const tags = sanitizeStringList(skill.tags);
+      const content = skill.content.trim();
+      const status: SkillStatus = skill.status === 'deprecated' ? 'deprecated' : 'active';
+      const blob = encodeVectorBlob(skill.embedding);
+      const dim = skill.embedding ? skill.embedding.length : 0;
+
+      await this.exec(
+        `INSERT INTO agent_skills (
+          uuid, group_id, slug, name, description, triggers_json, tags_json, content,
+          version, changelog, history_json, status, use_count, success_count, failure_count,
+          last_used_at, embedding, embedding_dim, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          embedding = IF(VALUES(embedding) IS NOT NULL, VALUES(embedding), IF(content <> VALUES(content) OR name <> VALUES(name), NULL, embedding)),
+          embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(content <> VALUES(content) OR name <> VALUES(name), 0, embedding_dim)),
+          name = VALUES(name),
+          description = VALUES(description),
+          triggers_json = VALUES(triggers_json),
+          tags_json = VALUES(tags_json),
+          content = VALUES(content),
+          version = VALUES(version),
+          changelog = VALUES(changelog),
+          history_json = VALUES(history_json),
+          status = VALUES(status),
+          use_count = VALUES(use_count),
+          success_count = VALUES(success_count),
+          failure_count = VALUES(failure_count),
+          last_used_at = VALUES(last_used_at),
+          updated_at = VALUES(updated_at)`,
+        [
+          skill.uuid,
+          groupId,
+          slug,
+          name,
+          description,
+          JSON.stringify(triggers),
+          JSON.stringify(tags),
+          content,
+          Math.max(1, Math.floor(skill.version || 1)),
+          skill.changelog ?? '',
+          JSON.stringify(skill.history ?? []),
+          status,
+          Math.max(0, Math.floor(skill.use_count || 0)),
+          Math.max(0, Math.floor(skill.success_count || 0)),
+          Math.max(0, Math.floor(skill.failure_count || 0)),
+          toMySqlDateTime(skill.last_used_at),
+          blob ? Buffer.from(blob) : null,
+          dim,
+          toMySqlDateTime(skill.created_at),
+          toMySqlDateTime(skill.updated_at),
+        ],
+      );
+    });
+  }
+
   async getSkillBySlugOrUuid(
     identifier: string,
     groupIds?: string[] | null,
@@ -2438,6 +3096,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     groupIds?: string[] | null,
     status: SkillStatus | 'all' = 'active',
     limit = 100,
+    offset = 0,
   ): Promise<AgentSkill[]> {
     return this.withLearningTables(async () => {
       const clauses: string[] = [];
@@ -2451,19 +3110,59 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         params.push(status);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const safeLimit = Math.max(0, Math.floor(limit));
+      const safeOffset = Math.max(0, Math.floor(offset));
       const rows = await this.queryRows(
         `SELECT uuid, group_id, slug, name, description, triggers_json, tags_json, content,
                 version, changelog, history_json, status, use_count, success_count, failure_count,
                 last_used_at, created_at, updated_at
          FROM agent_skills ${where}
-         ORDER BY updated_at DESC LIMIT ?`,
-        [...params, limit],
+         ORDER BY updated_at DESC, uuid DESC LIMIT ? OFFSET ?`,
+        [...params, safeLimit, safeOffset],
       );
       return rows.map((r) => mapSkillRow(r, false));
     });
   }
 
-  async searchSkills(
+  async countSkills(
+    groupIds?: string[] | null,
+    status: SkillStatus | 'all' = 'active',
+    tags?: string[] | null,
+  ): Promise<number> {
+    return this.withLearningTables(async () => {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (groupIds && groupIds.length > 0) {
+        clauses.push(`group_id IN (${placeholders(groupIds.length)})`);
+        params.push(...groupIds);
+      }
+      if (status !== 'all') {
+        clauses.push('status = ?');
+        params.push(status);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const requiredTags = sanitizeStringList(tags).map((t) => t.toLowerCase());
+      if (requiredTags.length === 0) {
+        const rows = await this.queryRows(
+          `SELECT COUNT(*) AS cnt FROM agent_skills ${where}`,
+          params,
+        );
+        return Number(rows[0]?.cnt ?? 0);
+      }
+      const rows = await this.queryRows(
+        `SELECT tags_json FROM agent_skills ${where} LIMIT 2000`,
+        params,
+      );
+      let count = 0;
+      for (const row of rows) {
+        const skillTags = safeJsonParse<string[]>(row.tags_json, []).map((t) => t.toLowerCase());
+        if (requiredTags.some((t) => skillTags.includes(t))) count++;
+      }
+      return count;
+    });
+  }
+
+  async searchSkillsPaged(
     query: string,
     options?: {
       groupIds?: string[] | null;
@@ -2471,10 +3170,12 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       queryVector?: number[] | null;
       includeDeprecated?: boolean;
       limit?: number;
+      offset?: number;
     },
-  ): Promise<SkillSearchHit[]> {
+  ): Promise<{ hits: SkillSearchHit[]; total: number }> {
     return this.withLearningTables(async () => {
-      const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
+      const limit = Math.min(Math.max(options?.limit ?? 10, 1), 100);
+      const offset = Math.max(0, Math.floor(options?.offset ?? 0));
       const clauses: string[] = [];
       const params: unknown[] = [];
       if (options?.groupIds && options.groupIds.length > 0) {
@@ -2486,18 +3187,23 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
 
-      // Skills per tenant are compact (tens to hundreds); bounding at 500 keeps Workers CPU tiny
-      const rows = await this.queryRows(
-        `SELECT * FROM agent_skills ${where} ORDER BY updated_at DESC LIMIT 500`,
-        params,
-      );
-
       const requiredTags = sanitizeStringList(options?.tags).map((t) => t.toLowerCase());
       const trimmedQuery = query.trim();
       const queryNorm =
         options?.queryVector && options.queryVector.length > 0
           ? normalizeL2(options.queryVector)
           : null;
+
+      // Only fetch binary `embedding` column when semantic scoring is actually requested (avoids pulling BLOBs on lexical/list queries)
+      const selectCols = queryNorm
+        ? 'uuid, group_id, slug, name, description, triggers_json, tags_json, content, version, changelog, status, use_count, success_count, failure_count, last_used_at, embedding, created_at, updated_at'
+        : 'uuid, group_id, slug, name, description, triggers_json, tags_json, content, version, changelog, status, use_count, success_count, failure_count, last_used_at, created_at, updated_at';
+
+      // Skills per tenant are compact (tens to hundreds); bounding at 500 keeps Workers CPU tiny
+      const rows = await this.queryRows(
+        `SELECT ${selectCols} FROM agent_skills ${where} ORDER BY updated_at DESC, uuid DESC LIMIT 500`,
+        params,
+      );
 
       const hits: SkillSearchHit[] = [];
       for (const row of rows) {
@@ -2507,8 +3213,10 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
           if (!requiredTags.some((t) => skillTagSet.has(t))) continue;
         }
 
+        const feedbackBoost = computeSkillFeedbackBoost(skill);
+
         if (!trimmedQuery) {
-          hits.push({ skill, score: 1 });
+          hits.push({ skill, score: Math.max(0.1, 1 + feedbackBoost) });
           continue;
         }
 
@@ -2521,14 +3229,55 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
             vecScore = Math.max(0, dotProductNormalized(queryNorm, blobVec));
           }
         }
-        const combined = lexScore + vecScore * 4.0;
-        if (combined > 0.25) {
-          hits.push({ skill, score: combined });
+        const rawScore = lexScore + vecScore * 4.0;
+        if (rawScore > 0.25) {
+          hits.push({ skill, score: Math.max(0.01, rawScore + feedbackBoost) });
         }
       }
 
-      hits.sort((a, b) => b.score - a.score || b.skill.updated_at.getTime() - a.skill.updated_at.getTime());
-      return hits.slice(0, limit);
+      hits.sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.skill.updated_at.getTime() - a.skill.updated_at.getTime() ||
+          b.skill.uuid.localeCompare(a.skill.uuid),
+      );
+      return {
+        hits: hits.slice(offset, offset + limit),
+        total: hits.length,
+      };
+    });
+  }
+
+  async searchSkills(
+    query: string,
+    options?: {
+      groupIds?: string[] | null;
+      tags?: string[] | null;
+      queryVector?: number[] | null;
+      includeDeprecated?: boolean;
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<SkillSearchHit[]> {
+    const res = await this.searchSkillsPaged(query, options);
+    return res.hits;
+  }
+
+  async deprecateSkillsByUuids(uuids: string[]): Promise<number> {
+    if (uuids.length === 0) return 0;
+    return this.withLearningTables(async () => {
+      const ph = placeholders(uuids.length);
+      const existing = await this.queryRows(
+        `SELECT uuid FROM agent_skills WHERE uuid IN (${ph}) AND status <> 'deprecated'`,
+        uuids,
+      );
+      if (existing.length === 0) return 0;
+      const targetUuids = existing.map((r) => String(r.uuid));
+      await this.exec(
+        `UPDATE agent_skills SET status = 'deprecated', updated_at = ? WHERE uuid IN (${placeholders(targetUuids.length)})`,
+        [toMySqlDateTime(new Date()), ...targetUuids],
+      );
+      return targetUuids.length;
     });
   }
 
@@ -2655,9 +3404,54 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     });
   }
 
+  async restoreUserProfileSnapshot(trait: UserProfileTrait): Promise<void> {
+    return this.withLearningTables(async () => {
+      const groupId = trait.group_id.trim().slice(0, 128) || 'main';
+      const traitKey = trait.trait_key.trim().slice(0, 128);
+      const traitValue = trait.trait_value.trim();
+      const confidence = Math.min(100, Math.max(1, Math.round(trait.confidence ?? 85)));
+      const evidenceCount = Math.max(1, Math.floor(trait.evidence_count || 1));
+      const sourceNote = (trait.source_note ?? '').trim().slice(0, 191);
+      await this.exec(
+        `INSERT INTO user_profiles (
+          uuid, group_id, category, trait_key, trait_value, confidence,
+          evidence_count, source_note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          trait_value = VALUES(trait_value),
+          confidence = VALUES(confidence),
+          evidence_count = VALUES(evidence_count),
+          source_note = VALUES(source_note),
+          updated_at = VALUES(updated_at)`,
+        [
+          trait.uuid,
+          groupId,
+          trait.category,
+          traitKey,
+          traitValue,
+          confidence,
+          evidenceCount,
+          sourceNote,
+          toMySqlDateTime(trait.created_at),
+          toMySqlDateTime(trait.updated_at),
+        ],
+      );
+    });
+  }
+
+  async getUserProfileTraitByUuid(uuid: string): Promise<UserProfileTrait | null> {
+    return this.withLearningTables(async () => {
+      const rows = await this.queryRows('SELECT * FROM user_profiles WHERE uuid = ? LIMIT 1', [
+        uuid,
+      ]);
+      return rows[0] ? mapProfileRow(rows[0]) : null;
+    });
+  }
+
   async listUserProfileTraits(
     groupIds?: string[] | null,
     category?: ProfileCategory | null,
+    limit = 200,
   ): Promise<UserProfileTrait[]> {
     return this.withLearningTables(async () => {
       const clauses: string[] = [];
@@ -2671,9 +3465,10 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         params.push(category);
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const safeLimit = Math.max(1, Math.floor(limit || 200));
       const rows = await this.queryRows(
-        `SELECT * FROM user_profiles ${where} ORDER BY confidence DESC, updated_at DESC LIMIT 200`,
-        params,
+        `SELECT * FROM user_profiles ${where} ORDER BY confidence DESC, updated_at DESC LIMIT ?`,
+        [...params, safeLimit],
       );
       return rows.map(mapProfileRow);
     });
@@ -2797,6 +3592,43 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
           updated_at: now,
         },
       };
+    });
+  }
+
+  async restoreSessionDigestSnapshot(session: SessionDigest): Promise<void> {
+    return this.withLearningTables(async () => {
+      const groupId = session.group_id.trim().slice(0, 128) || 'main';
+      const sessionId = session.session_id.trim().slice(0, 128);
+      const title = session.title.trim().slice(0, 191);
+      const summary = session.summary.trim();
+      const excerpt = (session.transcript_excerpt ?? '').trim();
+      const keyDecisions = sanitizeStringList(session.key_decisions);
+      const skillsUsed = sanitizeStringList(session.skills_used).map(normalizeSkillSlug);
+      await this.exec(
+        `INSERT INTO session_digests (
+          uuid, group_id, session_id, title, summary, transcript_excerpt,
+          key_decisions_json, skills_used_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          title = VALUES(title),
+          summary = VALUES(summary),
+          transcript_excerpt = VALUES(transcript_excerpt),
+          key_decisions_json = VALUES(key_decisions_json),
+          skills_used_json = VALUES(skills_used_json),
+          updated_at = VALUES(updated_at)`,
+        [
+          session.uuid,
+          groupId,
+          sessionId,
+          title,
+          summary,
+          excerpt,
+          JSON.stringify(keyDecisions),
+          JSON.stringify(skillsUsed),
+          toMySqlDateTime(session.created_at),
+          toMySqlDateTime(session.updated_at),
+        ],
+      );
     });
   }
 
@@ -3044,6 +3876,61 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     });
   }
 
+  async restorePitfallSnapshot(pitfall: PitfallRecord): Promise<void> {
+    return this.withLearningTables(async () => {
+      const groupId = pitfall.group_id.trim().slice(0, 128) || 'main';
+      const slug = normalizeSkillSlug(pitfall.slug);
+      const title = pitfall.title.trim().slice(0, 191);
+      const severity: PitfallSeverity =
+        pitfall.severity === 'critical' || pitfall.severity === 'medium'
+          ? pitfall.severity
+          : 'high';
+      const status: PitfallStatus = pitfall.status === 'resolved' ? 'resolved' : 'active';
+      const blob = encodeVectorBlob(pitfall.embedding);
+      const dim = pitfall.embedding ? pitfall.embedding.length : 0;
+      await this.exec(
+        `INSERT INTO pitfall_records (
+          uuid, group_id, slug, title, severity, symptom, root_cause, anti_pattern,
+          correct_pattern, verify_command, tags_json, hit_count, status, embedding, embedding_dim,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          embedding = IF(VALUES(embedding) IS NOT NULL, VALUES(embedding), IF(title <> VALUES(title) OR symptom <> VALUES(symptom), NULL, embedding)),
+          embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(title <> VALUES(title) OR symptom <> VALUES(symptom), 0, embedding_dim)),
+          title = VALUES(title),
+          severity = VALUES(severity),
+          symptom = VALUES(symptom),
+          root_cause = VALUES(root_cause),
+          anti_pattern = VALUES(anti_pattern),
+          correct_pattern = VALUES(correct_pattern),
+          verify_command = VALUES(verify_command),
+          tags_json = VALUES(tags_json),
+          hit_count = VALUES(hit_count),
+          status = VALUES(status),
+          updated_at = VALUES(updated_at)`,
+        [
+          pitfall.uuid,
+          groupId,
+          slug,
+          title,
+          severity,
+          pitfall.symptom.trim(),
+          pitfall.root_cause.trim(),
+          pitfall.anti_pattern.trim(),
+          pitfall.correct_pattern.trim(),
+          (pitfall.verify_command ?? '').trim().slice(0, 191),
+          JSON.stringify(sanitizeStringList(pitfall.tags)),
+          Math.max(1, Math.floor(pitfall.hit_count || 1)),
+          status,
+          blob ? Buffer.from(blob) : null,
+          dim,
+          toMySqlDateTime(pitfall.created_at),
+          toMySqlDateTime(pitfall.updated_at),
+        ],
+      );
+    });
+  }
+
   async listPitfalls(
     groupIds?: string[] | null,
     status: PitfallStatus | 'all' = 'active',
@@ -3287,6 +4174,60 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
           updated_at: now,
         },
       };
+    });
+  }
+
+  async restoreDesignBlueprintSnapshot(blueprint: DesignBlueprint): Promise<void> {
+    return this.withLearningTables(async () => {
+      const groupId = blueprint.group_id.trim().slice(0, 128) || 'main';
+      const slug = normalizeSkillSlug(blueprint.slug);
+      const title = blueprint.title.trim().slice(0, 191);
+      const status: BlueprintStatus =
+        blueprint.status === 'superseded' || blueprint.status === 'draft'
+          ? blueprint.status
+          : 'active';
+      const supersededBy = blueprint.superseded_by?.trim()
+        ? normalizeSkillSlug(blueprint.superseded_by)
+        : '';
+      const blob = encodeVectorBlob(blueprint.embedding);
+      const dim = blueprint.embedding ? blueprint.embedding.length : 0;
+      await this.exec(
+        `INSERT INTO design_blueprints (
+          uuid, group_id, slug, title, context, options_considered, decision, guardrails,
+          tags_json, status, superseded_by, version, embedding, embedding_dim, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          embedding = IF(VALUES(embedding) IS NOT NULL, VALUES(embedding), IF(title <> VALUES(title) OR decision <> VALUES(decision), NULL, embedding)),
+          embedding_dim = IF(VALUES(embedding_dim) > 0, VALUES(embedding_dim), IF(title <> VALUES(title) OR decision <> VALUES(decision), 0, embedding_dim)),
+          title = VALUES(title),
+          context = VALUES(context),
+          options_considered = VALUES(options_considered),
+          decision = VALUES(decision),
+          guardrails = VALUES(guardrails),
+          tags_json = VALUES(tags_json),
+          status = VALUES(status),
+          superseded_by = VALUES(superseded_by),
+          version = VALUES(version),
+          updated_at = VALUES(updated_at)`,
+        [
+          blueprint.uuid,
+          groupId,
+          slug,
+          title,
+          blueprint.context.trim(),
+          (blueprint.options_considered ?? '').trim(),
+          blueprint.decision.trim(),
+          (blueprint.guardrails ?? '').trim(),
+          JSON.stringify(sanitizeStringList(blueprint.tags)),
+          status,
+          supersededBy,
+          Math.max(1, Math.floor(blueprint.version || 1)),
+          blob ? Buffer.from(blob) : null,
+          dim,
+          toMySqlDateTime(blueprint.created_at),
+          toMySqlDateTime(blueprint.updated_at),
+        ],
+      );
     });
   }
 
@@ -3673,5 +4614,159 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         skills_needing_attention: needsAttention,
       };
     });
+  }
+
+  async getMemoryHealthReport(
+    groupIds?: string[] | null,
+    staleDays = 90,
+  ): Promise<MemoryHealthReport> {
+    const safeStaleDays = Math.min(Math.max(Math.round(staleDays || 90), 1), 3650);
+    const cutoffStr = toMySqlDateTime(new Date(Date.now() - safeStaleDays * 86400 * 1000))!;
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const resolvedGroups = hasGroups ? [...groupIds!] : await this.listGroupIds();
+    const groupParams = hasGroups ? [...groupIds!] : [];
+    const nodeGroupWhere = hasGroups ? `n.group_id IN (${placeholders(groupIds!.length)}) AND ` : '';
+    const edgeGroupWhere = hasGroups ? `group_id IN (${placeholders(groupIds!.length)}) AND ` : '';
+    const skillGroupWhere = hasGroups
+      ? `WHERE group_id IN (${placeholders(groupIds!.length)}) AND status = 'active'`
+      : `WHERE status = 'active'`;
+
+    const [orphanRows, orphanCntRows, invalidEdgeRows, invalidEdgeCntRows] = await Promise.all([
+      this.queryRows(
+        `SELECT n.uuid, n.group_id, n.name, n.created_at
+         FROM entity_nodes n
+         WHERE ${nodeGroupWhere}
+           NOT EXISTS (SELECT 1 FROM entity_edges e1 WHERE e1.group_id = n.group_id AND e1.source_node_uuid = n.uuid)
+           AND NOT EXISTS (SELECT 1 FROM entity_edges e2 WHERE e2.group_id = n.group_id AND e2.target_node_uuid = n.uuid)
+           AND NOT EXISTS (SELECT 1 FROM episodic_edges ee WHERE ee.group_id = n.group_id AND ee.target_node_uuid = n.uuid)
+         ORDER BY n.created_at DESC
+         LIMIT 200`,
+        groupParams,
+      ),
+      this.queryRows(
+        `SELECT COUNT(*) AS cnt
+         FROM entity_nodes n
+         WHERE ${nodeGroupWhere}
+           NOT EXISTS (SELECT 1 FROM entity_edges e1 WHERE e1.group_id = n.group_id AND e1.source_node_uuid = n.uuid)
+           AND NOT EXISTS (SELECT 1 FROM entity_edges e2 WHERE e2.group_id = n.group_id AND e2.target_node_uuid = n.uuid)
+           AND NOT EXISTS (SELECT 1 FROM episodic_edges ee WHERE ee.group_id = n.group_id AND ee.target_node_uuid = n.uuid)`,
+        groupParams,
+      ),
+      this.queryRows(
+        `SELECT uuid, group_id, name, fact, invalid_at, expired_at
+         FROM entity_edges
+         WHERE ${edgeGroupWhere}(invalid_at IS NOT NULL OR expired_at IS NOT NULL)
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        groupParams,
+      ),
+      this.queryRows(
+        `SELECT COUNT(*) AS cnt
+         FROM entity_edges
+         WHERE ${edgeGroupWhere}(invalid_at IS NOT NULL OR expired_at IS NOT NULL)`,
+        groupParams,
+      ),
+    ]);
+
+    const lowSuccessClause =
+      '(failure_count >= 2 OR (use_count >= 2 AND (success_count + failure_count) > 0 AND success_count * 1000 < 650 * (success_count + failure_count)))';
+
+    const { lowSuccessSkills, lowSuccessTotal, staleSkills, staleTotal } = await this.withLearningTables(async () => {
+      const [attentionRows, attentionCntRows, staleRows, staleCntRows] = await Promise.all([
+        this.queryRows(
+          `SELECT uuid, group_id, slug, name, version, use_count, success_count, failure_count, updated_at
+           FROM agent_skills ${skillGroupWhere} AND ${lowSuccessClause}
+           ORDER BY failure_count DESC, updated_at DESC LIMIT 200`,
+          groupParams,
+        ),
+        this.queryRows(
+          `SELECT COUNT(*) AS cnt
+           FROM agent_skills ${skillGroupWhere} AND ${lowSuccessClause}`,
+          groupParams,
+        ),
+        this.queryRows(
+          `SELECT uuid, group_id, slug, name, version, use_count, last_used_at, updated_at
+           FROM agent_skills ${skillGroupWhere}
+             AND GREATEST(COALESCE(last_used_at, updated_at), updated_at) < ?
+           ORDER BY GREATEST(COALESCE(last_used_at, updated_at), updated_at) ASC
+           LIMIT 200`,
+          [...groupParams, cutoffStr],
+        ),
+        this.queryRows(
+          `SELECT COUNT(*) AS cnt
+           FROM agent_skills ${skillGroupWhere}
+             AND GREATEST(COALESCE(last_used_at, updated_at), updated_at) < ?`,
+          [...groupParams, cutoffStr],
+        ),
+      ]);
+
+      const lowSuccess = attentionRows.map((r) => {
+        const useCount = Number(r.use_count ?? 0);
+        const successCount = Number(r.success_count ?? 0);
+        const failureCount = Number(r.failure_count ?? 0);
+        return {
+          uuid: String(r.uuid),
+          group_id: String(r.group_id),
+          slug: String(r.slug),
+          name: String(r.name),
+          version: Number(r.version ?? 1),
+          use_count: useCount,
+          failure_count: failureCount,
+          success_rate:
+            computeSkillSuccessRate({
+              success_count: successCount,
+              failure_count: failureCount,
+            }) ?? 0,
+        };
+      });
+
+      const stale = staleRows.map((r) => ({
+        uuid: String(r.uuid),
+        group_id: String(r.group_id),
+        slug: String(r.slug),
+        name: String(r.name),
+        version: Number(r.version ?? 1),
+        use_count: Number(r.use_count ?? 0),
+        last_used_at: parseMySqlDate(r.last_used_at)?.toISOString() ?? null,
+        updated_at: (parseMySqlDate(r.updated_at) ?? new Date(0)).toISOString(),
+      }));
+
+      return {
+        lowSuccessSkills: lowSuccess,
+        lowSuccessTotal: Number(attentionCntRows[0]?.cnt ?? lowSuccess.length),
+        staleSkills: stale,
+        staleTotal: Number(staleCntRows[0]?.cnt ?? stale.length),
+      };
+    });
+
+    const orphanNodes = orphanRows.map((r) => ({
+      uuid: String(r.uuid),
+      group_id: String(r.group_id),
+      name: String(r.name),
+      created_at: (parseMySqlDate(r.created_at) ?? new Date(0)).toISOString(),
+    }));
+    const invalidatedEdges = invalidEdgeRows.map((r) => ({
+      uuid: String(r.uuid),
+      group_id: String(r.group_id),
+      name: String(r.name),
+      fact: String(r.fact ?? ''),
+      invalid_at: parseMySqlDate(r.invalid_at)?.toISOString() ?? null,
+      expired_at: parseMySqlDate(r.expired_at)?.toISOString() ?? null,
+    }));
+
+    return {
+      group_ids: resolvedGroups,
+      stale_days: safeStaleDays,
+      orphan_nodes: orphanNodes,
+      invalidated_edges: invalidatedEdges,
+      low_success_skills: lowSuccessSkills,
+      stale_skills: staleSkills,
+      counts: {
+        orphan_nodes: Number(orphanCntRows[0]?.cnt ?? orphanNodes.length),
+        invalidated_edges: Number(invalidEdgeCntRows[0]?.cnt ?? invalidatedEdges.length),
+        low_success_skills: lowSuccessTotal,
+        stale_skills: staleTotal,
+      },
+    };
   }
 }

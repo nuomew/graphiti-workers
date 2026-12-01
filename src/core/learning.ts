@@ -107,6 +107,25 @@ export function skillNeedsAttention(skill: AgentSkill): boolean {
   return rate !== null && skill.use_count >= 2 && rate < 65;
 }
 
+/**
+ * Lightweight feedback quality multiplier/bonus for ranking skills by both
+ * semantic/lexical relevance and real-world track record (success rate & usage).
+ */
+export function computeSkillFeedbackBoost(skill: AgentSkill): number {
+  const decided = Math.max(0, skill.success_count) + Math.max(0, skill.failure_count);
+  if (decided <= 0) return 0;
+  const rate = computeSkillSuccessRate(skill);
+  if (rate === null) return 0;
+  const usageFactor = Math.min(1, Math.log1p(decided) / Math.log1p(10));
+  if (rate >= 70) {
+    return Number((0.35 * (rate / 100) * usageFactor).toFixed(4));
+  }
+  if (decided >= 2 && rate < 50) {
+    return Number((-0.2 * usageFactor).toFixed(4));
+  }
+  return 0;
+}
+
 /** Build actionable learning-loop nudges after recording skill feedback. */
 export function buildFeedbackNudge(
   skill: AgentSkill,

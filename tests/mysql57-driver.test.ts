@@ -7,6 +7,7 @@ const mockState = vi.hoisted(() => ({
     ended: boolean;
     destroyed: boolean;
     failNextTransientOnce?: boolean;
+    failBeginOnce?: boolean;
     throwOnEnd?: boolean;
     listeners: Map<string, Array<(arg?: unknown) => void>>;
     emit: (event: string, arg?: unknown) => void;
@@ -32,6 +33,7 @@ vi.mock('mysql2/promise', () => ({
         ended: false,
         destroyed: false,
         failNextTransientOnce: mockState.failNextOnce,
+        failBeginOnce: false,
         throwOnEnd: mockState.throwOnEnd,
         listeners,
         emit: (event: string, arg?: unknown) => {
@@ -62,6 +64,19 @@ vi.mock('mysql2/promise', () => ({
           }
           const rows = record.handler ? record.handler(sql, params) : [];
           return [rows, []];
+        },
+        async beginTransaction() {
+          if (record.failBeginOnce) {
+            record.failBeginOnce = false;
+            throw new Error('simulated beginTransaction disconnect');
+          }
+          record.queries.push({ sql: 'START TRANSACTION', params: [] });
+        },
+        async commit() {
+          record.queries.push({ sql: 'COMMIT', params: [] });
+        },
+        async rollback() {
+          record.queries.push({ sql: 'ROLLBACK', params: [] });
         },
         async end() {
           record.ended = true;
@@ -558,5 +573,675 @@ describe('MySQL57GraphDriver SQL, Concurrency Lock, Recovery & Parity', () => {
     await expect(
       driver.resolveLearningRecordUuid('pitfall', { identifier: 'Ambiguous Slug' }),
     ).rejects.toThrow(/disambiguate/);
+  });
+
+  it('supports paginated episodes, manual entity update, and same-group entity merge with edge dedup & INSERT IGNORE', async () => {
+    const nowStr = '2026-11-30 12:00:00.000';
+    mockState.nextHandler = (sql, params) => {
+      if (sql.includes('SELECT COUNT(*) AS cnt FROM episodic_nodes')) {
+        return [{ cnt: 7 }];
+      }
+      if (sql.includes('FROM episodic_nodes WHERE group_id IN')) {
+        return [
+          {
+            uuid: 'ep-3',
+            group_id: 'g1',
+            name: 'Episode 3',
+            labels_json: '[]',
+            source: 'text',
+            source_description: 'desc',
+            content: 'body 3',
+            valid_at: nowStr,
+            created_at: nowStr,
+            entity_edges_json: '[]',
+            episode_metadata_json: '{}',
+          },
+        ];
+      }
+      if (sql.includes('FROM entity_nodes WHERE uuid = ?')) {
+        const uuid = String(params[0]);
+        if (uuid === 'src-node') {
+          return [
+            {
+              uuid: 'src-node',
+              group_id: 'g1',
+              name: 'Zeus Alias',
+              labels_json: '["Entity","Deity"]',
+              summary: 'Alias summary',
+              attributes_json: '{"alias":"Jupiter","rank":1}',
+              created_at: nowStr,
+            },
+          ];
+        }
+        if (uuid === 'tgt-node') {
+          return [
+            {
+              uuid: 'tgt-node',
+              group_id: 'g1',
+              name: 'Zeus',
+              labels_json: '["Entity","Olympian"]',
+              summary: 'Primary summary',
+              attributes_json: '{"rank":2}',
+              created_at: nowStr,
+            },
+          ];
+        }
+        if (uuid === 'foreign-node') {
+          return [
+            {
+              uuid: 'foreign-node',
+              group_id: 'g2',
+              name: 'Odin',
+              labels_json: '["Entity"]',
+              summary: '',
+              attributes_json: '{}',
+              created_at: nowStr,
+            },
+          ];
+        }
+      }
+      if (sql.includes('FROM entity_edges WHERE source_node_uuid = ? OR target_node_uuid = ?')) {
+        const nodeId = String(params[0]);
+        if (nodeId === 'src-node') {
+          return [
+            // Self-loop once src -> tgt
+            {
+              uuid: 'edge-self',
+              group_id: 'g1',
+              source_node_uuid: 'src-node',
+              target_node_uuid: 'tgt-node',
+              name: 'SAME_AS',
+              fact: 'Alias same as Zeus',
+              episodes_json: '["ep-1"]',
+              attributes_json: '{}',
+              created_at: nowStr,
+              valid_at: nowStr,
+              invalid_at: null,
+              expired_at: null,
+              reference_time: nowStr,
+            },
+            // Duplicate edge with target's existing edge to olympus-node
+            {
+              uuid: 'edge-dup',
+              group_id: 'g1',
+              source_node_uuid: 'src-node',
+              target_node_uuid: 'olympus-node',
+              name: 'RULES',
+              fact: 'Rules Olympus',
+              episodes_json: '["ep-2"]',
+              attributes_json: '{}',
+              created_at: nowStr,
+              valid_at: nowStr,
+              invalid_at: null,
+              expired_at: null,
+              reference_time: nowStr,
+            },
+            // Unique edge moved cleanly to tgt-node
+            {
+              uuid: 'edge-move',
+              group_id: 'g1',
+              source_node_uuid: 'src-node',
+              target_node_uuid: 'hera-node',
+              name: 'MARRIED_TO',
+              fact: 'Married to Hera',
+              episodes_json: '["ep-3"]',
+              attributes_json: '{}',
+              created_at: nowStr,
+              valid_at: nowStr,
+              invalid_at: null,
+              expired_at: null,
+              reference_time: nowStr,
+            },
+          ];
+        }
+        if (nodeId === 'tgt-node') {
+          return [
+            {
+              uuid: 'edge-existing',
+              group_id: 'g1',
+              source_node_uuid: 'tgt-node',
+              target_node_uuid: 'olympus-node',
+              name: 'RULES',
+              fact: 'Rules Olympus',
+              episodes_json: '["ep-1"]',
+              attributes_json: '{}',
+              created_at: nowStr,
+              valid_at: nowStr,
+              invalid_at: null,
+              expired_at: null,
+              reference_time: nowStr,
+            },
+          ];
+        }
+      }
+      if (sql.startsWith('SELECT group_id, source_node_uuid, created_at FROM episodic_edges')) {
+        return [{ group_id: 'g1', source_node_uuid: 'ep-9', created_at: nowStr }];
+      }
+      if (sql.startsWith('SELECT source_node_uuid FROM episodic_edges')) {
+        return [];
+      }
+      if (sql.includes('FROM episodic_nodes WHERE uuid IN')) {
+        return [
+          {
+            uuid: 'ep-1',
+            group_id: 'g1',
+            name: 'Episode 1',
+            labels_json: '[]',
+            source: 'text',
+            source_description: 'desc',
+            content: 'body 1',
+            valid_at: nowStr,
+            created_at: nowStr,
+            entity_edges_json: '["edge-self","edge-dup","edge-move"]',
+            episode_metadata_json: '{}',
+          },
+        ];
+      }
+      if (sql.startsWith('SELECT group_id, source_node_uuid, created_at FROM community_edges')) {
+        return [{ group_id: 'g1', source_node_uuid: 'comm-1', created_at: nowStr }];
+      }
+      if (sql.startsWith('SELECT source_node_uuid FROM community_edges')) {
+        return [];
+      }
+      return [];
+    };
+
+    const driver = new MySQL57GraphDriver({ connectionString: 'mysql://u:p@localhost:3306/db' });
+    const eps = await driver.getEpisodicNodesByGroupIds(['g1'], 2, null, 4);
+    expect(eps).toHaveLength(1);
+    expect(await driver.countEpisodicNodes(['g1'])).toBe(7);
+
+    // Update without embedding leaves name_embedding untouched; update with embedding writes blob + dim
+    const updatedMeta = await driver.updateEntityNode('tgt-node', {
+      summary: 'Updated Zeus summary',
+      labels: ['God'],
+    });
+    expect(updatedMeta?.labels).toEqual(['Entity', 'God']);
+    await driver.updateEntityNode('tgt-node', {
+      name: 'Zeus Supreme',
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+    });
+
+    // Cross-group merge must reject
+    await expect(driver.mergeEntityNodes('src-node', 'foreign-node')).rejects.toThrow(
+      /across groups/,
+    );
+
+    const mergeRes = await driver.mergeEntityNodes('src-node', 'tgt-node', { mergeSummary: true });
+    expect(mergeRes).toEqual({
+      removed_uuid: 'src-node',
+      target_uuid: 'tgt-node',
+      group_id: 'g1',
+      moved_edges: 1,
+      deduplicated_edges: 1,
+      dropped_self_loops: 1,
+      moved_mentions: 1,
+      moved_communities: 1,
+    });
+
+    const queries = mockState.connections[0]!.queries;
+    const epPageQuery = queries.find((q) =>
+      q.sql.includes('FROM episodic_nodes WHERE group_id IN (?) ORDER BY created_at DESC, uuid DESC LIMIT ? OFFSET ?'),
+    );
+    expect(epPageQuery?.params).toEqual(['g1', 2, 4]);
+
+    const metaUpd = queries.find(
+      (q) => q.sql.startsWith('UPDATE entity_nodes SET name = ?, labels_json = ?, summary = ?, attributes_json = ? WHERE uuid = ?'),
+    );
+    expect(metaUpd).toBeTruthy();
+    const embedUpd = queries.find(
+      (q) => q.sql.includes('name_embedding = ?, embedding_dim = ? WHERE uuid = ?'),
+    );
+    expect(embedUpd).toBeTruthy();
+
+    expect(queries.some((q) => q.sql === 'START TRANSACTION')).toBe(true);
+    expect(queries.some((q) => q.sql === 'COMMIT')).toBe(true);
+    expect(
+      queries.some(
+        (q) => q.sql === 'DELETE FROM entity_edges WHERE uuid = ?' && q.params[0] === 'edge-self',
+      ),
+    ).toBe(true);
+    expect(
+      queries.some(
+        (q) =>
+          q.sql === 'UPDATE entity_edges SET episodes_json = ?, attributes_json = ?, valid_at = ? WHERE uuid = ?' &&
+          q.params[3] === 'edge-existing' &&
+          String(q.params[0]).includes('ep-2'),
+      ),
+    ).toBe(true);
+    expect(
+      queries.some(
+        (q) =>
+          q.sql === 'UPDATE episodic_nodes SET entity_edges_json = ? WHERE uuid = ?' &&
+          q.params[1] === 'ep-1' &&
+          !String(q.params[0]).includes('edge-self') &&
+          String(q.params[0]).includes('edge-existing'),
+      ),
+    ).toBe(true);
+    expect(
+      queries.some(
+        (q) =>
+          q.sql === 'UPDATE entity_edges SET source_node_uuid = ?, target_node_uuid = ? WHERE uuid = ?' &&
+          q.params[0] === 'tgt-node' &&
+          q.params[2] === 'edge-move',
+      ),
+    ).toBe(true);
+    expect(queries.some((q) => q.sql.includes('WHERE group_id = ? AND target_node_uuid = ?'))).toBe(
+      true,
+    );
+    expect(queries.some((q) => q.sql.includes('INSERT IGNORE INTO episodic_edges'))).toBe(true);
+    expect(queries.some((q) => q.sql.includes('INSERT IGNORE INTO community_edges'))).toBe(true);
+    expect(
+      queries.some(
+        (q) => q.sql === 'DELETE FROM entity_nodes WHERE uuid = ?' && q.params[0] === 'src-node',
+      ),
+    ).toBe(true);
+  });
+
+  it('generates MySQL 5.7-safe SQL for skill pagination, snapshot restore, feedback-boosted search, selective cleanup, and memory health audit', async () => {
+    const nowStr = '2026-11-30 12:00:00.000';
+    const oldStr = '2025-01-01 00:00:00.000';
+    mockState.nextHandler = (sql) => {
+      if (sql.includes('SHOW TABLES LIKE')) return [{ t: 'ok' }];
+      if (sql.includes('SELECT COUNT(*) AS cnt FROM agent_skills') && !sql.includes('GREATEST') && !sql.includes('failure_count >= 2')) {
+        return [{ cnt: 12 }];
+      }
+      if (sql.includes('FROM agent_skills') && sql.includes('LIMIT ? OFFSET ?')) {
+        return [
+          {
+            uuid: 'sk-p1',
+            group_id: 'g1',
+            slug: 'skill-page-1',
+            name: 'Skill Page 1',
+            description: 'Desc',
+            triggers_json: '[]',
+            tags_json: '["步骤记录"]',
+            content: 'Body',
+            version: 1,
+            changelog: '',
+            history_json: '[]',
+            status: 'active',
+            use_count: 2,
+            success_count: 2,
+            failure_count: 0,
+            last_used_at: nowStr,
+            created_at: nowStr,
+            updated_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('FROM agent_skills') && sql.includes('LIMIT 500')) {
+        return [
+          {
+            uuid: 'sk-bad',
+            group_id: 'g1',
+            slug: 'deploy-bad',
+            name: 'Deploy Pipeline Checklist',
+            description: 'Deploy pipeline steps',
+            triggers_json: '["deploy"]',
+            tags_json: '["步骤记录"]',
+            content: 'Deploy pipeline steps',
+            version: 1,
+            changelog: '',
+            history_json: '[]',
+            status: 'active',
+            use_count: 5,
+            success_count: 0,
+            failure_count: 5,
+            last_used_at: nowStr,
+            created_at: nowStr,
+            updated_at: nowStr,
+          },
+          {
+            uuid: 'sk-good',
+            group_id: 'g1',
+            slug: 'deploy-good',
+            name: 'Deploy Pipeline Checklist',
+            description: 'Deploy pipeline steps',
+            triggers_json: '["deploy"]',
+            tags_json: '["步骤记录"]',
+            content: 'Deploy pipeline steps',
+            version: 2,
+            changelog: '',
+            history_json: '[]',
+            status: 'active',
+            use_count: 6,
+            success_count: 6,
+            failure_count: 0,
+            last_used_at: nowStr,
+            created_at: nowStr,
+            updated_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes("AND status <> 'deprecated'")) {
+        return [{ uuid: 'sk-bad' }];
+      }
+      if (sql.includes('FROM entity_nodes WHERE uuid IN') && !sql.startsWith('SELECT uuid, group_id FROM')) {
+        return [
+          {
+            uuid: 'orphan-1',
+            group_id: 'g1',
+            name: 'LonelyNode',
+            labels_json: '["Entity"]',
+            summary: '',
+            attributes_json: '{}',
+            created_at: oldStr,
+          },
+          {
+            uuid: 'connected-x',
+            group_id: 'g1',
+            name: 'ConnectedNode',
+            labels_json: '["Entity"]',
+            summary: '',
+            attributes_json: '{}',
+            created_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('FROM entity_edges WHERE uuid IN') && !sql.startsWith('SELECT uuid, group_id FROM')) {
+        return [
+          {
+            uuid: 'inv-e1',
+            group_id: 'g1',
+            source_node_uuid: 'n1',
+            target_node_uuid: 'n2',
+            name: 'REPLACED',
+            fact: 'Old fact',
+            episodes_json: '[]',
+            attributes_json: '{}',
+            created_at: oldStr,
+            valid_at: oldStr,
+            invalid_at: nowStr,
+            expired_at: nowStr,
+            reference_time: oldStr,
+          },
+          {
+            uuid: 'active-x',
+            group_id: 'g1',
+            source_node_uuid: 'n1',
+            target_node_uuid: 'n2',
+            name: 'ACTIVE',
+            fact: 'Live fact',
+            episodes_json: '[]',
+            attributes_json: '{}',
+            created_at: nowStr,
+            valid_at: nowStr,
+            invalid_at: null,
+            expired_at: null,
+            reference_time: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('SELECT n.uuid') && sql.includes('FROM entity_nodes n') && sql.includes('WHERE n.uuid IN')) {
+        return [{ uuid: 'orphan-1' }];
+      }
+      if (sql.includes('SELECT uuid, group_id FROM entity_nodes WHERE uuid IN')) {
+        return [{ uuid: 'conflict-u1', group_id: 'other-group' }];
+      }
+      if (sql.includes('NOT EXISTS (SELECT 1 FROM entity_edges e1') && sql.includes('SELECT COUNT(*)')) {
+        return [{ cnt: 1 }];
+      }
+      if (sql.includes('NOT EXISTS (SELECT 1 FROM entity_edges e1')) {
+        return [{ uuid: 'orphan-1', group_id: 'g1', name: 'LonelyNode', created_at: oldStr }];
+      }
+      if (sql.includes('invalid_at IS NOT NULL OR expired_at IS NOT NULL') && sql.includes('SELECT COUNT(*)')) {
+        return [{ cnt: 1 }];
+      }
+      if (sql.includes('invalid_at IS NOT NULL OR expired_at IS NOT NULL')) {
+        return [
+          {
+            uuid: 'inv-e1',
+            group_id: 'g1',
+            name: 'REPLACED',
+            fact: 'Old fact',
+            invalid_at: nowStr,
+            expired_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('failure_count >= 2') && sql.includes('SELECT COUNT(*)')) {
+        return [{ cnt: 1 }];
+      }
+      if (sql.includes('failure_count >= 2')) {
+        return [
+          {
+            uuid: 'sk-bad',
+            group_id: 'g1',
+            slug: 'deploy-bad',
+            name: 'Deploy Bad',
+            version: 1,
+            use_count: 4,
+            success_count: 1,
+            failure_count: 3,
+            updated_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('GREATEST(COALESCE(last_used_at, updated_at), updated_at) < ?') && sql.includes('SELECT COUNT(*)')) {
+        return [{ cnt: 1 }];
+      }
+      if (sql.includes('GREATEST(COALESCE(last_used_at, updated_at), updated_at) < ?')) {
+        return [
+          {
+            uuid: 'sk-stale',
+            group_id: 'g1',
+            slug: 'old-skill',
+            name: 'Old Skill',
+            version: 1,
+            use_count: 0,
+            last_used_at: null,
+            updated_at: oldStr,
+          },
+        ];
+      }
+      return [];
+    };
+
+    const driver = new MySQL57GraphDriver({ connectionString: 'mysql://u:p@localhost:3306/db' });
+    const page = await driver.listSkills(['g1'], 'active', 5, 10);
+    expect(page).toHaveLength(1);
+    expect(await driver.countSkills(['g1'], 'active')).toBe(12);
+
+    await driver.restoreSkillSnapshot({
+      uuid: 'sk-restored',
+      group_id: 'g1',
+      slug: 'restored-slug',
+      name: 'Restored Skill',
+      description: 'Restored',
+      triggers: ['restore'],
+      tags: ['步骤记录'],
+      content: 'v2 body',
+      version: 2,
+      changelog: 'v2',
+      history: [{ version: 1, content: 'v1 body', changelog: 'init', updated_at: oldStr }],
+      status: 'active',
+      use_count: 3,
+      success_count: 3,
+      failure_count: 0,
+      last_used_at: new Date(),
+      embedding: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+    await driver.restorePitfallSnapshot({
+      uuid: 'pf-restored',
+      group_id: 'g1',
+      slug: 'restored-pit',
+      title: 'Restored Pitfall',
+      severity: 'high',
+      status: 'active',
+      symptom: 'S',
+      root_cause: 'R',
+      anti_pattern: 'A',
+      correct_pattern: 'C',
+      verify_command: '',
+      tags: ['故障排查'],
+      hit_count: 5,
+      embedding: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+    await driver.restoreDesignBlueprintSnapshot({
+      uuid: 'bp-restored',
+      group_id: 'g1',
+      slug: 'restored-bp',
+      title: 'Restored Blueprint',
+      status: 'active',
+      superseded_by: '',
+      context: 'C',
+      options_considered: 'Opt A',
+      decision: 'D',
+      guardrails: 'G',
+      tags: ['程序架构'],
+      version: 4,
+      embedding: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+    await driver.restoreUserProfileSnapshot({
+      uuid: 'up-restored',
+      group_id: 'g1',
+      category: 'preference',
+      trait_key: 'lang',
+      trait_value: 'zh-CN',
+      confidence: 95,
+      evidence_count: 7,
+      source_note: 'import',
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+    await driver.restoreSessionDigestSnapshot({
+      uuid: 'sd-restored',
+      group_id: 'g1',
+      session_id: 'sess-1',
+      title: 'Restored Session',
+      summary: 'Summary',
+      transcript_excerpt: '',
+      key_decisions: [],
+      skills_used: [],
+      created_at: new Date(),
+      updated_at: new Date(),
+    });
+
+    const ranked = await driver.searchSkillsPaged('Deploy Pipeline', {
+      groupIds: ['g1'],
+      limit: 1,
+      offset: 0,
+    });
+    expect(ranked.total).toBe(2);
+    expect(ranked.hits[0]?.skill.slug).toBe('deploy-good');
+
+    expect(await driver.deprecateSkillsByUuids(['sk-bad'])).toBe(1);
+    expect(await driver.deleteOrphanEntityNodesByUuids(['orphan-1', 'connected-x'], ['g1'])).toEqual({
+      deletedCount: 1,
+      forbiddenGroup: false,
+    });
+    expect(await driver.deleteInvalidatedEntityEdgesByUuids(['inv-e1', 'active-x'], ['g1'])).toEqual({
+      deletedCount: 1,
+      forbiddenGroup: false,
+    });
+    const conflicts = await driver.findCrossGroupUuidConflicts([
+      { table: 'entity_nodes', items: [{ uuid: 'conflict-u1', group_id: 'g1' }] },
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toEqual({ table: 'entity_nodes', uuid: 'conflict-u1' });
+    await driver.clearGroupLearningAndOntology(['g1']);
+
+    const health = await driver.getMemoryHealthReport(['g1'], 60);
+    expect(health.stale_days).toBe(60);
+    expect(health.counts).toEqual({
+      orphan_nodes: 1,
+      invalidated_edges: 1,
+      low_success_skills: 1,
+      stale_skills: 1,
+    });
+    expect(health.orphan_nodes[0]?.uuid).toBe('orphan-1');
+    expect(health.invalidated_edges[0]?.uuid).toBe('inv-e1');
+    expect(health.invalidated_edges[0]?.expired_at).toBeTruthy();
+    expect(health.low_success_skills[0]?.slug).toBe('deploy-bad');
+    expect(health.stale_skills[0]?.slug).toBe('old-skill');
+
+    const queries = mockState.connections[0]!.queries;
+    // Assert zero MySQL 8-only CTE or window syntax across all generated queries
+    for (const q of queries) {
+      expect(q.sql).not.toMatch(/\bWITH\s+RECURSIVE\b/i);
+      expect(q.sql).not.toMatch(/\bOVER\s*\(/i);
+    }
+    expect(
+      queries.some((q) => q.sql.includes('INSERT INTO agent_skills') && q.sql.includes('ON DUPLICATE KEY UPDATE')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes('INSERT INTO pitfall_records') && q.sql.includes('hit_count = VALUES(hit_count)')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes('INSERT INTO design_blueprints') && q.sql.includes('version = VALUES(version)')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes('INSERT INTO user_profiles') && q.sql.includes('evidence_count = VALUES(evidence_count)')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes('NOT EXISTS (SELECT 1 FROM entity_edges e1 WHERE e1.group_id = n.group_id')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes('GREATEST(COALESCE(last_used_at, updated_at), updated_at) < ?')),
+    ).toBe(true);
+    expect(
+      queries.some((q) => q.sql.includes("UPDATE agent_skills SET status = 'deprecated'")),
+    ).toBe(true);
+    expect(queries.some((q) => q.sql.includes('DELETE FROM agent_skills WHERE group_id IN'))).toBe(
+      true,
+    );
+  });
+
+  it('does not leak inTransaction when beginTransaction fails and rolls back on mid-transaction error', async () => {
+    const nowStr = '2026-11-30 12:00:00.000';
+    mockState.nextHandler = (sql, params) => {
+      if (sql.startsWith('SELECT') && sql.includes('FROM entity_nodes WHERE uuid = ?')) {
+        const uuid = String(params[0]);
+        return [
+          {
+            uuid,
+            group_id: 'g1',
+            name: uuid,
+            labels_json: '["Entity"]',
+            summary: '',
+            attributes_json: '{}',
+            created_at: nowStr,
+          },
+        ];
+      }
+      if (sql === 'DELETE FROM entity_nodes WHERE uuid = ?') {
+        throw new Error('simulated mid-tx write failure');
+      }
+      return [];
+    };
+
+    const driver = new MySQL57GraphDriver({ connectionString: 'mysql://u:p@localhost:3306/db' });
+    // First establish connection, then fail beginTransaction once: must NOT leak inTransaction=true
+    expect(await driver.countEpisodicNodes(['g1'])).toBe(0);
+    mockState.connections[0]!.failBeginOnce = true;
+    await expect(driver.mergeEntityNodes('tx-src', 'tx-tgt')).rejects.toThrow(
+      /simulated beginTransaction disconnect/,
+    );
+    // Transient recovery still works right after failed beginTransaction
+    mockState.connections[0]!.failNextTransientOnce = true;
+    expect(await driver.countEpisodicNodes(['g1'])).toBe(0);
+    expect(mockState.createCalls).toBe(2);
+
+    // Next, fail mid-transaction on DELETE entity_nodes: must issue ROLLBACK (not COMMIT) and reset inTransaction
+    await expect(driver.mergeEntityNodes('tx-src', 'tx-tgt')).rejects.toThrow(
+      /simulated mid-tx write failure/,
+    );
+    const queries = mockState.connections[1]!.queries;
+    expect(queries.some((q) => q.sql === 'START TRANSACTION')).toBe(true);
+    expect(queries.some((q) => q.sql === 'ROLLBACK')).toBe(true);
+    expect(queries.some((q) => q.sql === 'COMMIT')).toBe(false);
+
+    // Subsequent queries recover normally after rollback (inTransaction flag was reset)
+    mockState.connections[1]!.failNextTransientOnce = true;
+    const countAfter = await driver.countEpisodicNodes(['g1']);
+    expect(countAfter).toBe(0);
+    expect(mockState.createCalls).toBe(3);
   });
 });

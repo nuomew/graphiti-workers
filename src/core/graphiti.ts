@@ -263,9 +263,12 @@ export class GraphitiEngine {
 
     let episode: EpisodicNode;
     if (input.uuid) {
-      const existing = await this.driver.getEpisodicNodeByUuid(input.uuid, input.group_id);
-      if (existing) {
-        episode = existing;
+      const existingAnyGroup = await this.driver.getEpisodicNodeByUuid(input.uuid, null);
+      if (existingAnyGroup && existingAnyGroup.group_id !== input.group_id) {
+        throw new Error(`Episode UUID '${input.uuid}' already belongs to another group`);
+      }
+      if (existingAnyGroup) {
+        episode = existingAnyGroup;
       } else {
         episode = {
           uuid: input.uuid,

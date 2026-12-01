@@ -11,6 +11,7 @@ import {
   parseMysqlUri,
   readRuntimeConfig,
   recordPasscodeFailure,
+  redactErrorSecrets,
   saveRuntimeConfig,
 } from '../src/runtime/config-store.js';
 import type { CfSqlStorageLike } from '../src/runtime/group-queue.js';
@@ -98,7 +99,7 @@ async function callMcpJsonRpc(
   return { status: res.status, json: (await res.json()) as Record<string, unknown> };
 }
 
-describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
+describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
   it('enforces Bearer API_AUTH_TOKEN while keeping /health accessible', async () => {
     const driver = new InMemoryMySQL57Driver();
     const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
@@ -127,12 +128,12 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(okAuth.status).toBe(200);
   });
 
-  it('registers all 13 upstream MCP tools and executes them end-to-end over Streamable HTTP', async () => {
+  it('registers all 26 MCP tools and executes them end-to-end over Streamable HTTP', async () => {
     const driver = new InMemoryMySQL57Driver();
     const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
     const env: Env = { DEFAULT_GROUP_ID: 'myth' };
 
-    // 1. tools/list must contain all 13 upstream + 8 learning-loop + 3 engineering-compounding tools (24 total)
+    // 1. tools/list must contain all 13 upstream + 8 learning-loop + 5 ops/compounding tools (26 total)
     const listRes = await callMcpJsonRpc(app, env, {
       jsonrpc: '2.0',
       id: 1,
@@ -1092,10 +1093,18 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
   });
 
   it('hard-blocks / with 401 gate HTML on fresh computers even when API_AUTH_TOKEN is active, and persists settings in D1', async () => {
-    // Minimal in-memory D1 double verifying real SQL table creation & persistence
+    // Minimal in-memory D1 double verifying real SQL table creation & persistence.
+    // Emulates Cloudflare D1 `exec()` line-splitting behavior so multi-line DDL cannot regress silently.
     const d1Rows = new Map<string, { config_key: string; value_json: string; updated_at: string }>();
+    let d1TableCreated = false;
+    let d1ExecCalls = 0;
     const fakeD1: D1DatabaseLike = {
-      async exec() {
+      async exec(query: string) {
+        d1ExecCalls++;
+        if (query.includes('\n')) {
+          const firstLine = query.split('\n')[0] ?? '';
+          throw new Error(`D1_EXEC_ERROR: Error in line 1: ${firstLine}: incomplete input: SQLITE_ERROR`);
+        }
         return { count: 1 };
       },
       prepare(query: string): D1PreparedStatementLike {
@@ -1106,6 +1115,7 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
             return stmt;
           },
           async first<T = Record<string, unknown>>() {
+            if (!d1TableCreated) throw new Error('no such table: runtime_config');
             if (/SELECT\s+value_json/i.test(query)) {
               const row = d1Rows.get(String(bound[0] ?? ''));
               return (row ? { value_json: row.value_json } : null) as T | null;
@@ -1113,6 +1123,12 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
             return null;
           },
           async run() {
+            if (/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+runtime_config/i.test(query)) {
+              expect(query).not.toContain('\n');
+              d1TableCreated = true;
+              return { success: true };
+            }
+            if (!d1TableCreated) throw new Error('no such table: runtime_config');
             if (/INSERT\s+INTO\s+runtime_config/i.test(query)) {
               d1Rows.set(String(bound[0]), {
                 config_key: String(bound[0]),
@@ -1288,6 +1304,8 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     );
     expect(logoutRes.status).toBe(200);
     expect(logoutRes.headers.get('set-cookie')).toContain('Max-Age=0');
+    expect(d1TableCreated).toBe(true);
+    expect(d1ExecCalls).toBe(0);
   });
 
   it('includes learning-only groups (skills, pitfalls, blueprints) in /api/groups and /api/status', async () => {
@@ -1644,9 +1662,14 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     // 2. D1 + DO full-snapshot sync with retry on transient DO error, preserving snapshot if D1 goes unavailable
     const d1Rows = new Map<string, string>();
+    let d1TableCreated = false;
     let d1Unavailable = false;
     const fakeD1: D1DatabaseLike = {
-      async exec() {
+      async exec(query: string) {
+        if (query.includes('\n')) {
+          const firstLine = query.split('\n')[0] ?? '';
+          throw new Error(`D1_EXEC_ERROR: Error in line 1: ${firstLine}: incomplete input: SQLITE_ERROR`);
+        }
         return { count: 1 };
       },
       prepare(query: string): D1PreparedStatementLike {
@@ -1658,6 +1681,7 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
           },
           async first<T = Record<string, unknown>>() {
             if (d1Unavailable) throw new Error('D1 temporarily unavailable');
+            if (!d1TableCreated) throw new Error('no such table: runtime_config');
             if (/SELECT\s+value_json/i.test(query)) {
               const raw = d1Rows.get(String(bound[0] ?? ''));
               return (raw ? { value_json: raw } : null) as T | null;
@@ -1665,6 +1689,13 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
             return null;
           },
           async run() {
+            if (d1Unavailable) throw new Error('D1 temporarily unavailable');
+            if (/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+runtime_config/i.test(query)) {
+              expect(query).not.toContain('\n');
+              d1TableCreated = true;
+              return { success: true };
+            }
+            if (!d1TableCreated) throw new Error('no such table: runtime_config');
             if (/INSERT\s+INTO\s+runtime_config/i.test(query)) {
               d1Rows.set(String(bound[0]), String(bound[1]));
             }
@@ -2089,5 +2120,1873 @@ describe('All 13 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     } finally {
       await clearPasscodeRateLimit(noDoEnv, '__global_passcode__');
     }
+  });
+
+  it('supports pagination, feedback-boosted skill recall, and non-destructive skill rollback', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
+    const env: Env = { DEFAULT_GROUP_ID: 'enh-g' };
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await callMcpJsonRpc(app, env, {
+        jsonrpc: '2.0',
+        id: Math.floor(Math.random() * 100000),
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const result = res.json.result as { isError?: boolean; content: Array<{ text: string }> };
+      return {
+        isError: Boolean(result?.isError),
+        text: result?.content?.[0]?.text ?? '',
+        data: result?.content?.[0]?.text
+          ? (() => {
+              try {
+                return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+              } catch {
+                return null;
+              }
+            })()
+          : null,
+      };
+    };
+
+    // Seed 5 episodes with staggered timestamps
+    for (let i = 1; i <= 5; i++) {
+      await driver.saveEpisodicNode({
+        uuid: `ep-pg-${i}`,
+        group_id: 'enh-g',
+        name: `Episode ${i}`,
+        labels: [],
+        source: 'text',
+        source_description: 'seed',
+        content: `Episode content ${i}`,
+        valid_at: new Date(Date.UTC(2026, 10, i)),
+        created_at: new Date(Date.UTC(2026, 10, i)),
+        entity_edges: [],
+        episode_metadata: null,
+      });
+    }
+
+    const epPage1 = await callTool('get_episodes', {
+      group_ids: ['enh-g'],
+      max_episodes: 2,
+      offset: 0,
+    });
+    const epPage2 = await callTool('get_episodes', {
+      group_ids: ['enh-g'],
+      max_episodes: 2,
+      offset: 2,
+    });
+    const epPage3 = await callTool('get_episodes', {
+      group_ids: ['enh-g'],
+      max_episodes: 2,
+      offset: 4,
+    });
+    expect(epPage1.data?.total).toBe(5);
+    expect(epPage1.data?.has_more).toBe(true);
+    expect((epPage1.data?.episodes as Array<{ uuid: string }>).map((e) => e.uuid)).toEqual([
+      'ep-pg-5',
+      'ep-pg-4',
+    ]);
+    expect((epPage2.data?.episodes as Array<{ uuid: string }>).map((e) => e.uuid)).toEqual([
+      'ep-pg-3',
+      'ep-pg-2',
+    ]);
+    expect(epPage2.data?.has_more).toBe(true);
+    expect((epPage3.data?.episodes as Array<{ uuid: string }>).map((e) => e.uuid)).toEqual([
+      'ep-pg-1',
+    ]);
+    expect(epPage3.data?.has_more).toBe(false);
+
+    // Seed 5 skills sharing a keyword; two have identical text to verify feedback boost ordering
+    for (let i = 1; i <= 3; i++) {
+      await driver.upsertSkill({
+        group_id: 'enh-g',
+        slug: `deploy-helper-${i}`,
+        name: `Cloudflare Deploy Helper ${i}`,
+        description: 'Cloudflare worker deploy steps',
+        triggers: ['deploy'],
+        tags: ['步骤记录'],
+        content: `Step list ${i}`,
+      });
+    }
+    const { skill: lowSkill } = await driver.upsertSkill({
+      group_id: 'enh-g',
+      slug: 'worker-release-low',
+      name: 'Worker Release Playbook',
+      description: 'Worker release playbook steps',
+      triggers: ['release'],
+      tags: ['步骤记录'],
+      content: 'Exact identical release content',
+    });
+    const { skill: highSkill } = await driver.upsertSkill({
+      group_id: 'enh-g',
+      slug: 'worker-release-high',
+      name: 'Worker Release Playbook',
+      description: 'Worker release playbook steps',
+      triggers: ['release'],
+      tags: ['步骤记录'],
+      content: 'Exact identical release content',
+    });
+
+    for (let i = 0; i < 4; i++) {
+      await driver.recordSkillFeedback(lowSkill.uuid, 'failure', ['enh-g']);
+      await driver.recordSkillFeedback(highSkill.uuid, 'success', ['enh-g']);
+    }
+
+    const rankedRes = await callTool('search_skills', {
+      query: 'Worker Release Playbook',
+      group_ids: ['enh-g'],
+      include_global: false,
+      limit: 5,
+      offset: 0,
+    });
+    const rankedSkills = rankedRes.data?.skills as Array<{ slug: string }>;
+    expect(rankedSkills[0]?.slug).toBe('worker-release-high');
+    expect(rankedSkills[1]?.slug).toBe('worker-release-low');
+
+    // Skill pagination without duplicates across pages
+    const skPage1 = await callTool('search_skills', {
+      query: '',
+      group_ids: ['enh-g'],
+      include_global: false,
+      limit: 2,
+      offset: 0,
+    });
+    const skPage2 = await callTool('search_skills', {
+      query: '',
+      group_ids: ['enh-g'],
+      include_global: false,
+      limit: 2,
+      offset: 2,
+    });
+    expect(skPage1.data?.total).toBe(5);
+    expect(skPage1.data?.has_more).toBe(true);
+    const page1Slugs = (skPage1.data?.skills as Array<{ slug: string }>).map((s) => s.slug);
+    const page2Slugs = (skPage2.data?.skills as Array<{ slug: string }>).map((s) => s.slug);
+    expect(page1Slugs).toHaveLength(2);
+    expect(page2Slugs).toHaveLength(2);
+    expect(page1Slugs.some((s) => page2Slugs.includes(s))).toBe(false);
+
+    // recall_guardrails exposes total_skills + has_more_skills + pagination nudge when capped
+    const guardRes = await callTool('recall_guardrails', {
+      task: '',
+      group_ids: ['enh-g'],
+      include_global: false,
+      limit: 2,
+    });
+    expect(guardRes.data?.total_skills).toBe(5);
+    expect(guardRes.data?.has_more_skills).toBe(true);
+    expect(
+      (guardRes.data?.nudges as string[]).some((w) => w.includes('search_skills')),
+    ).toBe(true);
+
+    // REST /api/learning/overview pagination
+    const overviewRes = await app.fetch(
+      new Request(
+        'http://localhost/api/learning/overview?group_id=enh-g&include_global=false&skills_limit=2&skills_offset=1',
+      ),
+      env,
+    );
+    expect(overviewRes.status).toBe(200);
+    const overviewJson = (await overviewRes.json()) as {
+      skills_total: number;
+      skills: Array<{ slug: string }>;
+    };
+    expect(overviewJson.skills_total).toBe(5);
+    expect(overviewJson.skills).toHaveLength(2);
+
+    // Skill version history detail & non-destructive rollback (v1 -> v2 -> rollback to v1 => v3)
+    const evolved = await driver.upsertSkill({
+      group_id: 'enh-g',
+      slug: 'rollback-demo',
+      name: 'Rollback Demo',
+      description: 'Demo rollback',
+      content: 'Line A\nLine B (v1)',
+      changelog: 'Initial v1',
+    });
+    await driver.upsertSkill({
+      group_id: 'enh-g',
+      slug: 'rollback-demo',
+      name: 'Rollback Demo',
+      description: 'Demo rollback',
+      content: 'Line A\nLine B (v2 broken)\nLine C',
+      changelog: 'Broken v2',
+    });
+
+    const detailRes = await app.fetch(
+      new Request(`http://localhost/api/learning/skills/${evolved.skill.uuid}`),
+      env,
+    );
+    expect(detailRes.status).toBe(200);
+    const detailJson = (await detailRes.json()) as {
+      skill: { version: number; history: Array<{ version: number; content: string }> };
+    };
+    expect(detailJson.skill.version).toBe(2);
+    expect(detailJson.skill.history).toHaveLength(1);
+    expect(detailJson.skill.history[0]?.version).toBe(1);
+
+    const rollbackRes = await app.fetch(
+      new Request(`http://localhost/api/learning/skills/${evolved.skill.uuid}/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_version: 1, changelog: 'Restore known-good v1' }),
+      }),
+      env,
+    );
+    expect(rollbackRes.status).toBe(200);
+    const rollbackJson = (await rollbackRes.json()) as {
+      rolled_back_to_version: number;
+      skill: { version: number; content: string; history: Array<{ version: number }> };
+    };
+    expect(rollbackJson.rolled_back_to_version).toBe(1);
+    expect(rollbackJson.skill.version).toBe(3);
+    expect(rollbackJson.skill.content).toBe('Line A\nLine B (v1)');
+    expect(rollbackJson.skill.history.map((h) => h.version)).toEqual([2, 1]);
+  });
+
+  it('supports secret-free JSON backup export/import, failed job replay, and manual entity edit/merge', async () => {
+    const srcDriver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const env: Env = {
+      DEFAULT_GROUP_ID: 'bk-g',
+      MYSQL_URI: 'mysql://root:topSecretMysqlPw@db.example.com:3306/graphiti',
+      OPENAI_API_KEY: 'sk-super-secret-openai-key',
+      API_AUTH_TOKEN: 'master-admin-secret-token',
+    };
+    const app = createApp({
+      driver: srcDriver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+    const authHeaders = {
+      Authorization: 'Bearer master-admin-secret-token',
+      'Content-Type': 'application/json',
+    };
+
+    // Seed rich graph + learning state in bk-g
+    const now = new Date('2026-11-30T10:00:00Z');
+    await srcDriver.saveEpisodicNode({
+      uuid: 'bk-ep-1',
+      group_id: 'bk-g',
+      name: 'Backup Ep 1',
+      labels: [],
+      source: 'text',
+      source_description: 'test',
+      content: 'Zeus rules Olympus',
+      valid_at: now,
+      created_at: now,
+      entity_edges: ['bk-edge-1'],
+      episode_metadata: null,
+    });
+    await srcDriver.saveEntityNode({
+      uuid: 'bk-n1',
+      group_id: 'bk-g',
+      name: 'Zeus',
+      labels: ['Entity', 'Deity'],
+      summary: 'King of gods',
+      attributes: { domain: 'sky' },
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await srcDriver.saveEntityNode({
+      uuid: 'bk-n2',
+      group_id: 'bk-g',
+      name: 'Zeus (Dup)',
+      labels: ['Entity', 'Olympian'],
+      summary: 'Alias record',
+      attributes: { symbol: 'lightning' },
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await srcDriver.saveEntityNode({
+      uuid: 'bk-n3',
+      group_id: 'bk-g',
+      name: 'Olympus',
+      labels: ['Entity', 'Place'],
+      summary: 'Mountain',
+      attributes: {},
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await srcDriver.saveEntityNode({
+      uuid: 'bk-n4',
+      group_id: 'bk-g',
+      name: 'Hera',
+      labels: ['Entity', 'Deity'],
+      summary: 'Queen of gods',
+      attributes: {},
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await srcDriver.saveEntityNode({
+      uuid: 'bk-foreign',
+      group_id: 'other-g',
+      name: 'Foreign',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await srcDriver.saveEntityEdge({
+      uuid: 'bk-edge-1',
+      group_id: 'bk-g',
+      source_node_uuid: 'bk-n1',
+      target_node_uuid: 'bk-n3',
+      name: 'RULES',
+      fact: 'Zeus rules Olympus',
+      fact_embedding: [0.5, 0.5, 0.5, 0.5],
+      episodes: ['bk-ep-1'],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await srcDriver.saveEntityEdge({
+      uuid: 'bk-edge-dup',
+      group_id: 'bk-g',
+      source_node_uuid: 'bk-n2',
+      target_node_uuid: 'bk-n3',
+      name: 'RULES',
+      fact: 'Zeus rules Olympus',
+      fact_embedding: [0.5, 0.5, 0.5, 0.5],
+      episodes: ['bk-ep-extra'],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await srcDriver.saveEntityEdge({
+      uuid: 'bk-edge-self',
+      group_id: 'bk-g',
+      source_node_uuid: 'bk-n2',
+      target_node_uuid: 'bk-n1',
+      name: 'ALIAS_OF',
+      fact: 'Zeus dup is Zeus',
+      fact_embedding: null,
+      episodes: [],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await srcDriver.saveEntityEdge({
+      uuid: 'bk-edge-move',
+      group_id: 'bk-g',
+      source_node_uuid: 'bk-n2',
+      target_node_uuid: 'bk-n4',
+      name: 'MARRIED_TO',
+      fact: 'Zeus is married to Hera',
+      fact_embedding: null,
+      episodes: ['bk-ep-1'],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await srcDriver.saveEpisodicEdgesBulk([
+      {
+        uuid: 'bk-ee-1',
+        group_id: 'bk-g',
+        source_node_uuid: 'bk-ep-1',
+        target_node_uuid: 'bk-n2',
+        created_at: now,
+      },
+    ]);
+
+    await srcDriver.upsertSkill({
+      group_id: 'bk-g',
+      slug: 'bk-skill',
+      name: 'Backup Skill',
+      description: 'v1',
+      content: 'v1 text',
+      tags: ['步骤记录'],
+    });
+    await srcDriver.upsertSkill({
+      group_id: 'bk-g',
+      slug: 'bk-skill',
+      name: 'Backup Skill',
+      description: 'v2',
+      content: 'v2 text',
+      tags: ['步骤记录'],
+      changelog: 'updated to v2',
+    });
+    await srcDriver.upsertPitfall({
+      group_id: 'bk-g',
+      slug: 'bk-pit',
+      title: 'Backup Pitfall',
+      symptom: 'S',
+      root_cause: 'R',
+      anti_pattern: 'A',
+      correct_pattern: 'C',
+    });
+    await srcDriver.upsertDesignBlueprint({
+      group_id: 'bk-g',
+      slug: 'bk-bp',
+      title: 'Backup Blueprint',
+      context: 'C',
+      decision: 'D',
+    });
+    await srcDriver.upsertUserProfileTrait({
+      group_id: 'bk-g',
+      category: 'preference',
+      trait_key: 'lang',
+      trait_value: 'zh-CN',
+    });
+    await srcDriver.saveSessionDigest({
+      group_id: 'bk-g',
+      session_id: 'bk-sess-1',
+      title: 'Backup Session',
+      summary: 'Completed backup test',
+    });
+
+    // 1. Manual entity edit & duplicate merge
+    const editRes = await app.fetch(
+      new Request('http://localhost/api/nodes/bk-n1', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: 'Zeus Prime',
+          labels: ['Deity', 'Leader'],
+          summary: 'Supreme king of gods',
+        }),
+      }),
+      env,
+    );
+    expect(editRes.status).toBe(200);
+    const editJson = (await editRes.json()) as { node: { name: string; labels: string[] } };
+    expect(editJson.node.name).toBe('Zeus Prime');
+    expect(editJson.node.labels).toContain('Leader');
+
+    const badCrossMerge = await app.fetch(
+      new Request('http://localhost/api/nodes/merge', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ source_uuid: 'bk-n2', target_uuid: 'bk-foreign' }),
+      }),
+      env,
+    );
+    expect(badCrossMerge.status).toBe(400);
+
+    const mergeRes = await app.fetch(
+      new Request('http://localhost/api/nodes/merge', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ source_uuid: 'bk-n2', target_uuid: 'bk-n1', merge_summary: true }),
+      }),
+      env,
+    );
+    expect(mergeRes.status).toBe(200);
+    const mergeJson = (await mergeRes.json()) as {
+      result: {
+        moved_edges: number;
+        deduplicated_edges: number;
+        dropped_self_loops: number;
+        moved_mentions: number;
+      };
+      target_node: { labels: string[]; summary: string };
+    };
+    expect(mergeJson.result.moved_edges).toBe(1);
+    expect(mergeJson.result.deduplicated_edges).toBe(1);
+    expect(mergeJson.result.dropped_self_loops).toBe(1);
+    expect(mergeJson.result.moved_mentions).toBe(1);
+    expect(mergeJson.target_node.labels).toContain('Olympian');
+    expect(mergeJson.target_node.summary).toContain('Alias record');
+    expect(await srcDriver.getEntityNodeByUuid('bk-n2')).toBeNull();
+    const survivingEdge = await srcDriver.getEntityEdgeByUuid('bk-edge-1');
+    expect(survivingEdge?.episodes).toContain('bk-ep-extra');
+
+    // 2. Secret-free JSON backup export & restore into fresh driver (merge + replace_groups)
+    const exportRes = await app.fetch(
+      new Request('http://localhost/api/backup/export?group_id=bk-g', { headers: authHeaders }),
+      env,
+    );
+    expect(exportRes.status).toBe(200);
+    const exportRaw = await exportRes.text();
+    expect(exportRaw).not.toContain('topSecretMysqlPw');
+    expect(exportRaw).not.toContain('sk-super-secret-openai-key');
+    expect(exportRaw).not.toContain('master-admin-secret-token');
+    expect(exportRaw).not.toContain('name_embedding');
+    expect(exportRaw).not.toContain('fact_embedding');
+    const backupPayload = JSON.parse(exportRaw) as { format: string; group_ids: string[] };
+    expect(backupPayload.format).toBe('graphiti-workers-backup/v1');
+    expect(backupPayload.group_ids).toEqual(['bk-g']);
+
+    const dstDriver = new InMemoryMySQL57Driver();
+    await dstDriver.saveEntityNode({
+      uuid: 'pre-existing-node',
+      group_id: 'bk-g',
+      name: 'PreExisting',
+      labels: ['Entity'],
+      summary: 'Should stay on merge and vanish on replace_groups',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    const dstApp = createApp({
+      driver: dstDriver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+
+    const mergeImportRes = await dstApp.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ backup: backupPayload, mode: 'merge' }),
+      }),
+      env,
+    );
+    expect(mergeImportRes.status).toBe(200);
+    expect(await dstDriver.getEntityNodeByUuid('pre-existing-node')).not.toBeNull();
+    expect((await dstDriver.getEntityNodeByUuid('bk-n1'))?.name).toBe('Zeus Prime');
+    const restoredSkill = await dstDriver.getSkillBySlugOrUuid('bk-skill', ['bk-g']);
+    expect(restoredSkill?.version).toBe(2);
+    expect(restoredSkill?.history).toHaveLength(1);
+    expect(await dstDriver.listPitfalls(['bk-g'], 'all', 10)).toHaveLength(1);
+    expect(await dstDriver.listDesignBlueprints(['bk-g'], 'all', 10)).toHaveLength(1);
+    expect(await dstDriver.listUserProfileTraits(['bk-g'], null)).toHaveLength(1);
+    expect(await dstDriver.listSessionDigests(['bk-g'], 10)).toHaveLength(1);
+
+    const replaceImportRes = await dstApp.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ backup: backupPayload, mode: 'replace_groups' }),
+      }),
+      env,
+    );
+    expect(replaceImportRes.status).toBe(200);
+    expect(await dstDriver.getEntityNodeByUuid('pre-existing-node')).toBeNull();
+    expect((await dstDriver.getEntityNodeByUuid('bk-n1'))?.name).toBe('Zeus Prime');
+
+    // 3. Failed ingestion job replay (with persisted content, legacy missing content, and running conflict)
+    const queuedPost = await app.fetch(
+      new Request('http://localhost/api/episodes', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: 'Replayable Ep',
+          episode_body: 'Zeus rules Olympus from the summit.',
+          group_id: 'bk-g',
+          sync: false,
+        }),
+      }),
+      env,
+    );
+    expect(queuedPost.status).toBe(202);
+    const queuedJson = (await queuedPost.json()) as { job_id: string };
+    const storedJob = await srcDriver.getIngestionJob(queuedJson.job_id);
+    expect(storedJob?.payload.content).toBe('Zeus rules Olympus from the summit.');
+
+    // Simulate failed state then retry
+    await srcDriver.updateIngestionJob(queuedJson.job_id, {
+      status: 'failed',
+      error_message: 'Transient timeout',
+      completed_at: new Date(),
+    });
+    const retryOk = await app.fetch(
+      new Request(`http://localhost/api/jobs/${queuedJson.job_id}/retry`, {
+        method: 'POST',
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(retryOk.status).toBe(202);
+    const retryJson = (await retryOk.json()) as { job_id: string; retried_from_job_id: string };
+    expect(retryJson.retried_from_job_id).toBe(queuedJson.job_id);
+    expect(retryJson.job_id).not.toBe(queuedJson.job_id);
+
+    // Legacy failed job without payload.content returns 400
+    await srcDriver.createIngestionJob({
+      job_id: 'legacy-failed-job',
+      group_id: 'bk-g',
+      job_type: 'episode',
+      status: 'failed',
+      workflow_instance_id: null,
+      payload: { name: 'Old Job', content_preview: 'truncated' },
+      result: null,
+      error_message: 'old error',
+      created_at: now,
+      started_at: now,
+      completed_at: now,
+    });
+    const retryLegacy = await app.fetch(
+      new Request('http://localhost/api/jobs/legacy-failed-job/retry', {
+        method: 'POST',
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(retryLegacy.status).toBe(400);
+
+    // Running job returns 409
+    await srcDriver.createIngestionJob({
+      job_id: 'running-job-1',
+      group_id: 'bk-g',
+      job_type: 'episode',
+      status: 'running',
+      workflow_instance_id: null,
+      payload: { name: 'Active', content: 'body' },
+      result: null,
+      error_message: null,
+      created_at: now,
+      started_at: now,
+      completed_at: null,
+    });
+    const retryRunning = await app.fetch(
+      new Request('http://localhost/api/jobs/running-job-1/retry', {
+        method: 'POST',
+        headers: authHeaders,
+      }),
+      env,
+    );
+    expect(retryRunning.status).toBe(409);
+  });
+
+  it('enforces MCP destructive soft-lock, scoped/read-only API tokens, and memory health audit cleanup', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const env: Env = {
+      DEFAULT_GROUP_ID: 'proj-a',
+      API_AUTH_TOKEN: 'primary-admin-tok',
+    };
+    const app = createApp({
+      driver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+    const adminHeaders = {
+      Authorization: 'Bearer primary-admin-tok',
+      'Content-Type': 'application/json',
+    };
+
+    // Seed data in proj-a and proj-b
+    const now = new Date();
+    const oldDate = new Date(Date.now() - 120 * 86400 * 1000);
+    await driver.saveEpisodicNode({
+      uuid: 'ep-a1',
+      group_id: 'proj-a',
+      name: 'Ep A1',
+      labels: [],
+      source: 'text',
+      source_description: '',
+      content: 'Alpha memory',
+      valid_at: now,
+      created_at: now,
+      entity_edges: [],
+      episode_metadata: null,
+    });
+    await driver.saveEntityNode({
+      uuid: 'node-a-connected',
+      group_id: 'proj-a',
+      name: 'ConnectedA',
+      labels: ['Entity'],
+      summary: 'Connected node',
+      attributes: {},
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'node-a-target',
+      group_id: 'proj-a',
+      name: 'TargetA',
+      labels: ['Entity'],
+      summary: 'Target node',
+      attributes: {},
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'node-a-orphan',
+      group_id: 'proj-a',
+      name: 'OrphanA',
+      labels: ['Entity'],
+      summary: 'Isolated node',
+      attributes: {},
+      name_embedding: null,
+      created_at: oldDate,
+    });
+    await driver.saveEntityNode({
+      uuid: 'node-b-secret',
+      group_id: 'proj-b',
+      name: 'SecretB',
+      labels: ['Entity'],
+      summary: 'Private to proj-b',
+      attributes: {},
+      name_embedding: [0.5, 0.5, 0.5, 0.5],
+      created_at: now,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'edge-a-active',
+      group_id: 'proj-a',
+      source_node_uuid: 'node-a-connected',
+      target_node_uuid: 'node-a-target',
+      name: 'USES',
+      fact: 'ConnectedA uses TargetA',
+      fact_embedding: [0.5, 0.5, 0.5, 0.5],
+      episodes: ['ep-a1'],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'edge-a-invalid',
+      group_id: 'proj-a',
+      source_node_uuid: 'node-a-connected',
+      target_node_uuid: 'node-a-target',
+      name: 'OLD_LINK',
+      fact: 'Obsolete fact',
+      fact_embedding: null,
+      episodes: [],
+      attributes: {},
+      created_at: oldDate,
+      valid_at: oldDate,
+      invalid_at: now,
+      expired_at: now,
+      reference_time: oldDate,
+    });
+    const { skill: failSkill } = await driver.upsertSkill({
+      group_id: 'proj-a',
+      slug: 'failing-skill-a',
+      name: 'Failing Skill A',
+      description: 'Needs rework',
+      content: 'Outdated steps',
+    });
+    await driver.recordSkillFeedback(failSkill.uuid, 'failure', ['proj-a']);
+    await driver.recordSkillFeedback(failSkill.uuid, 'failure', ['proj-a']);
+
+    await driver.restoreSkillSnapshot({
+      uuid: 'stale-skill-a',
+      group_id: 'proj-a',
+      slug: 'stale-skill-a',
+      name: 'Stale Skill A',
+      description: 'Unused for 120d',
+      triggers: [],
+      tags: [],
+      content: 'Old guide',
+      version: 1,
+      changelog: '',
+      history: [],
+      status: 'active',
+      use_count: 0,
+      success_count: 0,
+      failure_count: 0,
+      last_used_at: null,
+      embedding: null,
+      created_at: oldDate,
+      updated_at: oldDate,
+    });
+    await driver.upsertUserProfileTrait({
+      group_id: 'proj-a',
+      category: 'constraint',
+      trait_key: 'keep-me',
+      trait_value: 'yes',
+    });
+
+    // 1. Enable mcp_block_destructive and verify /mcp blocks all 5 destructive paths while /api/* admin succeeds
+    const lockRes = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({ mcp_block_destructive: true }),
+      }),
+      env,
+    );
+    expect(lockRes.status).toBe(200);
+
+    const callMcp = async (name: string, args: Record<string, unknown>, token: string) => {
+      const res = await callMcpJsonRpc(
+        app,
+        env,
+        {
+          jsonrpc: '2.0',
+          id: Math.floor(Math.random() * 100000),
+          method: 'tools/call',
+          params: { name, arguments: args },
+        },
+        token,
+      );
+      return {
+        status: res.status,
+        isError: Boolean((res.json.result as { isError?: boolean } | undefined)?.isError),
+        text:
+          (res.json.result as { content?: Array<{ text: string }> } | undefined)?.content?.[0]
+            ?.text ?? '',
+      };
+    };
+
+    for (const [tool, args] of [
+      ['clear_graph', { group_ids: ['proj-a'] }],
+      ['delete_episode', { uuid: 'ep-a1', group_id: 'proj-a' }],
+      ['delete_entity_edge', { uuid: 'edge-a-invalid', group_id: 'proj-a' }],
+      ['delete_learning_record', { kind: 'skill', uuid: failSkill.uuid, group_id: 'proj-a' }],
+      [
+        'upsert_user_profile',
+        {
+          group_id: 'proj-a',
+          traits: [{ category: 'constraint', trait_key: 'keep-me', delete: true }],
+        },
+      ],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const blocked = await callMcp(tool, args, 'primary-admin-tok');
+      expect(blocked.isError).toBe(true);
+      expect(blocked.text).toContain('mcp_block_destructive');
+    }
+
+    // 2. Create readonly & readwrite scoped tokens via PUT /api/config
+    const createRo = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: {
+            label: 'RO ProjA',
+            role: 'readonly',
+            allowed_groups: ['proj-a'],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(createRo.status).toBe(200);
+    const roJson = (await createRo.json()) as {
+      created_scoped_token: { id: string; token: string; block_destructive: boolean };
+    };
+    const roToken = roJson.created_scoped_token.token;
+    const roTokenId = roJson.created_scoped_token.id;
+    expect(roToken.startsWith('gw_tok_')).toBe(true);
+    expect(roJson.created_scoped_token.block_destructive).toBe(true);
+
+    const createRw = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: {
+            label: 'RW ProjA Safe',
+            role: 'readwrite',
+            allowed_groups: ['proj-a'],
+            block_destructive: true,
+          },
+        }),
+      }),
+      env,
+    );
+    expect(createRw.status).toBe(200);
+    const rwToken = (
+      (await createRw.json()) as { created_scoped_token: { token: string } }
+    ).created_scoped_token.token;
+    expect(rwToken.startsWith('gw_tok_')).toBe(true);
+
+    // Plaintext tokens are NEVER returned by GET /api/config and are redacted by redactErrorSecrets
+    const pubCfgRes = await app.fetch(
+      new Request('http://localhost/api/config', { headers: adminHeaders }),
+      env,
+    );
+    const pubCfgRaw = await pubCfgRes.text();
+    expect(pubCfgRaw).not.toContain(roToken);
+    expect(pubCfgRaw).not.toContain(rwToken);
+    expect(redactErrorSecrets(`Leak ${roToken} here`)).not.toContain(roToken);
+
+    // Readonly token: allowed read in proj-a, blocked writes, blocked proj-b, blocked /api/config
+    const roGraph = await app.fetch(
+      new Request('http://localhost/api/graph?group_id=proj-a', {
+        headers: { Authorization: `Bearer ${roToken}` },
+      }),
+      env,
+    );
+    expect(roGraph.status).toBe(200);
+
+    const roGraphB = await app.fetch(
+      new Request('http://localhost/api/graph?group_id=proj-b', {
+        headers: { Authorization: `Bearer ${roToken}` },
+      }),
+      env,
+    );
+    expect(roGraphB.status).toBe(403);
+
+    const roConfig = await app.fetch(
+      new Request('http://localhost/api/config', {
+        headers: { Authorization: `Bearer ${roToken}` },
+      }),
+      env,
+    );
+    expect(roConfig.status).toBe(403);
+
+    const roMutApi = await app.fetch(
+      new Request('http://localhost/api/episodes', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${roToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Nope', episode_body: 'Blocked', group_id: 'proj-a' }),
+      }),
+      env,
+    );
+    expect(roMutApi.status).toBe(403);
+
+    const roMcpRead = await callMcp('search_skills', { query: '', group_ids: ['proj-a'] }, roToken);
+    expect(roMcpRead.isError).toBe(false);
+
+    const roMcpWrite = await callMcp(
+      'add_memory',
+      { name: 'Nope', episode_body: 'Blocked', group_id: 'proj-a' },
+      roToken,
+    );
+    expect(roMcpWrite.isError).toBe(true);
+
+    const roMcpCross = await callMcp(
+      'search_nodes',
+      { query: 'SecretB', group_ids: ['proj-b'] },
+      roToken,
+    );
+    expect(roMcpCross.isError).toBe(true);
+
+    // Readwrite + block_destructive scoped token: can write proj-a, blocked proj-b, blocked replace_groups & /api/config
+    const rwWriteA = await callMcp(
+      'upsert_skill',
+      {
+        group_id: 'proj-a',
+        slug: 'rw-ok-skill',
+        name: 'RW Skill',
+        description: 'Allowed',
+        content: 'Steps',
+      },
+      rwToken,
+    );
+    expect(rwWriteA.isError).toBe(false);
+
+    const rwWriteB = await callMcp(
+      'upsert_skill',
+      {
+        group_id: 'proj-b',
+        slug: 'rw-bad-skill',
+        name: 'Denied',
+        description: 'Denied',
+        content: 'Steps',
+      },
+      rwToken,
+    );
+    expect(rwWriteB.isError).toBe(true);
+
+    const rwReplaceBackup = await app.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'replace_groups',
+          backup: {
+            format: 'graphiti-workers-backup/v1',
+            exported_at: now.toISOString(),
+            group_ids: ['proj-a'],
+            graph: {},
+            learning: {},
+          },
+        }),
+      }),
+      env,
+    );
+    expect(rwReplaceBackup.status).toBe(403);
+
+    const rwConfig = await app.fetch(
+      new Request('http://localhost/api/config', {
+        headers: { Authorization: `Bearer ${rwToken}` },
+      }),
+      env,
+    );
+    expect(rwConfig.status).toBe(403);
+
+    // Revoke readonly token -> immediate 401
+    const revokeRes = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({ revoke_scoped_token_id: roTokenId }),
+      }),
+      env,
+    );
+    expect(revokeRes.status).toBe(200);
+    const revokedUse = await app.fetch(
+      new Request('http://localhost/api/graph?group_id=proj-a', {
+        headers: { Authorization: `Bearer ${roToken}` },
+      }),
+      env,
+    );
+    expect(revokedUse.status).toBe(401);
+
+    // 3. Memory health audit & selective cleanup (as admin on /api/* even while mcp_block_destructive=true!)
+    const auditRes = await app.fetch(
+      new Request('http://localhost/api/health-audit?group_id=proj-a&stale_days=30', {
+        headers: adminHeaders,
+      }),
+      env,
+    );
+    expect(auditRes.status).toBe(200);
+    const auditJson = (await auditRes.json()) as {
+      counts: {
+        orphan_nodes: number;
+        invalidated_edges: number;
+        low_success_skills: number;
+        stale_skills: number;
+      };
+      orphan_nodes: Array<{ uuid: string }>;
+      invalidated_edges: Array<{ uuid: string }>;
+      low_success_skills: Array<{ uuid: string }>;
+      stale_skills: Array<{ uuid: string }>;
+    };
+    expect(auditJson.counts).toEqual({
+      orphan_nodes: 1,
+      invalidated_edges: 1,
+      low_success_skills: 1,
+      stale_skills: 1,
+    });
+    expect(auditJson.orphan_nodes[0]?.uuid).toBe('node-a-orphan');
+    expect(auditJson.invalidated_edges[0]?.uuid).toBe('edge-a-invalid');
+    expect(auditJson.low_success_skills[0]?.uuid).toBe(failSkill.uuid);
+    expect(auditJson.stale_skills[0]?.uuid).toBe('stale-skill-a');
+
+    for (const [action, uuids] of [
+      ['delete_orphan_nodes', ['node-a-orphan']],
+      ['delete_invalidated_edges', ['edge-a-invalid']],
+      ['deprecate_skills', [failSkill.uuid, 'stale-skill-a']],
+    ] as Array<[string, string[]]>) {
+      const cleanRes = await app.fetch(
+        new Request('http://localhost/api/health-audit/cleanup', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ action, uuids }),
+        }),
+        env,
+      );
+      expect(cleanRes.status).toBe(200);
+      const cleanJson = (await cleanRes.json()) as { affected_count: number };
+      expect(cleanJson.affected_count).toBe(uuids.length);
+    }
+
+    // Re-audit confirms 0 issues and healthy nodes/edges untouched
+    const postAuditRes = await app.fetch(
+      new Request('http://localhost/api/health-audit?group_id=proj-a&stale_days=30', {
+        headers: adminHeaders,
+      }),
+      env,
+    );
+    const postAuditJson = (await postAuditRes.json()) as {
+      counts: {
+        orphan_nodes: number;
+        invalidated_edges: number;
+        low_success_skills: number;
+        stale_skills: number;
+      };
+    };
+    expect(postAuditJson.counts).toEqual({
+      orphan_nodes: 0,
+      invalidated_edges: 0,
+      low_success_skills: 0,
+      stale_skills: 0,
+    });
+    expect(await driver.getEntityNodeByUuid('node-a-connected')).not.toBeNull();
+    expect(await driver.getEntityEdgeByUuid('edge-a-active')).not.toBeNull();
+  });
+
+  it('hardens URL-encoding auth gates (C1), cross-group UUID isolation (C2), backup idempotency & replace_groups (D1/D2), merge provenance (D3), and cleanup safety (M1/M5)', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const env: Env = {
+      DEFAULT_GROUP_ID: 'proj-a',
+      API_AUTH_TOKEN: 'primary-admin-tok',
+    };
+    const app = createApp({
+      driver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+    const adminHeaders = {
+      Authorization: 'Bearer primary-admin-tok',
+      'Content-Type': 'application/json',
+    };
+
+    // 0. Guard against admin self-lockout: adding scoped token without primary/passcode, clearing primary token, or clearing passcode while scoped tokens exist (M5 / N3)
+    const noAdminStore = new InMemoryRuntimeConfigStore();
+    const noAdminApp = createApp({
+      driver: new InMemoryMySQL57Driver(),
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore: noAdminStore,
+    });
+    const selfLockRes = await noAdminApp.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          add_scoped_token: { label: 'Self Lock', role: 'readonly', allowed_groups: ['proj-a'] },
+        }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(selfLockRes.status).toBe(400);
+
+    // Clearing stored primary token while scoped tokens remain (and no passcode) MUST return 400 ADMIN_CREDENTIAL_REQUIRED
+    const clearPrimarySetup = await noAdminApp.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_auth_token: 'stored-admin-primary-tok',
+          add_scoped_token: { label: 'Scoped Keep', role: 'readonly', allowed_groups: ['proj-a'] },
+        }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(clearPrimarySetup.status).toBe(200);
+    const clearPrimaryBlocked = await noAdminApp.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: {
+          Authorization: 'Bearer stored-admin-primary-tok',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ clear_api_auth_token: true }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(clearPrimaryBlocked.status).toBe(400);
+    expect(((await clearPrimaryBlocked.json()) as { code?: string }).code).toBe(
+      'ADMIN_CREDENTIAL_REQUIRED',
+    );
+
+    // Clearing console passcode when no primary token exists and scoped tokens remain MUST return 400 ADMIN_CREDENTIAL_REQUIRED
+    const passOnlyStore = new InMemoryRuntimeConfigStore();
+    const passOnlyApp = createApp({
+      driver: new InMemoryMySQL57Driver(),
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore: passOnlyStore,
+    });
+    const setPassRes = await passOnlyApp.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'admin-pass-999', remember_days: 7 }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(setPassRes.status).toBe(200);
+    const passCookie = setPassRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    expect(passCookie).toContain('graphiti_console_passcode=');
+    const addUnderPass = await passOnlyApp.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { Cookie: passCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          add_scoped_token: { label: 'Scoped Under Pass', role: 'readonly', allowed_groups: ['proj-a'] },
+        }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(addUnderPass.status).toBe(200);
+    const clearPassBlocked = await passOnlyApp.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { Cookie: passCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_passcode: true }),
+      }),
+      { DEFAULT_GROUP_ID: 'proj-a' },
+    );
+    expect(clearPassBlocked.status).toBe(400);
+    expect(((await clearPassBlocked.json()) as { code?: string }).code).toBe(
+      'ADMIN_CREDENTIAL_REQUIRED',
+    );
+
+    // 1. Blank label / weak custom token rejected (H2) & Cache-Control: no-store on config & backup export
+    const blankLabel = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: { label: '   ', role: 'readonly', allowed_groups: ['proj-a'] },
+        }),
+      }),
+      env,
+    );
+    expect(blankLabel.status).toBe(400);
+
+    const weakCustom = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: {
+            label: 'Weak Custom',
+            role: 'readonly',
+            token: 'short-bad-token',
+          },
+        }),
+      }),
+      env,
+    );
+    expect(weakCustom.status).toBe(400);
+
+    const cfgGet = await app.fetch(
+      new Request('http://localhost/api/config', { headers: adminHeaders }),
+      env,
+    );
+    expect(cfgGet.status).toBe(200);
+    expect(cfgGet.headers.get('cache-control')).toContain('no-store');
+
+    // Create scoped tokens for proj-a
+    const roCreate = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: {
+            label: 'RO Enc Test',
+            role: 'readonly',
+            allowed_groups: ['proj-a'],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(roCreate.status).toBe(200);
+    expect(roCreate.headers.get('cache-control')).toContain('no-store');
+    const roToken = (
+      (await roCreate.json()) as { created_scoped_token: { token: string } }
+    ).created_scoped_token.token;
+
+    const rwCreate = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          add_scoped_token: {
+            label: 'RW Safe Enc Test',
+            role: 'readwrite',
+            allowed_groups: ['proj-a'],
+            block_destructive: true,
+          },
+        }),
+      }),
+      env,
+    );
+    const rwToken = (
+      (await rwCreate.json()) as { created_scoped_token: { token: string } }
+    ).created_scoped_token.token;
+
+    // 2. C1: Percent-encoded path bypasses MUST be rejected with 401/403
+    for (const [path, method, token] of [
+      ['/%61pi/config', 'GET', roToken],
+      ['/api/%63onfig', 'GET', rwToken],
+      ['/api/%70asscode', 'PUT', rwToken],
+      ['/api/graph/%63lear', 'POST', rwToken],
+      ['/api/health-audit/%63leanup', 'POST', rwToken],
+      ['/api/nodes/%6derge', 'POST', rwToken],
+      ['/api/jobs/%72eset', 'POST', rwToken],
+    ] as Array<[string, string, string]>) {
+      const r = await app.fetch(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: method === 'GET' ? undefined : JSON.stringify({}),
+        }),
+        env,
+      );
+      expect(r.status).toBe(403);
+    }
+
+    // Also verify unauthenticated /%61pi/config is 401 (never falls through to static assets)
+    const unauthEncoded = await app.fetch(new Request('http://localhost/%61pi/config'), env);
+    expect(unauthEncoded.status).toBe(401);
+
+    // 3. H1: block_destructive token blocked on /api/nodes/merge and /api/jobs/reset
+    const rwMerge = await app.fetch(
+      new Request('http://localhost/api/nodes/merge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_uuid: 'a', target_uuid: 'b' }),
+      }),
+      env,
+    );
+    expect(rwMerge.status).toBe(403);
+
+    const rwResetJobs = await app.fetch(
+      new Request('http://localhost/api/jobs/reset', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: 'proj-a' }),
+      }),
+      env,
+    );
+    expect(rwResetJobs.status).toBe(403);
+
+    // 4. C2: Cross-group UUID hijack via backup import (409) & episode ingest + opaque cross-group MCP errors
+    const now = new Date();
+    const oldDate = new Date(Date.now() - 120 * 86400 * 1000);
+    await driver.saveEntityNode({
+      uuid: 'node-b-owned',
+      group_id: 'proj-b',
+      name: 'B Owned Node',
+      labels: ['Entity'],
+      summary: 'Original B',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    // Use a valid RFC 4122 UUID so POST /api/episodes passes Zod uuid() and truly hits core conflict guards!
+    const epBUuid = '11111111-1111-4111-8111-111111111111';
+    await driver.saveEpisodicNode({
+      uuid: epBUuid,
+      group_id: 'proj-b',
+      name: 'B Episode',
+      labels: [],
+      source: 'text',
+      source_description: '',
+      content: 'Private B content',
+      valid_at: now,
+      created_at: now,
+      entity_edges: [],
+      episode_metadata: null,
+    });
+
+    const hijackImport = await app.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'merge',
+          backup: {
+            format: 'graphiti-workers-backup/v1',
+            exported_at: now.toISOString(),
+            group_ids: ['proj-a'],
+            graph: {
+              entities: [
+                {
+                  uuid: 'node-b-owned',
+                  group_id: 'proj-a',
+                  name: 'Hijacked',
+                  labels: ['Entity'],
+                  summary: 'Overwritten',
+                  attributes: {},
+                  created_at: now.toISOString(),
+                },
+              ],
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(hijackImport.status).toBe(409);
+    expect((await driver.getEntityNodeByUuid('node-b-owned'))?.group_id).toBe('proj-b');
+
+    // N4: Scoped token backup importing a saga pointing at a foreign-group episode MUST be rejected
+    const sagaHijackImport = await app.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'merge',
+          backup: {
+            format: 'graphiti-workers-backup/v1',
+            exported_at: now.toISOString(),
+            group_ids: ['proj-a'],
+            graph: {
+              sagas: [
+                {
+                  uuid: '22222222-2222-4222-8222-222222222222',
+                  group_id: 'proj-a',
+                  name: 'Sneaky Saga',
+                  labels: ['Saga'],
+                  summary: '',
+                  first_episode_uuid: epBUuid,
+                  last_episode_uuid: null,
+                  last_summarized_at: null,
+                  last_summarized_episode_valid_at: null,
+                  created_at: now.toISOString(),
+                },
+              ],
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(sagaHijackImport.status).toBe(403);
+
+    // Episode cross-group UUID collision via POST /api/episodes (BOTH sync: true & sync: false) MUST hit conflict guard (409) without leaking proj-b
+    for (const syncFlag of [true, false]) {
+      const epHijack = await app.fetch(
+        new Request('http://localhost/api/episodes', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uuid: epBUuid,
+            name: 'Hijack Ep',
+            episode_body: 'Attempt overwrite',
+            group_id: 'proj-a',
+            sync: syncFlag,
+          }),
+        }),
+        env,
+      );
+      expect(epHijack.status).toBe(409);
+      const epHijackBody = await epHijack.text();
+      expect(epHijackBody).toContain('already belongs to another group');
+      expect(epHijackBody).not.toContain('Invalid uuid');
+      expect(epHijackBody).not.toContain('proj-b');
+    }
+    expect((await driver.getEpisodicNodeByUuid(epBUuid))?.group_id).toBe('proj-b');
+
+    // Opaque MCP error for foreign episode UUID (correct plural `episode_uuids` parameter hitting server handler!)
+    const foreignEpRead = await callMcpJsonRpc(
+      app,
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 777,
+        method: 'tools/call',
+        params: { name: 'get_episode_entities', arguments: { episode_uuids: [epBUuid] } },
+      },
+      roToken,
+    );
+    const foreignEpResult = foreignEpRead.json.result as {
+      isError?: boolean;
+      content?: Array<{ text: string }>;
+    };
+    expect(foreignEpResult?.isError).toBe(true);
+    const foreignEpText = foreignEpResult?.content?.[0]?.text ?? '';
+    expect(foreignEpText).toContain('not found');
+    expect(foreignEpText).not.toContain('proj-b');
+
+    // N2: REST UUID endpoints return opaque 404 (never 403 leaking foreign group_id)
+    const restForeignEp = await app.fetch(
+      new Request(`http://localhost/api/episodes/${epBUuid}/entities`, {
+        headers: { Authorization: `Bearer ${roToken}` },
+      }),
+      env,
+    );
+    expect(restForeignEp.status).toBe(404);
+    expect(await restForeignEp.text()).not.toContain('proj-b');
+
+    const restForeignNodePut = await app.fetch(
+      new Request('http://localhost/api/nodes/node-b-owned', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Renamed' }),
+      }),
+      env,
+    );
+    expect(restForeignNodePut.status).toBe(404);
+    expect(await restForeignNodePut.text()).not.toContain('proj-b');
+
+    // 5. M1: Selective health-audit cleanup MUST NOT delete active connected nodes or active edges!
+    await driver.saveEntityNode({
+      uuid: 'alive-1',
+      group_id: 'proj-a',
+      name: 'Alive1',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'alive-2',
+      group_id: 'proj-a',
+      name: 'Alive2',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'alive-edge',
+      group_id: 'proj-a',
+      source_node_uuid: 'alive-1',
+      target_node_uuid: 'alive-2',
+      name: 'LINKS',
+      fact: 'Alive1 links Alive2',
+      fact_embedding: null,
+      episodes: [],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+
+    const wrongNodeClean = await app.fetch(
+      new Request('http://localhost/api/health-audit/cleanup', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ action: 'delete_orphan_nodes', uuids: ['alive-1'] }),
+      }),
+      env,
+    );
+    expect(wrongNodeClean.status).toBe(200);
+    expect(((await wrongNodeClean.json()) as { affected_count: number }).affected_count).toBe(0);
+    expect(await driver.getEntityNodeByUuid('alive-1')).not.toBeNull();
+
+    const wrongEdgeClean = await app.fetch(
+      new Request('http://localhost/api/health-audit/cleanup', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ action: 'delete_invalidated_edges', uuids: ['alive-edge'] }),
+      }),
+      env,
+    );
+    expect(wrongEdgeClean.status).toBe(200);
+    expect(((await wrongEdgeClean.json()) as { affected_count: number }).affected_count).toBe(0);
+    expect(await driver.getEntityEdgeByUuid('alive-edge')).not.toBeNull();
+
+    // 6. Stale skill audit MUST NOT flag a skill whose last_used_at is old but updated_at is fresh
+    await driver.restoreSkillSnapshot({
+      uuid: 'freshly-revised-skill',
+      group_id: 'proj-a',
+      slug: 'freshly-revised-skill',
+      name: 'Freshly Revised',
+      description: 'Updated today',
+      triggers: [],
+      tags: [],
+      content: 'Fresh steps',
+      version: 2,
+      changelog: 'Refreshed today',
+      history: [],
+      status: 'active',
+      use_count: 1,
+      success_count: 1,
+      failure_count: 0,
+      last_used_at: oldDate,
+      embedding: null,
+      created_at: oldDate,
+      updated_at: now,
+    });
+    const freshAudit = await driver.getMemoryHealthReport(['proj-a'], 30);
+    expect(freshAudit.stale_skills.some((s) => s.uuid === 'freshly-revised-skill')).toBe(false);
+
+    // 7. D1/D2: Lossless idempotent backup import & replace_groups clearing stale learning assets
+    for (let i = 0; i < 4; i++) {
+      await driver.upsertPitfall({
+        group_id: 'proj-a',
+        slug: 'hit-five-pit',
+        title: 'Repeated Pitfall',
+        symptom: 'S',
+        root_cause: 'R',
+        anti_pattern: 'A',
+        correct_pattern: 'C',
+      });
+    }
+    await driver.upsertDesignBlueprint({
+      group_id: 'proj-a',
+      slug: 'ver-two-bp',
+      title: 'BP v1',
+      context: 'C',
+      decision: 'D1',
+    });
+    await driver.upsertDesignBlueprint({
+      group_id: 'proj-a',
+      slug: 'ver-two-bp',
+      title: 'BP v2',
+      context: 'C',
+      decision: 'D2',
+    });
+    await driver.upsertUserProfileTrait({
+      group_id: 'proj-a',
+      category: 'preference',
+      trait_key: 'style',
+      trait_value: 'concise',
+    });
+    await driver.upsertUserProfileTrait({
+      group_id: 'proj-a',
+      category: 'preference',
+      trait_key: 'style',
+      trait_value: 'concise',
+    });
+
+    const expRes = await app.fetch(
+      new Request('http://localhost/api/backup/export?group_id=proj-a', { headers: adminHeaders }),
+      env,
+    );
+    expect(expRes.status).toBe(200);
+    expect(expRes.headers.get('cache-control')).toContain('no-store');
+    const snapshot = (await expRes.json()) as Record<string, unknown>;
+
+    const targetDriver = new InMemoryMySQL57Driver();
+    await targetDriver.upsertPitfall({
+      group_id: 'proj-a',
+      slug: 'stale-target-pit',
+      title: 'Should vanish on replace_groups',
+      symptom: 'Old',
+      root_cause: 'Old',
+      anti_pattern: 'Old',
+      correct_pattern: 'Old',
+    });
+    await targetDriver.saveOntologyConfig({
+      group_id: 'proj-a',
+      entity_types: [{ name: 'StaleType', description: 'Old ontology' }],
+      edge_types: [],
+      edge_type_map: [],
+      updated_at: now,
+    });
+    const targetApp = createApp({
+      driver: targetDriver,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+      configStore,
+    });
+
+    // Invalid ontology identifier inside backup payload MUST be rejected with 400 (strict BackupOntologySchema)
+    const badOntologyRes = await targetApp.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          mode: 'merge',
+          backup: {
+            format: 'graphiti-workers-backup/v1',
+            exported_at: now.toISOString(),
+            group_ids: ['proj-a'],
+            graph: {
+              ontologies: [
+                {
+                  group_id: 'proj-a',
+                  entity_types: [{ name: 'bad name!', description: '' }],
+                  edge_types: [],
+                  edge_type_map: [],
+                  updated_at: now.toISOString(),
+                },
+              ],
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(badOntologyRes.status).toBe(400);
+
+    // Import twice with merge: counters MUST stay exact (hit_count=4, version=2, evidence_count=2)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const imp = await targetApp.fetch(
+        new Request('http://localhost/api/backup/import', {
+          method: 'POST',
+          headers: adminHeaders,
+          body: JSON.stringify({ backup: snapshot, mode: 'merge' }),
+        }),
+        env,
+      );
+      expect(imp.status).toBe(200);
+    }
+    const importedPit = (await targetDriver.listPitfalls(['proj-a'], 'all', 20)).find(
+      (p) => p.slug === 'hit-five-pit',
+    );
+    const importedBp = (await targetDriver.listDesignBlueprints(['proj-a'], 'all', 20)).find(
+      (b) => b.slug === 'ver-two-bp',
+    );
+    const importedTrait = (await targetDriver.listUserProfileTraits(['proj-a'], null)).find(
+      (t) => t.trait_key === 'style',
+    );
+    expect(importedPit?.hit_count).toBe(4);
+    expect(importedBp?.version).toBe(2);
+    expect(importedTrait?.evidence_count).toBe(2);
+    // Stale target pitfall still exists after merge
+    expect(
+      (await targetDriver.listPitfalls(['proj-a'], 'all', 20)).some(
+        (p) => p.slug === 'stale-target-pit',
+      ),
+    ).toBe(true);
+
+    // Now import with replace_groups: stale target pitfall & stale ontology MUST be cleared!
+    const rep = await targetApp.fetch(
+      new Request('http://localhost/api/backup/import', {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ backup: snapshot, mode: 'replace_groups' }),
+      }),
+      env,
+    );
+    expect(rep.status).toBe(200);
+    expect(
+      (await targetDriver.listPitfalls(['proj-a'], 'all', 20)).some(
+        (p) => p.slug === 'stale-target-pit',
+      ),
+    ).toBe(false);
+    expect(await targetDriver.getOntologyConfig('proj-a')).toBeNull();
+    expect(
+      (await targetDriver.listPitfalls(['proj-a'], 'all', 20)).find(
+        (p) => p.slug === 'hit-five-pit',
+      )?.hit_count,
+    ).toBe(4);
+
+    // 8. D3: mergeEntityNodes preserves active vs invalidated edge separation & episode provenance
+    await driver.saveEpisodicNode({
+      uuid: 'ep-merge-check',
+      group_id: 'proj-a',
+      name: 'Merge Ep',
+      labels: [],
+      source: 'text',
+      source_description: '',
+      content: 'Check provenance',
+      valid_at: now,
+      created_at: now,
+      entity_edges: ['e-merge-dup', 'e-merge-self', 'e-merge-invalid'],
+      episode_metadata: null,
+    });
+    await driver.saveEntityNode({
+      uuid: 'm-src',
+      group_id: 'proj-a',
+      name: 'MSrc',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'm-tgt',
+      group_id: 'proj-a',
+      name: 'MTgt',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'm-peer',
+      group_id: 'proj-a',
+      name: 'MPeer',
+      labels: ['Entity'],
+      summary: '',
+      attributes: {},
+      name_embedding: null,
+      created_at: now,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'e-merge-existing',
+      group_id: 'proj-a',
+      source_node_uuid: 'm-tgt',
+      target_node_uuid: 'm-peer',
+      name: 'CALLS',
+      fact: 'Calls peer',
+      fact_embedding: null,
+      episodes: ['ep-a1'],
+      attributes: { keep: true },
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'e-merge-dup',
+      group_id: 'proj-a',
+      source_node_uuid: 'm-src',
+      target_node_uuid: 'm-peer',
+      name: 'CALLS',
+      fact: 'Calls peer',
+      fact_embedding: null,
+      episodes: ['ep-merge-check'],
+      attributes: { extra: 1 },
+      created_at: oldDate,
+      valid_at: oldDate,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: oldDate,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'e-merge-invalid',
+      group_id: 'proj-a',
+      source_node_uuid: 'm-src',
+      target_node_uuid: 'm-peer',
+      name: 'CALLS',
+      fact: 'Calls peer',
+      fact_embedding: null,
+      episodes: ['ep-merge-check'],
+      attributes: {},
+      created_at: oldDate,
+      valid_at: oldDate,
+      invalid_at: now,
+      expired_at: now,
+      reference_time: oldDate,
+    });
+    await driver.saveEntityEdge({
+      uuid: 'e-merge-self',
+      group_id: 'proj-a',
+      source_node_uuid: 'm-src',
+      target_node_uuid: 'm-tgt',
+      name: 'SAME_AS',
+      fact: 'Self link',
+      fact_embedding: null,
+      episodes: ['ep-merge-check'],
+      attributes: {},
+      created_at: now,
+      valid_at: now,
+      invalid_at: null,
+      expired_at: null,
+      reference_time: now,
+    });
+
+    const mRes = await driver.mergeEntityNodes('m-src', 'm-tgt');
+    expect(mRes.deduplicated_edges).toBe(1);
+    expect(mRes.dropped_self_loops).toBe(1);
+    // Invalidated edge was NOT merged into active edge; it was moved separately!
+    expect(mRes.moved_edges).toBe(1);
+    expect((await driver.getEntityEdgeByUuid('e-merge-invalid'))?.source_node_uuid).toBe('m-tgt');
+    const keptEdge = await driver.getEntityEdgeByUuid('e-merge-existing');
+    expect(keptEdge?.attributes).toEqual({ extra: 1, keep: true });
+    expect(keptEdge?.valid_at?.getTime()).toBe(oldDate.getTime());
+    const syncedEp = await driver.getEpisodicNodeByUuid('ep-merge-check');
+    expect(syncedEp?.entity_edges).not.toContain('e-merge-self');
+    expect(syncedEp?.entity_edges).not.toContain('e-merge-dup');
+    expect(syncedEp?.entity_edges).toContain('e-merge-existing');
+    expect(syncedEp?.entity_edges).toContain('e-merge-invalid');
+
+    // 9. GET /api/jobs strips raw payload.content and exposes can_retry
+    await driver.createIngestionJob({
+      job_id: 'job-secret-body',
+      group_id: 'proj-a',
+      job_type: 'episode',
+      status: 'failed',
+      workflow_instance_id: null,
+      payload: {
+        name: 'Sensitive Body Job',
+        content: 'FULL_PRIVATE_CONTENT_SHOULD_NOT_LIST',
+        content_preview: 'FULL_PRIVATE_PREVIEW',
+      },
+      result: null,
+      error_message: 'timeout',
+      created_at: now,
+      started_at: now,
+      completed_at: now,
+    });
+    const jobsRes = await app.fetch(
+      new Request('http://localhost/api/jobs?group_id=proj-a', { headers: adminHeaders }),
+      env,
+    );
+    expect(jobsRes.status).toBe(200);
+    const jobsJson = (await jobsRes.json()) as {
+      jobs: Array<{ job_id: string; can_retry?: boolean; payload: Record<string, unknown> }>;
+    };
+    const listedJob = jobsJson.jobs.find((j) => j.job_id === 'job-secret-body');
+    expect(listedJob?.can_retry).toBe(true);
+    expect(listedJob?.payload.content).toBeUndefined();
+    expect(listedJob?.payload.content_preview).toBe('FULL_PRIVATE_PREVIEW');
   });
 });

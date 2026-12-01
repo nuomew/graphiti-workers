@@ -12,6 +12,7 @@ import type {
   CommunityNode,
   DesignBlueprint,
   EntityEdge,
+  EntityMergeResult,
   EntityNode,
   EpisodicEdge,
   EpisodicNode,
@@ -21,6 +22,7 @@ import type {
   IngestionJobRecord,
   IngestionJobStatus,
   LearningStats,
+  MemoryHealthReport,
   NeighborCount,
   NextEpisodeEdge,
   OntologyConfig,
@@ -38,10 +40,12 @@ import type {
   SkillStatus,
   UserProfileTrait,
 } from '../types/graph.js';
+import { validateNodeLabels } from '../types/graph.js';
 import {
   buildBlueprintSearchDocument,
   buildPitfallSearchDocument,
   buildSkillSearchDocument,
+  computeSkillFeedbackBoost,
   normalizeSkillSlug,
   PITFALL_SEVERITY_WEIGHT,
   pushSkillHistory,
@@ -150,6 +154,7 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     groupIds: string[],
     limit?: number | null,
     uuidCursor?: string | null,
+    offset?: number,
   ): Promise<EpisodicNode[]> {
     const set = new Set(groupIds);
     const cursorCreatedAt = uuidCursor ? (this.episodicNodes.get(uuidCursor)?.created_at ?? null) : null;
@@ -157,7 +162,10 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       (ep) => set.has(ep.group_id) && matchesCreatedAtCursor(ep.created_at, ep.uuid, cursorCreatedAt, uuidCursor),
     );
     list.sort((a, b) => b.created_at.getTime() - a.created_at.getTime() || compareUuidDesc(a.uuid, b.uuid));
-    if (limit !== null && limit !== undefined) list = list.slice(0, limit);
+    if (limit !== null && limit !== undefined) {
+      const start = offset && offset > 0 ? Math.floor(offset) : 0;
+      list = list.slice(start, start + limit);
+    }
     return list.map((ep) => ({ ...ep, entity_edges: [...ep.entity_edges], labels: [...ep.labels] }));
   }
 
@@ -166,8 +174,10 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     lastN: number,
     groupIds?: string[] | null,
     source?: EpisodeType | null,
+    offset = 0,
   ): Promise<EpisodicNode[]> {
     const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    const safeOffset = Math.max(0, Math.floor(offset));
     return Array.from(this.episodicNodes.values())
       .filter(
         (ep) =>
@@ -176,9 +186,23 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
           (!source || ep.source === source),
       )
       .sort((a, b) => b.valid_at.getTime() - a.valid_at.getTime() || b.created_at.getTime() - a.created_at.getTime())
-      .slice(0, lastN)
+      .slice(safeOffset, safeOffset + lastN)
       .reverse()
       .map((ep) => ({ ...ep, entity_edges: [...ep.entity_edges], labels: [...ep.labels] }));
+  }
+
+  async countEpisodicNodes(
+    groupIds?: string[] | null,
+    source?: EpisodeType | null,
+  ): Promise<number> {
+    const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    let count = 0;
+    for (const ep of this.episodicNodes.values()) {
+      if (groupSet && !groupSet.has(ep.group_id)) continue;
+      if (source && ep.source !== source) continue;
+      count++;
+    }
+    return count;
   }
 
   async getEpisodicNodesByEntityUuid(entityUuid: string): Promise<EpisodicNode[]> {
@@ -208,7 +232,9 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
   // Entity nodes
   async saveEntityNode(node: EntityNode): Promise<void> {
     const existing = this.entityNodes.get(node.uuid);
-    const blob = encodeVectorBlob(node.name_embedding) ?? existing?.blob ?? null;
+    const nameChanged = existing && existing.node.name !== node.name;
+    const blob =
+      encodeVectorBlob(node.name_embedding) ?? (nameChanged ? null : existing?.blob ?? null);
     const labels = Array.from(new Set(['Entity', ...(node.labels ?? [])]));
     this.entityNodes.set(node.uuid, {
       node: {
@@ -224,6 +250,224 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
 
   async saveEntityNodesBulk(nodes: EntityNode[]): Promise<void> {
     for (const n of nodes) await this.saveEntityNode(n);
+  }
+
+  async updateEntityNode(
+    uuid: string,
+    patch: {
+      name?: string;
+      summary?: string;
+      labels?: string[];
+      attributes?: Record<string, unknown>;
+      name_embedding?: number[] | null;
+    },
+  ): Promise<EntityNode | null> {
+    const entry = this.entityNodes.get(uuid);
+    if (!entry) return null;
+    const existing = entry.node;
+    const nextName = patch.name !== undefined ? patch.name.trim().slice(0, 191) : existing.name;
+    if (!nextName) {
+      throw new Error('Entity node name must be non-empty');
+    }
+    let nextLabels = [...existing.labels];
+    if (patch.labels !== undefined) {
+      validateNodeLabels(patch.labels);
+      nextLabels = Array.from(new Set(['Entity', ...patch.labels]));
+    }
+    const nextSummary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
+    const nextAttrs = patch.attributes !== undefined ? { ...patch.attributes } : { ...existing.attributes };
+    const nextBlob =
+      patch.name_embedding !== undefined ? encodeVectorBlob(patch.name_embedding) : entry.blob;
+
+    const updated: EntityNode = {
+      ...existing,
+      name: nextName,
+      labels: nextLabels,
+      summary: nextSummary,
+      attributes: nextAttrs,
+      name_embedding: null,
+    };
+    this.entityNodes.set(uuid, { node: updated, blob: nextBlob });
+    return this.materializeEntity({ node: updated, blob: nextBlob }, false);
+  }
+
+  async mergeEntityNodes(
+    sourceUuid: string,
+    targetUuid: string,
+    options?: { groupId?: string | null; mergeSummary?: boolean },
+  ): Promise<EntityMergeResult> {
+    if (sourceUuid === targetUuid) {
+      throw new Error('Cannot merge an entity node into itself');
+    }
+    const sourceEntry = this.entityNodes.get(sourceUuid);
+    const targetEntry = this.entityNodes.get(targetUuid);
+    if (!sourceEntry) throw new Error(`Source entity node '${sourceUuid}' not found`);
+    if (!targetEntry) throw new Error(`Target entity node '${targetUuid}' not found`);
+    const source = sourceEntry.node;
+    const target = targetEntry.node;
+    if (source.group_id !== target.group_id) {
+      throw new Error(
+        `Cannot merge nodes across groups ('${source.group_id}' vs '${target.group_id}')`,
+      );
+    }
+    if (options?.groupId && source.group_id !== options.groupId) {
+      throw new Error(`Entity nodes do not belong to group '${options.groupId}'`);
+    }
+
+    const edgeKey = (
+      src: string,
+      tgt: string,
+      name: string,
+      fact: string,
+      inactive: boolean,
+    ) =>
+      JSON.stringify([
+        src,
+        tgt,
+        name.trim().toLowerCase(),
+        fact.trim().toLowerCase(),
+        inactive ? 'inactive' : 'active',
+      ]);
+
+    const targetEdgeMap = new Map<string, { edge: EntityEdge; blob: Uint8Array | null }>();
+    const sourceEdges: Array<{ edge: EntityEdge; blob: Uint8Array | null }> = [];
+    for (const entry of this.entityEdges.values()) {
+      const e = entry.edge;
+      if (e.source_node_uuid === sourceUuid || e.target_node_uuid === sourceUuid) {
+        sourceEdges.push(entry);
+      } else if (e.source_node_uuid === targetUuid || e.target_node_uuid === targetUuid) {
+        targetEdgeMap.set(
+          edgeKey(
+            e.source_node_uuid,
+            e.target_node_uuid,
+            e.name,
+            e.fact,
+            Boolean(e.invalid_at || e.expired_at),
+          ),
+          entry,
+        );
+      }
+    }
+
+    let movedEdges = 0;
+    let deduplicatedEdges = 0;
+    let droppedSelfLoops = 0;
+    const droppedEdgeUuids = new Set<string>();
+    const replacedEdgeMap = new Map<string, string>();
+    const affectedEpisodeUuids = new Set<string>();
+
+    for (const entry of sourceEdges) {
+      const e = entry.edge;
+      const newSrc = e.source_node_uuid === sourceUuid ? targetUuid : e.source_node_uuid;
+      const newTgt = e.target_node_uuid === sourceUuid ? targetUuid : e.target_node_uuid;
+      for (const epId of e.episodes) affectedEpisodeUuids.add(epId);
+      if (newSrc === newTgt) {
+        this.entityEdges.delete(e.uuid);
+        droppedEdgeUuids.add(e.uuid);
+        droppedSelfLoops++;
+        continue;
+      }
+      const key = edgeKey(newSrc, newTgt, e.name, e.fact, Boolean(e.invalid_at || e.expired_at));
+      const existing = targetEdgeMap.get(key);
+      if (existing) {
+        existing.edge.episodes = Array.from(new Set([...existing.edge.episodes, ...e.episodes]));
+        existing.edge.attributes = { ...e.attributes, ...existing.edge.attributes };
+        if (e.valid_at && (!existing.edge.valid_at || e.valid_at.getTime() < existing.edge.valid_at.getTime())) {
+          existing.edge.valid_at = new Date(e.valid_at.getTime());
+        }
+        this.entityEdges.delete(e.uuid);
+        replacedEdgeMap.set(e.uuid, existing.edge.uuid);
+        deduplicatedEdges++;
+      } else {
+        e.source_node_uuid = newSrc;
+        e.target_node_uuid = newTgt;
+        targetEdgeMap.set(key, entry);
+        movedEdges++;
+      }
+    }
+
+    let movedMentions = 0;
+    const mentionEntries = Array.from(this.episodicEdges.entries());
+    for (const [key, edge] of mentionEntries) {
+      if (edge.target_node_uuid !== sourceUuid || edge.group_id !== source.group_id) continue;
+      affectedEpisodeUuids.add(edge.source_node_uuid);
+      this.episodicEdges.delete(key);
+      const newKey = `${edge.group_id}::${edge.source_node_uuid}::${targetUuid}`;
+      if (!this.episodicEdges.has(newKey)) {
+        this.episodicEdges.set(newKey, {
+          ...edge,
+          uuid: crypto.randomUUID(),
+          target_node_uuid: targetUuid,
+        });
+        movedMentions++;
+      }
+    }
+
+    // Keep episodicNodes.entity_edges synchronized with MySQL driver
+    if ((droppedEdgeUuids.size > 0 || replacedEdgeMap.size > 0) && affectedEpisodeUuids.size > 0) {
+      for (const epUuid of affectedEpisodeUuids) {
+        const ep = this.episodicNodes.get(epUuid);
+        if (!ep || ep.group_id !== source.group_id) continue;
+        const nextEdges: string[] = [];
+        const seen = new Set<string>();
+        for (const eid of ep.entity_edges) {
+          if (droppedEdgeUuids.has(eid)) continue;
+          const mapped = replacedEdgeMap.get(eid) ?? eid;
+          if (!seen.has(mapped)) {
+            seen.add(mapped);
+            nextEdges.push(mapped);
+          }
+        }
+        ep.entity_edges = nextEdges;
+      }
+    }
+
+    let movedCommunities = 0;
+    const commEntries = Array.from(this.communityEdges.entries());
+    for (const [key, edge] of commEntries) {
+      if (edge.target_node_uuid !== sourceUuid || edge.group_id !== source.group_id) continue;
+      this.communityEdges.delete(key);
+      const newKey = `${edge.group_id}::${edge.source_node_uuid}::${targetUuid}`;
+      if (!this.communityEdges.has(newKey)) {
+        this.communityEdges.set(newKey, {
+          ...edge,
+          uuid: crypto.randomUUID(),
+          target_node_uuid: targetUuid,
+        });
+        movedCommunities++;
+      }
+    }
+
+    const mergedLabels = Array.from(new Set(['Entity', ...target.labels, ...source.labels]));
+    const mergedAttributes = { ...source.attributes, ...target.attributes };
+    let mergedSummary = target.summary;
+    if (options?.mergeSummary !== false && source.summary.trim()) {
+      const srcSum = source.summary.trim();
+      if (!mergedSummary.trim()) {
+        mergedSummary = srcSum;
+      } else if (!mergedSummary.includes(srcSum)) {
+        mergedSummary = `${mergedSummary}\n${srcSum}`;
+      }
+    }
+
+    targetEntry.node = {
+      ...target,
+      labels: mergedLabels,
+      attributes: mergedAttributes,
+      summary: mergedSummary,
+    };
+    this.entityNodes.delete(sourceUuid);
+
+    return {
+      target_uuid: targetUuid,
+      removed_uuid: sourceUuid,
+      group_id: target.group_id,
+      moved_edges: movedEdges,
+      deduplicated_edges: deduplicatedEdges,
+      dropped_self_loops: droppedSelfLoops,
+      moved_mentions: movedMentions,
+      moved_communities: movedCommunities,
+    };
   }
 
   private materializeEntity(entry: { node: EntityNode; blob: Uint8Array | null }, withEmbedding = false): EntityNode {
@@ -323,7 +567,9 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
   // Entity edges
   async saveEntityEdge(edge: EntityEdge): Promise<void> {
     const existing = this.entityEdges.get(edge.uuid);
-    const blob = encodeVectorBlob(edge.fact_embedding) ?? existing?.blob ?? null;
+    const factChanged = existing && existing.edge.fact !== edge.fact;
+    const blob =
+      encodeVectorBlob(edge.fact_embedding) ?? (factChanged ? null : existing?.blob ?? null);
     this.entityEdges.set(edge.uuid, {
       edge: {
         ...edge,
@@ -427,6 +673,14 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     }
   }
 
+  async getEpisodicEdgesByGroupIds(groupIds?: string[] | null): Promise<EpisodicEdge[]> {
+    const set = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    return Array.from(this.episodicEdges.values())
+      .filter((e) => !set || set.has(e.group_id))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map((e) => ({ ...e, created_at: new Date(e.created_at.getTime()) }));
+  }
+
   async getMentionedNodesByEpisodeUuids(episodeUuids: string[]): Promise<EntityNode[]> {
     const epSet = new Set(episodeUuids);
     const nodeIds = new Set<string>();
@@ -447,7 +701,9 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
   // Communities
   async saveCommunityNode(node: CommunityNode): Promise<void> {
     const existing = this.communityNodes.get(node.uuid);
-    const blob = encodeVectorBlob(node.name_embedding) ?? existing?.blob ?? null;
+    const nameChanged = existing && existing.node.name !== node.name;
+    const blob =
+      encodeVectorBlob(node.name_embedding) ?? (nameChanged ? null : existing?.blob ?? null);
     this.communityNodes.set(node.uuid, {
       node: {
         ...node,
@@ -477,6 +733,14 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       .sort((a, b) => b.node.created_at.getTime() - a.node.created_at.getTime());
     if (limit !== null && limit !== undefined) list = list.slice(0, limit);
     return list.map((c) => ({ ...c.node, labels: [...c.node.labels] }));
+  }
+
+  async getCommunityEdgesByGroupIds(groupIds?: string[] | null): Promise<CommunityEdge[]> {
+    const set = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    return Array.from(this.communityEdges.values())
+      .filter((e) => !set || set.has(e.group_id))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map((e) => ({ ...e, created_at: new Date(e.created_at.getTime()) }));
   }
 
   async getCommunitiesByEntityUuids(entityUuids: string[]): Promise<CommunityNode[]> {
@@ -599,9 +863,25 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     this.hasEpisodeEdges.set(key, { ...edge, created_at: new Date(edge.created_at.getTime()) });
   }
 
+  async getHasEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<HasEpisodeEdge[]> {
+    const set = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    return Array.from(this.hasEpisodeEdges.values())
+      .filter((e) => !set || set.has(e.group_id))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map((e) => ({ ...e, created_at: new Date(e.created_at.getTime()) }));
+  }
+
   async saveNextEpisodeEdge(edge: NextEpisodeEdge): Promise<void> {
     const key = `${edge.group_id}::${edge.source_node_uuid}::${edge.target_node_uuid}`;
     this.nextEpisodeEdges.set(key, { ...edge, created_at: new Date(edge.created_at.getTime()) });
+  }
+
+  async getNextEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<NextEpisodeEdge[]> {
+    const set = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    return Array.from(this.nextEpisodeEdges.values())
+      .filter((e) => !set || set.has(e.group_id))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map((e) => ({ ...e, created_at: new Date(e.created_at.getTime()) }));
   }
 
   async repairSagaOnEpisodeRemoval(episodeUuid: string, groupId: string): Promise<void> {
@@ -1014,6 +1294,144 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     for (const [k, v] of this.nextEpisodeEdges.entries()) if (set.has(v.group_id)) this.nextEpisodeEdges.delete(k);
   }
 
+  async clearGroupLearningAndOntology(groupIds: string[]): Promise<void> {
+    if (groupIds.length === 0) return;
+    const set = new Set(groupIds);
+    for (const gid of groupIds) this.ontologies.delete(gid);
+    for (const [k, v] of this.skills.entries()) if (set.has(v.skill.group_id)) this.skills.delete(k);
+    for (const [k, v] of this.profileTraits.entries()) if (set.has(v.group_id)) this.profileTraits.delete(k);
+    for (const [k, v] of this.sessionDigests.entries()) if (set.has(v.group_id)) this.sessionDigests.delete(k);
+    for (const [k, v] of this.pitfalls.entries()) if (set.has(v.pitfall.group_id)) this.pitfalls.delete(k);
+    for (const [k, v] of this.blueprints.entries()) if (set.has(v.blueprint.group_id)) this.blueprints.delete(k);
+  }
+
+  async findCrossGroupUuidConflicts(
+    checks: Array<{
+      table:
+        | 'episodic_nodes'
+        | 'entity_nodes'
+        | 'entity_edges'
+        | 'episodic_edges'
+        | 'community_nodes'
+        | 'community_edges'
+        | 'saga_nodes'
+        | 'has_episode_edges'
+        | 'next_episode_edges'
+        | 'agent_skills'
+        | 'user_profiles'
+        | 'session_digests'
+        | 'pitfall_records'
+        | 'design_blueprints';
+      items: Array<{ uuid: string; group_id: string }>;
+    }>,
+  ): Promise<Array<{ table: string; uuid: string }>> {
+    const lookupGroup = (table: string, uuid: string): string | null => {
+      switch (table) {
+        case 'episodic_nodes':
+          return this.episodicNodes.get(uuid)?.group_id ?? null;
+        case 'entity_nodes':
+          return this.entityNodes.get(uuid)?.node.group_id ?? null;
+        case 'entity_edges':
+          return this.entityEdges.get(uuid)?.edge.group_id ?? null;
+        case 'episodic_edges':
+          for (const e of this.episodicEdges.values()) if (e.uuid === uuid) return e.group_id;
+          return null;
+        case 'community_nodes':
+          return this.communityNodes.get(uuid)?.node.group_id ?? null;
+        case 'community_edges':
+          for (const e of this.communityEdges.values()) if (e.uuid === uuid) return e.group_id;
+          return null;
+        case 'saga_nodes':
+          return this.sagaNodes.get(uuid)?.group_id ?? null;
+        case 'has_episode_edges':
+          for (const e of this.hasEpisodeEdges.values()) if (e.uuid === uuid) return e.group_id;
+          return null;
+        case 'next_episode_edges':
+          for (const e of this.nextEpisodeEdges.values()) if (e.uuid === uuid) return e.group_id;
+          return null;
+        case 'agent_skills':
+          return this.skills.get(uuid)?.skill.group_id ?? null;
+        case 'user_profiles':
+          return this.profileTraits.get(uuid)?.group_id ?? null;
+        case 'session_digests':
+          return this.sessionDigests.get(uuid)?.group_id ?? null;
+        case 'pitfall_records':
+          return this.pitfalls.get(uuid)?.pitfall.group_id ?? null;
+        case 'design_blueprints':
+          return this.blueprints.get(uuid)?.blueprint.group_id ?? null;
+        default:
+          return null;
+      }
+    };
+
+    const conflicts: Array<{ table: string; uuid: string }> = [];
+    for (const check of checks) {
+      const seen = new Map<string, string>();
+      for (const item of check.items) {
+        const prev = seen.get(item.uuid);
+        if (prev && prev !== item.group_id) {
+          conflicts.push({ table: check.table, uuid: item.uuid });
+        }
+        seen.set(item.uuid, item.group_id);
+        const existingGroup = lookupGroup(check.table, item.uuid);
+        if (existingGroup && existingGroup !== item.group_id) {
+          conflicts.push({ table: check.table, uuid: item.uuid });
+        }
+      }
+    }
+    return conflicts;
+  }
+
+  async deleteOrphanEntityNodesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }> {
+    if (uuids.length === 0) return { deletedCount: 0, forbiddenGroup: false };
+    const nodes = await this.getEntityNodesByUuids(uuids, null);
+    if (allowedGroups && allowedGroups.length > 0) {
+      const allowedSet = new Set(allowedGroups);
+      if (nodes.some((n) => !allowedSet.has(n.group_id))) {
+        return { deletedCount: 0, forbiddenGroup: true };
+      }
+    }
+    const connected = new Set<string>();
+    for (const { edge } of this.entityEdges.values()) {
+      connected.add(`${edge.group_id}::${edge.source_node_uuid}`);
+      connected.add(`${edge.group_id}::${edge.target_node_uuid}`);
+    }
+    for (const ee of this.episodicEdges.values()) {
+      connected.add(`${ee.group_id}::${ee.target_node_uuid}`);
+    }
+    const orphanUuids = nodes
+      .filter((n) => !connected.has(`${n.group_id}::${n.uuid}`))
+      .map((n) => n.uuid);
+    if (orphanUuids.length > 0) {
+      await this.deleteEntityNodesByUuids(orphanUuids);
+    }
+    return { deletedCount: orphanUuids.length, forbiddenGroup: false };
+  }
+
+  async deleteInvalidatedEntityEdgesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }> {
+    if (uuids.length === 0) return { deletedCount: 0, forbiddenGroup: false };
+    const edges = await this.getEntityEdgesByUuids(uuids, null);
+    if (allowedGroups && allowedGroups.length > 0) {
+      const allowedSet = new Set(allowedGroups);
+      if (edges.some((e) => !allowedSet.has(e.group_id))) {
+        return { deletedCount: 0, forbiddenGroup: true };
+      }
+    }
+    const invalidUuids = edges
+      .filter((e) => e.invalid_at !== null || e.expired_at !== null)
+      .map((e) => e.uuid);
+    if (invalidUuids.length > 0) {
+      await this.deleteEntityEdgesByUuids(invalidUuids);
+    }
+    return { deletedCount: invalidUuids.length, forbiddenGroup: false };
+  }
+
   async listGroupIds(): Promise<string[]> {
     const groups = new Set<string>();
     for (const v of this.entityNodes.values()) groups.add(v.node.group_id);
@@ -1131,16 +1549,28 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     return j ? { ...j } : null;
   }
 
-  async listIngestionJobs(groupId?: string | null, limit = 50): Promise<IngestionJobRecord[]> {
+  async listIngestionJobs(
+    groupId?: string | null,
+    limit = 50,
+    allowedGroups?: string[] | null,
+  ): Promise<IngestionJobRecord[]> {
+    const allowedSet = allowedGroups && allowedGroups.length > 0 ? new Set(allowedGroups) : null;
     return Array.from(this.jobs.values())
-      .filter((j) => !groupId || j.group_id === groupId)
+      .filter((j) => (!groupId || j.group_id === groupId) && (!allowedSet || allowedSet.has(j.group_id)))
       .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
-      .slice(0, limit);
+      .slice(0, Math.max(1, Math.floor(limit || 50)));
   }
 
   async getOntologyConfig(groupId: string): Promise<OntologyConfig | null> {
     const cfg = this.ontologies.get(groupId);
     return cfg ? structuredClone(cfg) : null;
+  }
+
+  async listOntologyConfigs(groupIds?: string[] | null): Promise<OntologyConfig[]> {
+    const set = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    return Array.from(this.ontologies.values())
+      .filter((cfg) => !set || set.has(cfg.group_id))
+      .map((cfg) => structuredClone(cfg));
   }
 
   async saveOntologyConfig(config: OntologyConfig): Promise<void> {
@@ -1249,6 +1679,54 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     return { created: true, skill: this.cloneSkill({ skill: createdSkill, blob }) };
   }
 
+  async restoreSkillSnapshot(skill: AgentSkill): Promise<void> {
+    const groupId = skill.group_id.trim().slice(0, 128) || 'main';
+    const slug = normalizeSkillSlug(skill.slug);
+    const byUuid = this.skills.get(skill.uuid);
+    let bySlugUuid: string | null = null;
+    for (const [uuid, entry] of this.skills.entries()) {
+      if (entry.skill.group_id === groupId && entry.skill.slug === slug) {
+        bySlugUuid = uuid;
+        break;
+      }
+    }
+    // Enforce MySQL 5.7 uq_skill_group_slug uniqueness without leaving duplicate entries
+    if (byUuid && bySlugUuid && bySlugUuid !== skill.uuid) {
+      this.skills.delete(bySlugUuid);
+    }
+    const existingEntry = byUuid ?? (bySlugUuid ? this.skills.get(bySlugUuid) : undefined);
+    const targetUuid = byUuid ? skill.uuid : bySlugUuid ?? skill.uuid;
+    const textChanged =
+      existingEntry &&
+      (existingEntry.skill.content !== skill.content.trim() ||
+        existingEntry.skill.name !== skill.name.trim().slice(0, 191));
+    const nextBlob =
+      encodeVectorBlob(skill.embedding) ?? (textChanged ? null : existingEntry?.blob ?? null);
+    const stored: AgentSkill = {
+      ...skill,
+      uuid: targetUuid,
+      group_id: groupId,
+      slug,
+      name: skill.name.trim().slice(0, 191),
+      description: skill.description.trim(),
+      triggers: sanitizeStringList(skill.triggers),
+      tags: sanitizeStringList(skill.tags),
+      content: skill.content.trim(),
+      version: Math.max(1, Math.floor(skill.version || 1)),
+      changelog: skill.changelog ?? '',
+      history: (skill.history ?? []).map((h) => ({ ...h })),
+      status: skill.status === 'deprecated' ? 'deprecated' : 'active',
+      use_count: Math.max(0, Math.floor(skill.use_count || 0)),
+      success_count: Math.max(0, Math.floor(skill.success_count || 0)),
+      failure_count: Math.max(0, Math.floor(skill.failure_count || 0)),
+      last_used_at: cloneDate(skill.last_used_at),
+      embedding: null,
+      created_at: new Date(skill.created_at.getTime()),
+      updated_at: new Date(skill.updated_at.getTime()),
+    };
+    this.skills.set(targetUuid, { skill: stored, blob: nextBlob });
+  }
+
   async getSkillBySlugOrUuid(
     identifier: string,
     groupIds?: string[] | null,
@@ -1278,16 +1756,44 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     groupIds?: string[] | null,
     status: SkillStatus | 'all' = 'active',
     limit = 100,
+    offset = 0,
   ): Promise<AgentSkill[]> {
     const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    const safeLimit = Math.max(0, Math.floor(limit));
+    const safeOffset = Math.max(0, Math.floor(offset));
     return Array.from(this.skills.values())
       .filter((e) => (!groupSet || groupSet.has(e.skill.group_id)) && (status === 'all' || e.skill.status === status))
-      .sort((a, b) => b.skill.updated_at.getTime() - a.skill.updated_at.getTime())
-      .slice(0, limit)
+      .sort(
+        (a, b) =>
+          b.skill.updated_at.getTime() - a.skill.updated_at.getTime() ||
+          b.skill.uuid.localeCompare(a.skill.uuid),
+      )
+      .slice(safeOffset, safeOffset + safeLimit)
       .map((e) => this.cloneSkill(e));
   }
 
-  async searchSkills(
+  async countSkills(
+    groupIds?: string[] | null,
+    status: SkillStatus | 'all' = 'active',
+    tags?: string[] | null,
+  ): Promise<number> {
+    const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    const requiredTags = sanitizeStringList(tags).map((t) => t.toLowerCase());
+    let count = 0;
+    for (const entry of this.skills.values()) {
+      const s = entry.skill;
+      if (groupSet && !groupSet.has(s.group_id)) continue;
+      if (status !== 'all' && s.status !== status) continue;
+      if (requiredTags.length > 0) {
+        const tagSet = new Set(s.tags.map((t) => t.toLowerCase()));
+        if (!requiredTags.some((t) => tagSet.has(t))) continue;
+      }
+      count++;
+    }
+    return count;
+  }
+
+  async searchSkillsPaged(
     query: string,
     options?: {
       groupIds?: string[] | null;
@@ -1295,9 +1801,11 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       queryVector?: number[] | null;
       includeDeprecated?: boolean;
       limit?: number;
+      offset?: number;
     },
-  ): Promise<SkillSearchHit[]> {
-    const limit = Math.min(Math.max(options?.limit ?? 10, 1), 50);
+  ): Promise<{ hits: SkillSearchHit[]; total: number }> {
+    const limit = Math.min(Math.max(options?.limit ?? 10, 1), 100);
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
     const groupSet = options?.groupIds && options.groupIds.length > 0 ? new Set(options.groupIds) : null;
     const requiredTags = sanitizeStringList(options?.tags).map((t) => t.toLowerCase());
     const trimmedQuery = query.trim();
@@ -1316,8 +1824,10 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
         if (!requiredTags.some((t) => tagSet.has(t))) continue;
       }
 
+      const feedbackBoost = computeSkillFeedbackBoost(skill);
+
       if (!trimmedQuery) {
-        hits.push({ skill, score: 1 });
+        hits.push({ skill, score: Math.max(0.1, 1 + feedbackBoost) });
         continue;
       }
 
@@ -1329,14 +1839,51 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
           vecScore = Math.max(0, dotProductNormalized(queryNorm, vec));
         }
       }
-      const combined = lexScore + vecScore * 4.0;
-      if (combined > 0.25) {
-        hits.push({ skill, score: combined });
+      const rawScore = lexScore + vecScore * 4.0;
+      if (rawScore > 0.25) {
+        hits.push({ skill, score: Math.max(0.01, rawScore + feedbackBoost) });
       }
     }
 
-    hits.sort((a, b) => b.score - a.score || b.skill.updated_at.getTime() - a.skill.updated_at.getTime());
-    return hits.slice(0, limit);
+    hits.sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.skill.updated_at.getTime() - a.skill.updated_at.getTime() ||
+        b.skill.uuid.localeCompare(a.skill.uuid),
+    );
+    return {
+      hits: hits.slice(offset, offset + limit),
+      total: hits.length,
+    };
+  }
+
+  async searchSkills(
+    query: string,
+    options?: {
+      groupIds?: string[] | null;
+      tags?: string[] | null;
+      queryVector?: number[] | null;
+      includeDeprecated?: boolean;
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<SkillSearchHit[]> {
+    const res = await this.searchSkillsPaged(query, options);
+    return res.hits;
+  }
+
+  async deprecateSkillsByUuids(uuids: string[]): Promise<number> {
+    let updated = 0;
+    const now = new Date();
+    for (const uuid of uuids) {
+      const entry = this.skills.get(uuid);
+      if (entry && entry.skill.status !== 'deprecated') {
+        entry.skill.status = 'deprecated';
+        entry.skill.updated_at = now;
+        updated++;
+      }
+    }
+    return updated;
   }
 
   async recordSkillFeedback(
@@ -1418,14 +1965,54 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     return { created: true, trait: { ...trait } };
   }
 
+  async restoreUserProfileSnapshot(trait: UserProfileTrait): Promise<void> {
+    const groupId = trait.group_id.trim().slice(0, 128) || 'main';
+    const traitKey = trait.trait_key.trim().slice(0, 128);
+    let targetUuid = trait.uuid;
+    for (const [uuid, existing] of this.profileTraits.entries()) {
+      if (
+        existing.group_id === groupId &&
+        existing.category === trait.category &&
+        existing.trait_key === traitKey
+      ) {
+        if (uuid !== trait.uuid && this.profileTraits.has(trait.uuid)) {
+          this.profileTraits.delete(uuid);
+        } else {
+          targetUuid = uuid;
+        }
+        break;
+      }
+    }
+    this.profileTraits.set(targetUuid, {
+      uuid: targetUuid,
+      group_id: groupId,
+      category: trait.category,
+      trait_key: traitKey,
+      trait_value: trait.trait_value.trim(),
+      confidence: Math.min(100, Math.max(1, Math.round(trait.confidence ?? 85))),
+      evidence_count: Math.max(1, Math.floor(trait.evidence_count || 1)),
+      source_note: (trait.source_note ?? '').trim().slice(0, 191),
+      created_at: new Date(trait.created_at.getTime()),
+      updated_at: new Date(trait.updated_at.getTime()),
+    });
+  }
+
+  async getUserProfileTraitByUuid(uuid: string): Promise<UserProfileTrait | null> {
+    const found = this.profileTraits.get(uuid);
+    return found ? { ...found } : null;
+  }
+
   async listUserProfileTraits(
     groupIds?: string[] | null,
     category?: ProfileCategory | null,
+    limit = 200,
   ): Promise<UserProfileTrait[]> {
     const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
+    const safeLimit = Math.max(1, Math.floor(limit || 200));
     return Array.from(this.profileTraits.values())
       .filter((t) => (!groupSet || groupSet.has(t.group_id)) && (!category || t.category === category))
       .sort((a, b) => b.confidence - a.confidence || b.updated_at.getTime() - a.updated_at.getTime())
+      .slice(0, safeLimit)
       .map((t) => ({ ...t }));
   }
 
@@ -1508,6 +2095,34 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       created: true,
       session: { ...session, key_decisions: [...keyDecisions], skills_used: [...skillsUsed] },
     };
+  }
+
+  async restoreSessionDigestSnapshot(session: SessionDigest): Promise<void> {
+    const groupId = session.group_id.trim().slice(0, 128) || 'main';
+    const sessionId = session.session_id.trim().slice(0, 128);
+    let targetUuid = session.uuid;
+    for (const [uuid, existing] of this.sessionDigests.entries()) {
+      if (existing.group_id === groupId && existing.session_id === sessionId) {
+        if (uuid !== session.uuid && this.sessionDigests.has(session.uuid)) {
+          this.sessionDigests.delete(uuid);
+        } else {
+          targetUuid = uuid;
+        }
+        break;
+      }
+    }
+    this.sessionDigests.set(targetUuid, {
+      uuid: targetUuid,
+      group_id: groupId,
+      session_id: sessionId,
+      title: session.title.trim().slice(0, 191),
+      summary: session.summary.trim(),
+      transcript_excerpt: (session.transcript_excerpt ?? '').trim(),
+      key_decisions: sanitizeStringList(session.key_decisions),
+      skills_used: sanitizeStringList(session.skills_used).map(normalizeSkillSlug),
+      created_at: new Date(session.created_at.getTime()),
+      updated_at: new Date(session.updated_at.getTime()),
+    });
   }
 
   async listSessionDigests(groupIds?: string[] | null, limit = 30): Promise<SessionDigest[]> {
@@ -1646,6 +2261,54 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     };
     this.pitfalls.set(uuid, { pitfall: created, blob });
     return { created: true, pitfall: this.clonePitfall({ pitfall: created, blob }) };
+  }
+
+  async restorePitfallSnapshot(pitfall: PitfallRecord): Promise<void> {
+    const groupId = pitfall.group_id.trim().slice(0, 128) || 'main';
+    const slug = normalizeSkillSlug(pitfall.slug);
+    const byUuid = this.pitfalls.get(pitfall.uuid);
+    let bySlugUuid: string | null = null;
+    for (const [uuid, entry] of this.pitfalls.entries()) {
+      if (entry.pitfall.group_id === groupId && entry.pitfall.slug === slug) {
+        bySlugUuid = uuid;
+        break;
+      }
+    }
+    if (byUuid && bySlugUuid && bySlugUuid !== pitfall.uuid) {
+      this.pitfalls.delete(bySlugUuid);
+    }
+    const existingEntry = byUuid ?? (bySlugUuid ? this.pitfalls.get(bySlugUuid) : undefined);
+    const targetUuid = byUuid ? pitfall.uuid : bySlugUuid ?? pitfall.uuid;
+    const textChanged =
+      existingEntry &&
+      (existingEntry.pitfall.title !== pitfall.title.trim().slice(0, 191) ||
+        existingEntry.pitfall.symptom !== pitfall.symptom.trim());
+    const nextBlob =
+      encodeVectorBlob(pitfall.embedding) ?? (textChanged ? null : existingEntry?.blob ?? null);
+    this.pitfalls.set(targetUuid, {
+      pitfall: {
+        uuid: targetUuid,
+        group_id: groupId,
+        slug,
+        title: pitfall.title.trim().slice(0, 191),
+        severity:
+          pitfall.severity === 'critical' || pitfall.severity === 'medium'
+            ? pitfall.severity
+            : 'high',
+        symptom: pitfall.symptom.trim(),
+        root_cause: pitfall.root_cause.trim(),
+        anti_pattern: pitfall.anti_pattern.trim(),
+        correct_pattern: pitfall.correct_pattern.trim(),
+        verify_command: (pitfall.verify_command ?? '').trim().slice(0, 191),
+        tags: sanitizeStringList(pitfall.tags),
+        status: pitfall.status === 'resolved' ? 'resolved' : 'active',
+        hit_count: Math.max(1, Math.floor(pitfall.hit_count || 1)),
+        embedding: null,
+        created_at: new Date(pitfall.created_at.getTime()),
+        updated_at: new Date(pitfall.updated_at.getTime()),
+      },
+      blob: nextBlob,
+    });
   }
 
   async listPitfalls(
@@ -1805,6 +2468,55 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     };
     this.blueprints.set(uuid, { blueprint: created, blob });
     return { created: true, blueprint: this.cloneBlueprint({ blueprint: created, blob }) };
+  }
+
+  async restoreDesignBlueprintSnapshot(blueprint: DesignBlueprint): Promise<void> {
+    const groupId = blueprint.group_id.trim().slice(0, 128) || 'main';
+    const slug = normalizeSkillSlug(blueprint.slug);
+    const byUuid = this.blueprints.get(blueprint.uuid);
+    let bySlugUuid: string | null = null;
+    for (const [uuid, entry] of this.blueprints.entries()) {
+      if (entry.blueprint.group_id === groupId && entry.blueprint.slug === slug) {
+        bySlugUuid = uuid;
+        break;
+      }
+    }
+    if (byUuid && bySlugUuid && bySlugUuid !== blueprint.uuid) {
+      this.blueprints.delete(bySlugUuid);
+    }
+    const existingEntry = byUuid ?? (bySlugUuid ? this.blueprints.get(bySlugUuid) : undefined);
+    const targetUuid = byUuid ? blueprint.uuid : bySlugUuid ?? blueprint.uuid;
+    const textChanged =
+      existingEntry &&
+      (existingEntry.blueprint.title !== blueprint.title.trim().slice(0, 191) ||
+        existingEntry.blueprint.decision !== blueprint.decision.trim());
+    const nextBlob =
+      encodeVectorBlob(blueprint.embedding) ?? (textChanged ? null : existingEntry?.blob ?? null);
+    this.blueprints.set(targetUuid, {
+      blueprint: {
+        uuid: targetUuid,
+        group_id: groupId,
+        slug,
+        title: blueprint.title.trim().slice(0, 191),
+        context: blueprint.context.trim(),
+        options_considered: (blueprint.options_considered ?? '').trim(),
+        decision: blueprint.decision.trim(),
+        guardrails: (blueprint.guardrails ?? '').trim(),
+        tags: sanitizeStringList(blueprint.tags),
+        status:
+          blueprint.status === 'superseded' || blueprint.status === 'draft'
+            ? blueprint.status
+            : 'active',
+        superseded_by: blueprint.superseded_by?.trim()
+          ? normalizeSkillSlug(blueprint.superseded_by)
+          : '',
+        version: Math.max(1, Math.floor(blueprint.version || 1)),
+        embedding: null,
+        created_at: new Date(blueprint.created_at.getTime()),
+        updated_at: new Date(blueprint.updated_at.getTime()),
+      },
+      blob: nextBlob,
+    });
   }
 
   async listDesignBlueprints(
@@ -2091,6 +2803,99 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
         failure_count: s.failure_count,
         success_rate: computeSkillSuccessRate(s) ?? 0,
       })),
+    };
+  }
+
+  async getMemoryHealthReport(
+    groupIds?: string[] | null,
+    staleDays = 90,
+  ): Promise<MemoryHealthReport> {
+    const safeStaleDays = Math.min(Math.max(Math.round(staleDays || 90), 1), 3650);
+    const cutoffMs = Date.now() - safeStaleDays * 86400 * 1000;
+    const hasGroups = Boolean(groupIds && groupIds.length > 0);
+    const resolvedGroups = hasGroups ? [...groupIds!] : await this.listGroupIds();
+    const groupSet = hasGroups ? new Set(groupIds!) : null;
+    const inGroup = (gid: string) => !groupSet || groupSet.has(gid);
+
+    const connectedEntityUuids = new Set<string>();
+    for (const { edge } of this.entityEdges.values()) {
+      connectedEntityUuids.add(edge.source_node_uuid);
+      connectedEntityUuids.add(edge.target_node_uuid);
+    }
+    for (const ee of this.episodicEdges.values()) {
+      connectedEntityUuids.add(ee.target_node_uuid);
+    }
+
+    const allOrphans = Array.from(this.entityNodes.values())
+      .map((e) => e.node)
+      .filter((n) => inGroup(n.group_id) && !connectedEntityUuids.has(n.uuid))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
+
+    const allInvalidEdges = Array.from(this.entityEdges.values())
+      .map((e) => e.edge)
+      .filter((e) => inGroup(e.group_id) && (e.invalid_at !== null || e.expired_at !== null))
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime());
+
+    const activeSkills = Array.from(this.skills.values())
+      .map((e) => e.skill)
+      .filter((s) => inGroup(s.group_id) && s.status === 'active');
+
+    const allLowSuccessSkills = activeSkills
+      .filter(skillNeedsAttention)
+      .sort((a, b) => b.failure_count - a.failure_count || b.updated_at.getTime() - a.updated_at.getTime());
+
+    const lowSuccessSkills = allLowSuccessSkills.slice(0, 200).map((s) => ({
+      uuid: s.uuid,
+      group_id: s.group_id,
+      slug: s.slug,
+      name: s.name,
+      version: s.version,
+      use_count: s.use_count,
+      failure_count: s.failure_count,
+      success_rate: computeSkillSuccessRate(s) ?? 0,
+    }));
+
+    const effectiveLastActivity = (s: AgentSkill) =>
+      Math.max(s.last_used_at ? s.last_used_at.getTime() : 0, s.updated_at.getTime());
+
+    const allStaleSkills = activeSkills
+      .filter((s) => effectiveLastActivity(s) < cutoffMs)
+      .sort((a, b) => effectiveLastActivity(a) - effectiveLastActivity(b));
+
+    return {
+      group_ids: resolvedGroups,
+      stale_days: safeStaleDays,
+      orphan_nodes: allOrphans.slice(0, 200).map((n) => ({
+        uuid: n.uuid,
+        group_id: n.group_id,
+        name: n.name,
+        created_at: n.created_at.toISOString(),
+      })),
+      invalidated_edges: allInvalidEdges.slice(0, 200).map((e) => ({
+        uuid: e.uuid,
+        group_id: e.group_id,
+        name: e.name,
+        fact: e.fact,
+        invalid_at: e.invalid_at ? e.invalid_at.toISOString() : null,
+        expired_at: e.expired_at ? e.expired_at.toISOString() : null,
+      })),
+      low_success_skills: lowSuccessSkills,
+      stale_skills: allStaleSkills.slice(0, 200).map((s) => ({
+        uuid: s.uuid,
+        group_id: s.group_id,
+        slug: s.slug,
+        name: s.name,
+        version: s.version,
+        use_count: s.use_count,
+        last_used_at: s.last_used_at ? s.last_used_at.toISOString() : null,
+        updated_at: s.updated_at.toISOString(),
+      })),
+      counts: {
+        orphan_nodes: allOrphans.length,
+        invalidated_edges: allInvalidEdges.length,
+        low_success_skills: allLowSuccessSkills.length,
+        stale_skills: allStaleSkills.length,
+      },
     };
   }
 }

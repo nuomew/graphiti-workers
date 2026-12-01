@@ -16,6 +16,7 @@ import type { CrossEncoderClient, EmbedderClient, LLMClient } from '../llm/types
 import type { Env, EpisodeIngestionJobParams } from '../types/env.js';
 import { getDefaultGroupId } from '../types/env.js';
 import type { IngestionJobRecord } from '../types/graph.js';
+import { type AuthCheckResult, DEFAULT_ADMIN_AUTH } from './auth.js';
 import { redactErrorSecrets, type RuntimeConfigStore } from './config-store.js';
 
 export interface RequestServiceContext {
@@ -23,6 +24,7 @@ export interface RequestServiceContext {
   driver: GraphStorageDriver;
   engine: GraphitiEngine;
   defaultGroupId: string;
+  auth: AuthCheckResult;
   enqueueEpisodeJob(params: Omit<EpisodeIngestionJobParams, 'jobId'>): Promise<{
     jobId: string;
     mode: 'workflow-do' | 'direct-sync';
@@ -43,7 +45,11 @@ export interface ServiceOverrides {
   }>;
 }
 
-export function createRequestService(env: Env, overrides?: ServiceOverrides): RequestServiceContext {
+export function createRequestService(
+  env: Env,
+  overrides?: ServiceOverrides,
+  auth: AuthCheckResult = DEFAULT_ADMIN_AUTH,
+): RequestServiceContext {
   const driver = overrides?.driver ?? createDriverFromEnv(env);
 
   let llmClient: LLMClient | null = null;
@@ -75,7 +81,14 @@ export function createRequestService(env: Env, overrides?: ServiceOverrides): Re
     driver,
     engine,
     defaultGroupId,
+    auth,
     async enqueueEpisodeJob(input) {
+      if (input.uuid) {
+        const existingEp = await driver.getEpisodicNodeByUuid(input.uuid, null);
+        if (existingEp && existingEp.group_id !== input.groupId) {
+          throw new Error(`Episode UUID '${input.uuid}' already belongs to another group`);
+        }
+      }
       const jobId = crypto.randomUUID();
       const params: EpisodeIngestionJobParams = { jobId, ...input };
       const now = new Date();
@@ -87,11 +100,18 @@ export function createRequestService(env: Env, overrides?: ServiceOverrides): Re
         workflow_instance_id: null,
         payload: {
           name: params.name,
+          content: params.content,
           source: params.source,
           source_description: params.sourceDescription,
+          uuid: params.uuid ?? null,
           reference_time: params.referenceTime,
-          saga: params.saga ?? null,
+          excluded_entity_types: params.excludedEntityTypes ?? null,
+          custom_extraction_instructions: params.customExtractionInstructions ?? null,
+          previous_episode_uuids: params.previousEpisodeUuids ?? null,
           update_communities: params.updateCommunities,
+          strict_edge_types: params.strictEdgeTypes ?? false,
+          saga: params.saga ?? null,
+          saga_previous_episode_uuid: params.sagaPreviousEpisodeUuid ?? null,
         },
         result: null,
         error_message: null,

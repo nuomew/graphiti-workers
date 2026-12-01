@@ -11,6 +11,7 @@ import type {
   CommunityNode,
   DesignBlueprint,
   EntityEdge,
+  EntityMergeResult,
   EntityNode,
   EpisodicEdge,
   EpisodicNode,
@@ -20,6 +21,7 @@ import type {
   IngestionJobRecord,
   IngestionJobStatus,
   LearningStats,
+  MemoryHealthReport,
   NeighborCount,
   NextEpisodeEdge,
   OntologyConfig,
@@ -79,19 +81,37 @@ export interface GraphStorageDriver {
     groupIds: string[],
     limit?: number | null,
     uuidCursor?: string | null,
+    offset?: number,
   ): Promise<EpisodicNode[]>;
   retrieveRecentEpisodes(
     referenceTime: Date,
     lastN: number,
     groupIds?: string[] | null,
     source?: EpisodeType | null,
+    offset?: number,
   ): Promise<EpisodicNode[]>;
+  countEpisodicNodes(groupIds?: string[] | null, source?: EpisodeType | null): Promise<number>;
   getEpisodicNodesByEntityUuid(entityUuid: string): Promise<EpisodicNode[]>;
   deleteEpisodicNode(uuid: string): Promise<void>;
 
   // Entity nodes
   saveEntityNode(node: EntityNode): Promise<void>;
   saveEntityNodesBulk(nodes: EntityNode[]): Promise<void>;
+  updateEntityNode(
+    uuid: string,
+    patch: {
+      name?: string;
+      summary?: string;
+      labels?: string[];
+      attributes?: Record<string, unknown>;
+      name_embedding?: number[] | null;
+    },
+  ): Promise<EntityNode | null>;
+  mergeEntityNodes(
+    sourceUuid: string,
+    targetUuid: string,
+    options?: { groupId?: string | null; mergeSummary?: boolean },
+  ): Promise<EntityMergeResult>;
   getEntityNodeByUuid(uuid: string): Promise<EntityNode | null>;
   getEntityNodesByUuids(uuids: string[], groupId?: string | null): Promise<EntityNode[]>;
   getEntityNodesByNames(names: string[], groupIds: string[]): Promise<EntityNode[]>;
@@ -129,6 +149,7 @@ export interface GraphStorageDriver {
 
   // Episodic edges (MENTIONS)
   saveEpisodicEdgesBulk(edges: EpisodicEdge[]): Promise<void>;
+  getEpisodicEdgesByGroupIds(groupIds?: string[] | null): Promise<EpisodicEdge[]>;
   getMentionedNodesByEpisodeUuids(episodeUuids: string[]): Promise<EntityNode[]>;
   countEpisodeMentionsForEntity(entityUuid: string, groupId: string): Promise<number>;
 
@@ -137,6 +158,7 @@ export interface GraphStorageDriver {
   saveCommunityNodesBulk(nodes: CommunityNode[]): Promise<void>;
   saveCommunityEdgesBulk(edges: CommunityEdge[]): Promise<void>;
   getCommunityNodesByGroupIds(groupIds: string[], limit?: number | null): Promise<CommunityNode[]>;
+  getCommunityEdgesByGroupIds(groupIds?: string[] | null): Promise<CommunityEdge[]>;
   getCommunitiesByEntityUuids(entityUuids: string[]): Promise<CommunityNode[]>;
   loadCommunityEmbeddingsBulk(uuids: string[]): Promise<Record<string, number[]>>;
   removeCommunities(groupIds?: string[] | null): Promise<void>;
@@ -148,7 +170,9 @@ export interface GraphStorageDriver {
   getSagaByUuid(uuid: string): Promise<SagaNode | null>;
   getSagasByGroupIds(groupIds: string[]): Promise<SagaNode[]>;
   saveHasEpisodeEdge(edge: HasEpisodeEdge): Promise<void>;
+  getHasEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<HasEpisodeEdge[]>;
   saveNextEpisodeEdge(edge: NextEpisodeEdge): Promise<void>;
+  getNextEpisodeEdgesByGroupIds(groupIds?: string[] | null): Promise<NextEpisodeEdge[]>;
   getSagaPreviousEpisodeUuid(sagaUuid: string, excludeEpisodeUuid: string, groupId: string): Promise<string | null>;
   getSagaEpisodeContents(
     sagaUuid: string,
@@ -230,6 +254,35 @@ export interface GraphStorageDriver {
 
   // Maintenance & bulk graph admin
   clearData(groupIds?: string[] | null): Promise<void>;
+  clearGroupLearningAndOntology(groupIds: string[]): Promise<void>;
+  findCrossGroupUuidConflicts(
+    checks: Array<{
+      table:
+        | 'episodic_nodes'
+        | 'entity_nodes'
+        | 'entity_edges'
+        | 'episodic_edges'
+        | 'community_nodes'
+        | 'community_edges'
+        | 'saga_nodes'
+        | 'has_episode_edges'
+        | 'next_episode_edges'
+        | 'agent_skills'
+        | 'user_profiles'
+        | 'session_digests'
+        | 'pitfall_records'
+        | 'design_blueprints';
+      items: Array<{ uuid: string; group_id: string }>;
+    }>,
+  ): Promise<Array<{ table: string; uuid: string }>>;
+  deleteOrphanEntityNodesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }>;
+  deleteInvalidatedEntityEdgesByUuids(
+    uuids: string[],
+    allowedGroups?: string[] | null,
+  ): Promise<{ deletedCount: number; forbiddenGroup: boolean }>;
   listGroupIds(): Promise<string[]>;
   getGraphSnapshot(groupIds: string[] | null, limit?: number): Promise<GraphSnapshot>;
   scanVectorsNeedingRefresh(
@@ -253,9 +306,14 @@ export interface GraphStorageDriver {
     },
   ): Promise<void>;
   getIngestionJob(jobId: string): Promise<IngestionJobRecord | null>;
-  listIngestionJobs(groupId?: string | null, limit?: number): Promise<IngestionJobRecord[]>;
+  listIngestionJobs(
+    groupId?: string | null,
+    limit?: number,
+    allowedGroups?: string[] | null,
+  ): Promise<IngestionJobRecord[]>;
 
   getOntologyConfig(groupId: string): Promise<OntologyConfig | null>;
+  listOntologyConfigs(groupIds?: string[] | null): Promise<OntologyConfig[]>;
   saveOntologyConfig(config: OntologyConfig): Promise<void>;
 
   // Learning Loop: Cloud self-improving skills, structured user profiles, session digests
@@ -271,12 +329,19 @@ export interface GraphStorageDriver {
     status?: SkillStatus;
     embedding?: number[] | null;
   }): Promise<{ skill: AgentSkill; created: boolean }>;
+  restoreSkillSnapshot(skill: AgentSkill): Promise<void>;
   getSkillBySlugOrUuid(identifier: string, groupIds?: string[] | null): Promise<AgentSkill | null>;
   listSkills(
     groupIds?: string[] | null,
     status?: SkillStatus | 'all',
     limit?: number,
+    offset?: number,
   ): Promise<AgentSkill[]>;
+  countSkills(
+    groupIds?: string[] | null,
+    status?: SkillStatus | 'all',
+    tags?: string[] | null,
+  ): Promise<number>;
   searchSkills(
     query: string,
     options?: {
@@ -285,8 +350,21 @@ export interface GraphStorageDriver {
       queryVector?: number[] | null;
       includeDeprecated?: boolean;
       limit?: number;
+      offset?: number;
     },
   ): Promise<SkillSearchHit[]>;
+  searchSkillsPaged(
+    query: string,
+    options?: {
+      groupIds?: string[] | null;
+      tags?: string[] | null;
+      queryVector?: number[] | null;
+      includeDeprecated?: boolean;
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<{ hits: SkillSearchHit[]; total: number }>;
+  deprecateSkillsByUuids(uuids: string[]): Promise<number>;
   recordSkillFeedback(
     identifier: string,
     outcome: SkillFeedbackOutcome,
@@ -302,9 +380,12 @@ export interface GraphStorageDriver {
     confidence?: number;
     source_note?: string;
   }): Promise<{ trait: UserProfileTrait; created: boolean }>;
+  restoreUserProfileSnapshot(trait: UserProfileTrait): Promise<void>;
+  getUserProfileTraitByUuid(uuid: string): Promise<UserProfileTrait | null>;
   listUserProfileTraits(
     groupIds?: string[] | null,
     category?: ProfileCategory | null,
+    limit?: number,
   ): Promise<UserProfileTrait[]>;
   deleteUserProfileTrait(identifier: {
     uuid?: string;
@@ -322,6 +403,7 @@ export interface GraphStorageDriver {
     key_decisions?: string[];
     skills_used?: string[];
   }): Promise<{ session: SessionDigest; created: boolean }>;
+  restoreSessionDigestSnapshot(session: SessionDigest): Promise<void>;
   listSessionDigests(groupIds?: string[] | null, limit?: number): Promise<SessionDigest[]>;
   searchSessionDigests(
     query: string,
@@ -345,6 +427,7 @@ export interface GraphStorageDriver {
     status?: PitfallStatus;
     embedding?: number[] | null;
   }): Promise<{ pitfall: PitfallRecord; created: boolean }>;
+  restorePitfallSnapshot(pitfall: PitfallRecord): Promise<void>;
   listPitfalls(
     groupIds?: string[] | null,
     status?: PitfallStatus | 'all',
@@ -375,6 +458,7 @@ export interface GraphStorageDriver {
     superseded_by?: string;
     embedding?: number[] | null;
   }): Promise<{ blueprint: DesignBlueprint; created: boolean }>;
+  restoreDesignBlueprintSnapshot(blueprint: DesignBlueprint): Promise<void>;
   listDesignBlueprints(
     groupIds?: string[] | null,
     status?: BlueprintStatus | 'all',
@@ -402,4 +486,8 @@ export interface GraphStorageDriver {
   ): Promise<{ uuid: string; group_id: string } | null>;
 
   getLearningStats(groupIds?: string[] | null): Promise<LearningStats>;
+  getMemoryHealthReport(
+    groupIds?: string[] | null,
+    staleDays?: number,
+  ): Promise<MemoryHealthReport>;
 }

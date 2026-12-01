@@ -1,7 +1,7 @@
 /**
  * Core Hono HTTP application assembling:
  * - GET  /health           (unauthenticated probe)
- * - ALL  /mcp, /mcp/*      (stateless Streamable HTTP MCP server, all 13 tools)
+ * - ALL  /mcp, /mcp/*      (stateless Streamable HTTP MCP server, all 26 tools + 2 prompts)
  * - ALL  /api/*            (REST management, runtime config & graph explorer API)
  * - Fallback               (Workers Static Assets SPA for Web Console at `/` and `/admin`)
  */
@@ -12,7 +12,11 @@ import { ZodError } from 'zod';
 import { createApiRouter } from './api/routes.js';
 import { hasDatabaseConfig } from './driver/index.js';
 import { handleMcpHttpRequest } from './mcp/server.js';
-import { verifyRequestAuth } from './runtime/auth.js';
+import {
+  type AuthCheckResult,
+  DEFAULT_ADMIN_AUTH,
+  verifyRequestAuth,
+} from './runtime/auth.js';
 import {
   type EffectiveEnvResolution,
   redactErrorSecrets,
@@ -39,6 +43,7 @@ export interface AppBindings {
   Variables: {
     resolvedEnv: EffectiveEnvResolution;
     service: RequestServiceContext | null;
+    auth: AuthCheckResult;
   };
 }
 
@@ -88,80 +93,22 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
     }),
   );
 
-  // Resolve persisted runtime config + enforce auth boundaries:
-  // - `/mcp*`: always governed exclusively by `API_AUTH_TOKEN` / Zero Trust Access
-  // - `/api/passcode/{status,verify,logout}`: always reachable so fresh browsers can verify
-  // - other `/api/*`: when console passcode is enabled, require a valid local passcode session
-  //   (Cookie or Header), which directly authorizes console API access even if API_AUTH_TOKEN is set for /mcp;
-  //   when passcode is disabled, enforce API_AUTH_TOKEN as before.
-  const attachAuthAndEnv: MiddlewareHandler<AppBindings> = async (c, next) => {
-    if (c.req.method === 'OPTIONS') {
-      return c.body(null, 204);
-    }
-    const resolved = await resolveEffectiveEnv(c.env, overrides?.configStore);
-    const pathname = new URL(c.req.url).pathname;
+  const normalizeMatchedPath = (rawPath: string): string => {
+    const collapsed = rawPath.replace(/\/{2,}/g, '/');
+    return collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed;
+  };
 
-    if (pathname.startsWith('/api/')) {
-      const isPasscodePublic =
-        pathname === '/api/passcode/status' ||
-        pathname === '/api/passcode/verify' ||
-        pathname === '/api/passcode/logout';
-
-      if (isPasscodePublic) {
-        c.set('resolvedEnv', resolved);
-        c.set('service', null);
-        await next();
-        return;
-      }
-
-      const passcodeEnabled = Boolean(
-        resolved.stored.console_passcode_hash &&
-          resolved.stored.console_passcode_salt &&
-          resolved.stored.console_passcode_secret,
-      );
-
-      if (passcodeEnabled) {
-        const sessionToken = extractPasscodeSessionToken(c.req.raw);
-        const sessionCheck = await verifyPasscodeSessionToken(
-          sessionToken,
-          resolved.stored.console_passcode_secret,
-        );
-        if (!sessionCheck.valid) {
-          c.header('Cache-Control', 'no-store, private');
-          if (extractPasscodeSessionCookie(c.req.raw)) {
-            c.header('Set-Cookie', buildPasscodeClearCookieHeader(c.req.raw));
-          }
-          return c.json(
-            {
-              error: '需要验证访问口令（本机免验证未生效或已过期）',
-              code: 'PASSCODE_REQUIRED',
-            },
-            401,
-          );
-        }
-      } else {
-        const auth = verifyRequestAuth(c.req.raw, resolved.env);
-        if (!auth.authorized) {
-          return c.json(
-            { error: auth.reason ?? 'Unauthorized', code: 'API_TOKEN_REQUIRED' },
-            401,
-          );
-        }
-      }
-    } else {
-      // `/mcp` and `/mcp/*` remain governed solely by API_AUTH_TOKEN
-      const auth = verifyRequestAuth(c.req.raw, resolved.env);
-      if (!auth.authorized) {
-        return c.json({ error: auth.reason ?? 'Unauthorized' }, 401);
-      }
-    }
-
+  const attachServiceAndRun = async (
+    c: Parameters<MiddlewareHandler<AppBindings>>[0],
+    next: Parameters<MiddlewareHandler<AppBindings>>[1],
+    resolved: EffectiveEnvResolution,
+    auth: AuthCheckResult,
+  ) => {
     c.set('resolvedEnv', resolved);
-
-    // Lazily attach DB-backed service only when DB is configured (or test override is injected)
+    c.set('auth', auth);
     let svc: RequestServiceContext | null = null;
     if (overrides?.driver || hasDatabaseConfig(resolved.env)) {
-      svc = createRequestService(resolved.env, overrides);
+      svc = createRequestService(resolved.env, overrides, auth);
     }
     c.set('service', svc);
     try {
@@ -173,9 +120,129 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
     }
   };
 
-  app.use('/api/*', attachAuthAndEnv);
-  app.use('/mcp', attachAuthAndEnv);
-  app.use('/mcp/*', attachAuthAndEnv);
+  // Dedicated REST API auth middleware (uses Hono's decoded `c.req.path` — immune to URL %xx bypasses)
+  const apiAuthMiddleware: MiddlewareHandler<AppBindings> = async (c, next) => {
+    if (c.req.method === 'OPTIONS') {
+      return c.body(null, 204);
+    }
+    const resolved = await resolveEffectiveEnv(c.env, overrides?.configStore);
+    const pathname = normalizeMatchedPath(c.req.path);
+    let auth: AuthCheckResult = DEFAULT_ADMIN_AUTH;
+
+    const isPasscodePublic =
+      pathname === '/api/passcode/status' ||
+      pathname === '/api/passcode/verify' ||
+      pathname === '/api/passcode/logout';
+
+    if (isPasscodePublic) {
+      c.set('resolvedEnv', resolved);
+      c.set('service', null);
+      c.set('auth', auth);
+      await next();
+      return;
+    }
+
+    const passcodeEnabled = Boolean(
+      resolved.stored.console_passcode_hash &&
+        resolved.stored.console_passcode_salt &&
+        resolved.stored.console_passcode_secret,
+    );
+
+    if (passcodeEnabled) {
+      const sessionToken = extractPasscodeSessionToken(c.req.raw);
+      const sessionCheck = await verifyPasscodeSessionToken(
+        sessionToken,
+        resolved.stored.console_passcode_secret,
+      );
+      if (!sessionCheck.valid) {
+        c.header('Cache-Control', 'no-store, private');
+        if (extractPasscodeSessionCookie(c.req.raw)) {
+          c.header('Set-Cookie', buildPasscodeClearCookieHeader(c.req.raw));
+        }
+        return c.json(
+          {
+            error: '需要验证访问口令（本机免验证未生效或已过期）',
+            code: 'PASSCODE_REQUIRED',
+          },
+          401,
+        );
+      }
+      auth = {
+        authorized: true,
+        principal: 'console-passcode',
+        role: 'admin',
+        allowedGroups: null,
+        blockDestructive: false,
+      };
+    } else {
+      auth = verifyRequestAuth(c.req.raw, resolved.env, resolved.stored, 'api');
+      if (!auth.authorized) {
+        return c.json(
+          { error: auth.reason ?? 'Unauthorized', code: 'API_TOKEN_REQUIRED' },
+          401,
+        );
+      }
+    }
+
+    // Enforce scoped / readonly / non-destructive token boundaries on REST API routes
+    if (auth.role !== 'admin') {
+      const isAdminOnlyRoute =
+        pathname === '/api/config' ||
+        pathname.startsWith('/api/config/') ||
+        pathname === '/api/passcode' ||
+        pathname.startsWith('/api/passcode/') ||
+        pathname === '/api/init-schema' ||
+        pathname === '/api/jobs/reset';
+      if (isAdminOnlyRoute) {
+        return c.json(
+          { error: '当前作用域令牌无权访问系统配置、口令管理或全局重置接口', code: 'TOKEN_FORBIDDEN' },
+          403,
+        );
+      }
+
+      const method = c.req.method.toUpperCase();
+      const isReadOnlyPost =
+        method === 'POST' &&
+        (pathname === '/api/search' || pathname === '/api/learning/guardrails/recall');
+      if (auth.role === 'readonly' && method !== 'GET' && method !== 'HEAD' && !isReadOnlyPost) {
+        return c.json(
+          { error: '当前为只读令牌（readonly），禁止执行写入或删除操作', code: 'TOKEN_READONLY' },
+          403,
+        );
+      }
+
+      const isDestructiveRoute =
+        method === 'DELETE' ||
+        pathname === '/api/graph/clear' ||
+        pathname === '/api/health-audit/cleanup' ||
+        pathname === '/api/nodes/merge' ||
+        pathname === '/api/jobs/reset';
+      if (auth.blockDestructive && isDestructiveRoute) {
+        return c.json(
+          { error: '当前令牌已启用破坏性操作保护，禁止执行删除、合并或清空操作', code: 'DESTRUCTIVE_BLOCKED' },
+          403,
+        );
+      }
+    }
+
+    await attachServiceAndRun(c, next, resolved, auth);
+  };
+
+  // Dedicated MCP auth middleware (governed solely by API_AUTH_TOKEN & scoped API tokens)
+  const mcpAuthMiddleware: MiddlewareHandler<AppBindings> = async (c, next) => {
+    if (c.req.method === 'OPTIONS') {
+      return c.body(null, 204);
+    }
+    const resolved = await resolveEffectiveEnv(c.env, overrides?.configStore);
+    const auth = verifyRequestAuth(c.req.raw, resolved.env, resolved.stored, 'mcp');
+    if (!auth.authorized) {
+      return c.json({ error: auth.reason ?? 'Unauthorized' }, 401);
+    }
+    await attachServiceAndRun(c, next, resolved, auth);
+  };
+
+  app.use('/api/*', apiAuthMiddleware);
+  app.use('/mcp/*', mcpAuthMiddleware);
 
   // Streamable HTTP MCP endpoints (`/mcp` and `/mcp/`)
   const mcpRouteHandler: Handler<AppBindings> = async (c) => {
@@ -206,7 +273,7 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
   ]);
 
   app.all('*', async (c) => {
-    const pathname = new URL(c.req.url).pathname;
+    const pathname = normalizeMatchedPath(c.req.path);
 
     if (PUBLIC_GATE_ASSETS.has(pathname) && c.env.ASSETS) {
       return c.env.ASSETS.fetch(c.req.raw);

@@ -5,6 +5,7 @@
 
 import { type Context, Hono } from 'hono';
 import { z } from 'zod';
+import { exportBackupSnapshot, importBackupSnapshot } from '../core/backup.js';
 import {
   buildBlueprintSearchDocument,
   buildFeedbackNudge,
@@ -17,11 +18,17 @@ import {
 import { cloneRecipe, SEARCH_RECIPES } from '../core/search.js';
 import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../core/temporal.js';
 import { MySQL57GraphDriver } from '../driver/mysql57.js';
-import { verifyRequestAuth } from '../runtime/auth.js';
+import {
+  type AuthCheckResult,
+  isGroupAllowed,
+  resolveScopedGroupFilter,
+  verifyRequestAuth,
+} from '../runtime/auth.js';
 import {
   checkPasscodeRateLimit,
   clearPasscodeRateLimit,
   type EffectiveEnvResolution,
+  generateScopedApiToken,
   getWorkersAiQuotaSnapshot,
   parseMysqlUri,
   recordPasscodeFailure,
@@ -80,12 +87,13 @@ export interface ApiAppEnv {
   Variables: {
     resolvedEnv: EffectiveEnvResolution;
     service: RequestServiceContext | null;
+    auth: AuthCheckResult;
   };
 }
 
 const IngestEpisodeBodySchema = z.object({
   name: z.string().min(1).max(191),
-  episode_body: z.string().min(1),
+  episode_body: z.string().min(1).max(262144),
   group_id: z.string().max(128).optional(),
   source: z.enum(['text', 'json', 'message', 'fact_triple']).optional().default('text'),
   source_description: z.string().optional().default(''),
@@ -206,6 +214,58 @@ function requireService(c: Context<ApiAppEnv>): RequestServiceContext | null {
   return c.get('service');
 }
 
+function forbiddenGroupResponse(c: Context<ApiAppEnv>, denied: string[]) {
+  return c.json(
+    {
+      error: `当前令牌无权访问分区：${denied.join(', ')}`,
+      code: 'GROUP_SCOPE_FORBIDDEN',
+    },
+    403,
+  );
+}
+
+function requireAdmin(c: Context<ApiAppEnv>) {
+  const auth = c.get('auth');
+  if (auth && auth.role !== 'admin') {
+    return c.json(
+      { error: '当前作用域令牌无权访问管理员接口', code: 'TOKEN_FORBIDDEN' },
+      403,
+    );
+  }
+  return null;
+}
+
+function requireNonDestructive(c: Context<ApiAppEnv>) {
+  const auth = c.get('auth');
+  if (auth?.blockDestructive) {
+    return c.json(
+      { error: '当前令牌已启用破坏性操作保护，禁止执行删除、合并或清理操作', code: 'DESTRUCTIVE_BLOCKED' },
+      403,
+    );
+  }
+  return null;
+}
+
+function ensureGroupAccess(c: Context<ApiAppEnv>, groupId: string) {
+  const auth = c.get('auth');
+  if (!isGroupAllowed(groupId, auth)) {
+    return forbiddenGroupResponse(c, [groupId]);
+  }
+  return null;
+}
+
+function resolveApiReadGroups(
+  c: Context<ApiAppEnv>,
+  explicitGroups: string[] | null,
+): { groups: string[] | null } | { response: Response } {
+  const auth = c.get('auth');
+  const { groups, denied } = resolveScopedGroupFilter(explicitGroups, auth);
+  if (denied.length > 0) {
+    return { response: forbiddenGroupResponse(c, denied) };
+  }
+  return { groups };
+}
+
 function dbNotConfiguredResponse(c: Context<ApiAppEnv>) {
   return c.json(
     {
@@ -238,19 +298,97 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // Read sanitized runtime configuration (never returns plaintext secrets)
   api.get('/config', (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    c.header('Cache-Control', 'no-store, private');
     const resolved = c.get('resolvedEnv');
     return c.json(toPublicRuntimeConfig(resolved));
   });
 
-  // Persist database / LLM / embedding / auth settings into Durable Object SQLite
+  // Persist database / LLM / embedding / auth settings into D1 / Durable Object SQLite
   api.put('/config', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    c.header('Cache-Control', 'no-store, private');
+    const resolved = c.get('resolvedEnv');
     const patch = RuntimeConfigPatchSchema.parse(await c.req.json());
+    let createdScopedToken:
+      | {
+          id: string;
+          label: string;
+          role: 'readonly' | 'readwrite';
+          allowed_groups: string[];
+          block_destructive: boolean;
+          token: string;
+        }
+      | null = null;
+
+    const existingScoped = resolved.stored.scoped_api_tokens ?? [];
+    const remainingAfterRevoke = patch.revoke_scoped_token_id
+      ? existingScoped.filter((t) => t.id !== patch.revoke_scoped_token_id!.trim())
+      : existingScoped;
+    const remainingScopedCount = remainingAfterRevoke.length + (patch.add_scoped_token ? 1 : 0);
+    const hasPrimaryTokenAfter = Boolean(
+      c.env.API_AUTH_TOKEN?.trim() ||
+        (!patch.clear_api_auth_token &&
+          (patch.api_auth_token?.trim() || resolved.stored.api_auth_token?.trim())),
+    );
+    const hasPasscode = Boolean(
+      resolved.stored.console_passcode_hash &&
+        resolved.stored.console_passcode_salt &&
+        resolved.stored.console_passcode_secret,
+    );
+    if (remainingScopedCount > 0 && !hasPrimaryTokenAfter && !hasPasscode) {
+      return c.json(
+        {
+          error:
+            '存在作用域子令牌时必须保留主 API_AUTH_TOKEN 或控制台访问口令，请先设置主凭据/口令或吊销全部子令牌，避免管理员永久自锁。',
+          code: 'ADMIN_CREDENTIAL_REQUIRED',
+        },
+        400,
+      );
+    }
+
+    if (patch.add_scoped_token) {
+      const id = patch.add_scoped_token.id?.trim() || crypto.randomUUID();
+      const token = patch.add_scoped_token.token?.trim() || generateScopedApiToken();
+      if (c.env.API_AUTH_TOKEN?.trim() && token === c.env.API_AUTH_TOKEN.trim()) {
+        return c.json({ error: '作用域令牌不得与主 API_AUTH_TOKEN 相同' }, 400);
+      }
+      const cleanGroups = Array.from(
+        new Set(
+          (patch.add_scoped_token.allowed_groups ?? [])
+            .map((g) => g.trim())
+            .filter((g) => g.length > 0),
+        ),
+      );
+      patch.add_scoped_token = {
+        ...patch.add_scoped_token,
+        id,
+        token,
+        allowed_groups: cleanGroups,
+      };
+      createdScopedToken = {
+        id,
+        label: patch.add_scoped_token.label.trim().slice(0, 128),
+        role: patch.add_scoped_token.role,
+        allowed_groups: cleanGroups,
+        block_destructive:
+          patch.add_scoped_token.role === 'readonly' ||
+          Boolean(patch.add_scoped_token.block_destructive),
+        token,
+      };
+    }
+
     await saveRuntimeConfig(c.env, patch, overrides?.configStore);
     const refreshed = await resolveEffectiveEnv(c.env, overrides?.configStore);
     return c.json({
       status: 'ok',
-      message: '配置已安全保存并立即生效',
+      message: createdScopedToken
+        ? `作用域令牌「${createdScopedToken.label}」已生成，请立即复制保存（此后不再显示明文）`
+        : '配置已安全保存并立即生效',
       config: toPublicRuntimeConfig(refreshed),
+      ...(createdScopedToken ? { created_scoped_token: createdScopedToken } : {}),
     });
   });
 
@@ -271,10 +409,14 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       resolved.stored.console_passcode_remember_days,
       DEFAULT_PASSCODE_REMEMBER_DAYS,
     );
-    const apiTokenRequired = Boolean(resolved.env.API_AUTH_TOKEN?.trim());
+    const apiTokenRequired =
+      Boolean(resolved.env.API_AUTH_TOKEN?.trim()) ||
+      Boolean(resolved.stored.scoped_api_tokens?.length);
 
     if (!enabled) {
-      const apiTokenValid = !apiTokenRequired || verifyRequestAuth(c.req.raw, resolved.env).authorized;
+      const apiTokenValid =
+        !apiTokenRequired ||
+        verifyRequestAuth(c.req.raw, resolved.env, resolved.stored, 'api').authorized;
       return c.json({
         enabled: false,
         authenticated: apiTokenValid,
@@ -409,6 +551,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // Create, rotate, adjust remember window (1-30 days), or disable console passcode
   api.put('/passcode', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
     c.header('Cache-Control', 'no-store, private');
     const resolved = c.get('resolvedEnv');
     const body = UpdatePasscodeBodySchema.parse(await c.req.json());
@@ -423,6 +567,20 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     );
 
     if (body.clear_passcode) {
+      const hasScoped = (resolved.stored.scoped_api_tokens?.length ?? 0) > 0;
+      const hasPrimaryToken = Boolean(
+        c.env.API_AUTH_TOKEN?.trim() || resolved.stored.api_auth_token?.trim(),
+      );
+      if (hasScoped && !hasPrimaryToken) {
+        return c.json(
+          {
+            error:
+              '当前仍存在作用域子令牌且未配置主 API_AUTH_TOKEN，请先吊销全部子令牌或配置主令牌后再关闭访问口令，避免管理员永久自锁。',
+            code: 'ADMIN_CREDENTIAL_REQUIRED',
+          },
+          400,
+        );
+      }
       await savePasscodeConfig(
         c.env,
         { clear_console_passcode: true },
@@ -505,6 +663,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // Test MySQL 5.7 connectivity using submitted form inputs (or currently saved config)
   api.post('/config/test-db', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
     const resolved = c.get('resolvedEnv');
     const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
     const body = TestDbBodySchema.parse(rawBody);
@@ -604,6 +764,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // Test LLM chat completion & embedding provider connectivity using submitted or saved config
   api.post('/config/test-llm', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
     const resolved = c.get('resolvedEnv');
     const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
     const body = TestLlmBodySchema.parse(rawBody);
@@ -880,13 +1042,17 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     let dbError: string | null = null;
     let groups: string[] = [];
 
+    const auth = c.get('auth');
     if (!svc) {
       dbError = '尚未配置 MySQL 5.7 数据库连接，请前往「配置」页签填写数据库地址并保存。';
     } else {
       try {
         dbConnected = await svc.driver.ping();
         if (dbConnected) {
-          groups = await svc.driver.listGroupIds().catch(() => []);
+          const allGroups = await svc.driver.listGroupIds().catch(() => []);
+          groups = auth?.allowedGroups
+            ? allGroups.filter((g) => auth.allowedGroups!.includes(g))
+            : allGroups;
         }
       } catch (err) {
         dbError = redactErrorSecrets(err instanceof Error ? err.message : String(err));
@@ -920,7 +1086,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       embedder_model: svc?.engine.embedder?.model ?? resolved.env.EMBEDDING_MODEL ?? null,
       workers_ai_quota: workersAiQuota,
       workflows_enabled: Boolean(resolved.env.GROUP_QUEUE_DO && resolved.env.EPISODE_WORKFLOW),
-      auth_enabled: Boolean(resolved.env.API_AUTH_TOKEN?.trim()),
+      auth_enabled:
+        Boolean(resolved.env.API_AUTH_TOKEN?.trim()) ||
+        Boolean(resolved.stored.scoped_api_tokens?.length),
+      mcp_block_destructive: Boolean(resolved.stored.mcp_block_destructive),
       default_group_id: defaultGroupId,
       groups,
       recipes: Object.keys(SEARCH_RECIPES),
@@ -929,6 +1098,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // One-click idempotent MySQL 5.7 schema initialization (creates all 16 tables)
   api.post('/init-schema', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     await svc.driver.buildIndicesAndConstraints();
@@ -942,14 +1113,20 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
   // List available group partitions
   api.get('/groups', async (c) => {
     const svc = requireService(c);
+    const auth = c.get('auth');
     if (!svc) {
       const fallback = getDefaultGroupId(c.get('resolvedEnv').env);
-      return c.json({ default_group_id: fallback, groups: [fallback] });
+      const visible = auth?.allowedGroups ? [...auth.allowedGroups] : [fallback];
+      return c.json({ default_group_id: visible[0] ?? fallback, groups: visible });
     }
-    const groups = await svc.driver.listGroupIds();
+    const allGroups = await svc.driver.listGroupIds();
+    const groups = auth?.allowedGroups
+      ? allGroups.filter((g) => auth.allowedGroups!.includes(g))
+      : allGroups;
+    const fallbackList = auth?.allowedGroups ? [...auth.allowedGroups] : [svc.defaultGroupId];
     return c.json({
-      default_group_id: svc.defaultGroupId,
-      groups: groups.length > 0 ? groups : [svc.defaultGroupId],
+      default_group_id: groups[0] ?? fallbackList[0] ?? svc.defaultGroupId,
+      groups: groups.length > 0 ? groups : fallbackList,
     });
   });
 
@@ -978,8 +1155,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const rawGroup = c.req.query('group_id');
     const limitParam = Number.parseInt(c.req.query('limit') ?? '200', 10);
     const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 1000) : 200;
-    const groupIds = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
-    const snapshot = await svc.driver.getGraphSnapshot(groupIds, limit);
+    const requestedGroups = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+    const scoped = resolveApiReadGroups(c, requestedGroups);
+    if ('response' in scoped) return scoped.response;
+    const snapshot = await svc.driver.getGraphSnapshot(scoped.groups, limit);
 
     return c.json({
       group_ids: snapshot.group_ids,
@@ -1019,10 +1198,18 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = SearchBodySchema.parse(await c.req.json());
+    const auth = c.get('auth');
+    const explicit =
+      body.group_ids === '__all__' ? null : coerceGroupIds(body.group_ids);
+    const scoped = resolveApiReadGroups(c, explicit);
+    if ('response' in scoped) return scoped.response;
     const groupIds =
-      body.group_ids === '__all__'
+      scoped.groups ??
+      (body.group_ids === '__all__'
         ? await svc.driver.listGroupIds()
-        : coerceGroupIds(body.group_ids) ?? [svc.defaultGroupId];
+        : auth?.allowedGroups
+          ? [...auth.allowedGroups]
+          : [svc.defaultGroupId]);
 
     const searchFilter: SearchFilters = buildFactSearchFilters({
       edge_types: body.edge_types ?? null,
@@ -1036,6 +1223,15 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       searchFilter.node_labels = body.node_labels;
     }
 
+    let effectiveCenterNodeUuid: string | null = body.center_node_uuid ?? null;
+    if (effectiveCenterNodeUuid && auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      const centerNode = await svc.driver.getEntityNodeByUuid(effectiveCenterNodeUuid);
+      if (!centerNode || !isGroupAllowed(centerNode.group_id, auth)) {
+        // Treat foreign-group UUID identically to a non-existent UUID to prevent existence side channels
+        effectiveCenterNodeUuid = null;
+      }
+    }
+
     const recipeKey =
       body.recipe in SEARCH_RECIPES
         ? (body.recipe as keyof typeof SEARCH_RECIPES)
@@ -1046,7 +1242,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       query: body.query,
       config,
       groupIds,
-      centerNodeUuid: body.center_node_uuid ?? null,
+      centerNodeUuid: effectiveCenterNodeUuid,
       searchFilter,
     });
 
@@ -1083,49 +1279,68 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const body = IngestEpisodeBodySchema.parse(await c.req.json());
     const refTime = parseIsoTimestamp(body.reference_time) ?? new Date();
     const groupId = body.group_id?.trim() || svc.defaultGroupId;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
 
     if (body.sync) {
-      const res = await svc.engine.addEpisode({
-        name: body.name,
-        episode_body: body.episode_body,
-        source: body.source as EpisodeType,
-        source_description: body.source_description,
-        reference_time: refTime,
-        group_id: groupId,
-        uuid: body.uuid ?? null,
-        excluded_entity_types: body.excluded_entity_types ?? null,
-        custom_extraction_instructions: body.custom_extraction_instructions ?? null,
-        previous_episode_uuids: body.previous_episode_uuids ?? null,
-        update_communities: body.update_communities,
-        strict_edge_types: body.strict_edge_types,
-        saga: body.saga ?? null,
-        saga_previous_episode_uuid: body.saga_previous_episode_uuid ?? null,
-      });
-      return c.json({
-        mode: 'sync',
-        message: `Episode '${body.name}' ingested synchronously into group '${groupId}'`,
-        episode: formatEpisodeResult(res.episode),
-        nodes: res.nodes.map(toNodeResult),
-        edges: res.edges.map(toEdgeResult),
-      });
+      try {
+        const res = await svc.engine.addEpisode({
+          name: body.name,
+          episode_body: body.episode_body,
+          source: body.source as EpisodeType,
+          source_description: body.source_description,
+          reference_time: refTime,
+          group_id: groupId,
+          uuid: body.uuid ?? null,
+          excluded_entity_types: body.excluded_entity_types ?? null,
+          custom_extraction_instructions: body.custom_extraction_instructions ?? null,
+          previous_episode_uuids: body.previous_episode_uuids ?? null,
+          update_communities: body.update_communities,
+          strict_edge_types: body.strict_edge_types,
+          saga: body.saga ?? null,
+          saga_previous_episode_uuid: body.saga_previous_episode_uuid ?? null,
+        });
+        return c.json({
+          mode: 'sync',
+          message: `Episode '${body.name}' ingested synchronously into group '${groupId}'`,
+          episode: formatEpisodeResult(res.episode),
+          nodes: res.nodes.map(toNodeResult),
+          edges: res.edges.map(toEdgeResult),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('already belongs to another group')) {
+          return c.json({ error: redactErrorSecrets(msg), code: 'CROSS_GROUP_UUID_CONFLICT' }, 409);
+        }
+        throw err;
+      }
     }
 
-    const queued = await svc.enqueueEpisodeJob({
-      groupId,
-      name: body.name,
-      content: body.episode_body,
-      source: body.source,
-      sourceDescription: body.source_description,
-      uuid: body.uuid ?? null,
-      referenceTime: refTime.toISOString(),
-      excludedEntityTypes: body.excluded_entity_types ?? null,
-      customExtractionInstructions: body.custom_extraction_instructions ?? null,
-      previousEpisodeUuids: body.previous_episode_uuids ?? null,
-      updateCommunities: body.update_communities,
-      strictEdgeTypes: body.strict_edge_types,
-      saga: body.saga ?? null,
-      sagaPreviousEpisodeUuid: body.saga_previous_episode_uuid ?? null,
-    });
+    let queued;
+    try {
+      queued = await svc.enqueueEpisodeJob({
+        groupId,
+        name: body.name,
+        content: body.episode_body,
+        source: body.source,
+        sourceDescription: body.source_description,
+        uuid: body.uuid ?? null,
+        referenceTime: refTime.toISOString(),
+        excludedEntityTypes: body.excluded_entity_types ?? null,
+        customExtractionInstructions: body.custom_extraction_instructions ?? null,
+        previousEpisodeUuids: body.previous_episode_uuids ?? null,
+        updateCommunities: body.update_communities,
+        strictEdgeTypes: body.strict_edge_types,
+        saga: body.saga ?? null,
+        sagaPreviousEpisodeUuid: body.saga_previous_episode_uuid ?? null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('already belongs to another group')) {
+        return c.json({ error: redactErrorSecrets(msg), code: 'CROSS_GROUP_UUID_CONFLICT' }, 409);
+      }
+      throw err;
+    }
 
     return c.json(
       {
@@ -1144,6 +1359,17 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
     const groupId = c.req.query('group_id') ?? null;
+    if (groupId) {
+      const forbidden = ensureGroupAccess(c, groupId);
+      if (forbidden) return forbidden;
+    }
+    const auth = c.get('auth');
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      const existing = await svc.driver.getEpisodicNodeByUuid(uuid, groupId);
+      if (!existing || !isGroupAllowed(existing.group_id, auth)) {
+        return c.json({ error: `Episode '${uuid}' not found` }, 404);
+      }
+    }
     await svc.engine.removeEpisode(uuid, groupId);
     return c.json({ message: `Episode ${uuid} deleted with cascade cleanup` });
   });
@@ -1154,6 +1380,17 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
     const groupId = c.req.query('group_id') ?? null;
+    if (groupId) {
+      const forbidden = ensureGroupAccess(c, groupId);
+      if (forbidden) return forbidden;
+    }
+    const auth = c.get('auth');
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      const existing = await svc.driver.getEpisodicNodeByUuid(uuid, groupId);
+      if (!existing || !isGroupAllowed(existing.group_id, auth)) {
+        return c.json({ error: `Episode '${uuid}' not found` }, 404);
+      }
+    }
     const res = await svc.engine.getNodesAndEdgesByEpisode([uuid], groupId);
     return c.json({
       nodes: res.nodes.map(toNodeResult),
@@ -1167,6 +1404,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const body = AddTripletBodySchema.parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     const now = new Date();
     const validAt = parseIsoTimestamp(body.valid_at) ?? now;
     const invalidAt = parseIsoTimestamp(body.invalid_at);
@@ -1225,12 +1464,113 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
     const groupId = c.req.query('group_id') ?? null;
+    if (groupId) {
+      const forbidden = ensureGroupAccess(c, groupId);
+      if (forbidden) return forbidden;
+    }
+    const auth = c.get('auth');
     const existing = await svc.driver.getEntityEdgeByUuid(uuid, groupId);
-    if (!existing) {
+    if (!existing || !isGroupAllowed(existing.group_id, auth)) {
       return c.json({ error: `Edge '${uuid}' not found` }, 404);
     }
     await svc.driver.deleteEntityEdge(uuid);
     return c.json({ message: `Entity edge ${uuid} deleted` });
+  });
+
+  // Update entity node metadata (name / summary / labels / attributes + auto re-embed on name change)
+  api.put('/nodes/:uuid', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const uuid = c.req.param('uuid');
+    const body = z
+      .object({
+        name: z.string().min(1).max(191).optional(),
+        summary: z.string().optional(),
+        labels: z.array(z.string().min(1).max(64)).optional(),
+        attributes: z.record(z.unknown()).optional(),
+      })
+      .parse(await c.req.json());
+
+    const auth = c.get('auth');
+    const existing = await svc.driver.getEntityNodeByUuid(uuid);
+    if (!existing || !isGroupAllowed(existing.group_id, auth)) {
+      return c.json({ error: `Entity node '${uuid}' not found` }, 404);
+    }
+
+    if (body.labels) validateNodeLabels(body.labels);
+    let nameEmbedding: number[] | null | undefined = undefined;
+    if (body.name !== undefined && body.name.trim() !== existing.name) {
+      nameEmbedding = svc.engine.embedder
+        ? await svc.engine.embedder.create(body.name.trim()).catch(() => null)
+        : null;
+    }
+
+    const updated = await svc.driver.updateEntityNode(uuid, {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.summary !== undefined ? { summary: body.summary } : {}),
+      ...(body.labels !== undefined ? { labels: body.labels } : {}),
+      ...(body.attributes !== undefined ? { attributes: body.attributes } : {}),
+      ...(nameEmbedding !== undefined ? { name_embedding: nameEmbedding } : {}),
+    });
+    if (!updated) {
+      return c.json({ error: `Entity node '${uuid}' not found` }, 404);
+    }
+    return c.json({
+      message: `实体节点「${updated.name}」已更新`,
+      node: toNodeResult(updated),
+    });
+  });
+
+  // Merge duplicate entity node (source_uuid -> target_uuid within same group_id)
+  api.post('/nodes/merge', async (c) => {
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const body = z
+      .object({
+        source_uuid: z.string().min(1).max(64),
+        target_uuid: z.string().min(1).max(64),
+        group_id: z.string().max(128).optional(),
+        merge_summary: z.boolean().optional().default(true),
+      })
+      .parse(await c.req.json());
+
+    const auth = c.get('auth');
+    const [source, target] = await Promise.all([
+      svc.driver.getEntityNodeByUuid(body.source_uuid),
+      svc.driver.getEntityNodeByUuid(body.target_uuid),
+    ]);
+    if (!source || !isGroupAllowed(source.group_id, auth)) {
+      return c.json({ error: `源节点 '${body.source_uuid}' 不存在` }, 404);
+    }
+    if (!target || !isGroupAllowed(target.group_id, auth)) {
+      return c.json({ error: `目标节点 '${body.target_uuid}' 不存在` }, 404);
+    }
+    if (source.group_id !== target.group_id) {
+      return c.json(
+        { error: `禁止跨分区合并节点（${source.group_id} vs ${target.group_id}）` },
+        400,
+      );
+    }
+
+    try {
+      const result = await svc.driver.mergeEntityNodes(body.source_uuid, body.target_uuid, {
+        groupId: body.group_id ?? null,
+        mergeSummary: body.merge_summary,
+      });
+      const updatedTarget = await svc.driver.getEntityNodeByUuid(body.target_uuid);
+      return c.json({
+        message: `已将「${source.name}」合并至「${target.name}」（迁移 ${result.moved_edges} 条边，去重 ${result.deduplicated_edges} 条，移除 ${result.dropped_self_loops} 条自环）`,
+        result,
+        target_node: updatedTarget ? toNodeResult(updatedTarget) : null,
+      });
+    } catch (err) {
+      return c.json(
+        { error: redactErrorSecrets(err instanceof Error ? err.message : String(err)) },
+        400,
+      );
+    }
   });
 
   // Delete single entity node (cascade edge/episodic link cleanup)
@@ -1239,8 +1579,13 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
     const groupId = c.req.query('group_id') ?? null;
+    if (groupId) {
+      const forbidden = ensureGroupAccess(c, groupId);
+      if (forbidden) return forbidden;
+    }
+    const auth = c.get('auth');
     const existing = await svc.driver.getEntityNodeByUuid(uuid);
-    if (!existing || (groupId && existing.group_id !== groupId)) {
+    if (!existing || (groupId && existing.group_id !== groupId) || !isGroupAllowed(existing.group_id, auth)) {
       return c.json({ error: `Entity node '${uuid}' not found` }, 404);
     }
     await svc.driver.deleteEntityNodesByUuids([uuid]);
@@ -1262,7 +1607,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       })
       .parse(await c.req.json().catch(() => ({})));
 
-    const groupIds = coerceGroupIds(body.group_ids);
+    const requestedGroups = coerceGroupIds(body.group_ids);
+    const scoped = resolveApiReadGroups(c, requestedGroups);
+    if ('response' in scoped) return scoped.response;
+    const groupIds = scoped.groups;
     const resolved = c.get('resolvedEnv');
     const configuredDim = Number.parseInt(resolved.env.EMBEDDING_DIM ?? '1536', 10) || 1536;
     // Probe live embedder dimension first so switching models triggers reindex even if EMBEDDING_DIM wasn't updated
@@ -1314,7 +1662,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         async: z.boolean().optional(),
       })
       .parse(await c.req.json().catch(() => ({})));
-    const groupIds = coerceGroupIds(body.group_ids) ?? [svc.defaultGroupId];
+    const requested = coerceGroupIds(body.group_ids);
+    const scoped = resolveApiReadGroups(c, requested);
+    if ('response' in scoped) return scoped.response;
+    const groupIds = scoped.groups ?? [svc.defaultGroupId];
 
     if (body.async && svc.env.COMMUNITY_WORKFLOW) {
       const jobId = crypto.randomUUID();
@@ -1383,6 +1734,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       .object({ saga_name: z.string().min(1), group_id: z.string().optional() })
       .parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     const sagas = await svc.driver.getSagasByGroupIds([groupId]);
     const match = sagas.find((s) => s.name === body.saga_name);
     if (!match) {
@@ -1404,8 +1757,13 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       return c.json({ jobs: [], do_queue_state: null });
     }
     const groupId = c.req.query('group_id') ?? null;
+    if (groupId) {
+      const forbidden = ensureGroupAccess(c, groupId);
+      if (forbidden) return forbidden;
+    }
+    const auth = c.get('auth');
     const limit = Math.min(Number.parseInt(c.req.query('limit') ?? '50', 10) || 50, 200);
-    const jobs = await svc.driver.listIngestionJobs(groupId, limit);
+    const jobs = await svc.driver.listIngestionJobs(groupId, limit, auth?.allowedGroups ?? null);
 
     let doQueueState: unknown = null;
     if (groupId && svc.env.GROUP_QUEUE_DO) {
@@ -1419,25 +1777,125 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     }
 
     return c.json({
-      jobs: jobs.map((j) => ({
-        ...j,
-        error_message: j.error_message ? redactErrorSecrets(j.error_message) : null,
-        created_at: j.created_at.toISOString(),
-        started_at: j.started_at?.toISOString() ?? null,
-        completed_at: j.completed_at?.toISOString() ?? null,
-      })),
+      jobs: jobs.map((j) => {
+        const rawPayload = j.payload ?? {};
+        const rawContent = typeof rawPayload.content === 'string' ? rawPayload.content : '';
+        const { content: _omitContent, ...restPayload } = rawPayload;
+        const preview =
+          typeof rawPayload.content_preview === 'string'
+            ? rawPayload.content_preview
+            : rawContent.slice(0, 200);
+        return {
+          ...j,
+          can_retry: j.job_type === 'episode' && rawContent.trim().length > 0,
+          payload: {
+            ...restPayload,
+            ...(preview ? { content_preview: preview } : {}),
+          },
+          error_message: j.error_message ? redactErrorSecrets(j.error_message) : null,
+          created_at: j.created_at.toISOString(),
+          started_at: j.started_at?.toISOString() ?? null,
+          completed_at: j.completed_at?.toISOString() ?? null,
+        };
+      }),
       do_queue_state: doQueueState,
     });
   });
 
+  // Retry a failed (or non-running) ingestion job using its persisted replay payload
+  const ReplayJobPayloadSchema = z.object({
+    name: z.string().optional(),
+    content: z.string().max(262144).optional(),
+    source: z.enum(['text', 'json', 'message', 'fact_triple']).optional(),
+    source_description: z.string().optional(),
+    uuid: z.string().nullable().optional(),
+    reference_time: z.string().optional(),
+    excluded_entity_types: z.array(z.string()).nullable().optional(),
+    custom_extraction_instructions: z.string().nullable().optional(),
+    previous_episode_uuids: z.array(z.string()).nullable().optional(),
+    update_communities: z.boolean().optional(),
+    strict_edge_types: z.boolean().optional(),
+    saga: z.string().nullable().optional(),
+    saga_previous_episode_uuid: z.string().nullable().optional(),
+  });
+
+  api.post('/jobs/:jobId/retry', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const auth = c.get('auth');
+    const jobId = c.req.param('jobId');
+    const job = await svc.driver.getIngestionJob(jobId);
+    if (!job || !isGroupAllowed(job.group_id, auth)) {
+      return c.json({ error: `任务 '${jobId}' 不存在` }, 404);
+    }
+    if (job.status === 'running' || job.status === 'queued') {
+      return c.json({ error: `任务 '${jobId}' 当前处于 ${job.status} 状态，无需重复入队` }, 409);
+    }
+    if (job.job_type !== 'episode') {
+      return c.json({ error: `暂仅支持重试剧集入库任务（当前类型：${job.job_type}）` }, 400);
+    }
+
+    const parsedPayload = ReplayJobPayloadSchema.safeParse(job.payload ?? {});
+    const p = parsedPayload.success ? parsedPayload.data : {};
+    const content = typeof p.content === 'string' ? p.content : '';
+    if (!content.trim()) {
+      return c.json(
+        {
+          error:
+            '该历史任务创建于旧版本，未持久化原始剧集正文（payload.content），请在「录入」页重新提交内容。',
+        },
+        400,
+      );
+    }
+
+    const name = p.name?.trim() ? p.name.trim().slice(0, 191) : `Retry ${jobId.slice(0, 8)}`;
+    const source: EpisodeType = p.source ?? 'text';
+    const referenceTime =
+      p.reference_time?.trim() ? p.reference_time : new Date().toISOString();
+
+    const queued = await svc.enqueueEpisodeJob({
+      groupId: job.group_id,
+      name,
+      content,
+      source,
+      sourceDescription: p.source_description ?? '',
+      uuid: p.uuid ?? null,
+      referenceTime,
+      excludedEntityTypes: p.excluded_entity_types ?? null,
+      customExtractionInstructions: p.custom_extraction_instructions ?? null,
+      previousEpisodeUuids: p.previous_episode_uuids ?? null,
+      updateCommunities: Boolean(p.update_communities),
+      strictEdgeTypes: Boolean(p.strict_edge_types),
+      saga: p.saga ?? null,
+      sagaPreviousEpisodeUuid: p.saga_previous_episode_uuid ?? null,
+    });
+
+    return c.json(
+      {
+        mode: queued.mode,
+        job_id: queued.jobId,
+        retried_from_job_id: jobId,
+        workflow_instance_id: queued.workflowInstanceId,
+        message: `任务「${name}」已重新入队（新任务 ${queued.jobId.slice(0, 8)}）`,
+      },
+      202,
+    );
+  });
+
   // Emergency DO queue unlock & stuck-job cleanup per group_id
   api.post('/jobs/reset', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = z
       .object({ group_id: z.string().min(1).max(128).optional() })
       .parse(await c.req.json().catch(() => ({})));
     const groupId = body.group_id?.trim() || svc.defaultGroupId;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
 
     let clearedState: unknown = null;
     if (svc.env.GROUP_QUEUE_DO) {
@@ -1480,6 +1938,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
   api.get('/ontology/:groupId', async (c) => {
     const svc = requireService(c);
     const groupId = c.req.param('groupId');
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     if (!svc) {
       return c.json({
         group_id: groupId,
@@ -1503,6 +1963,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const groupId = c.req.param('groupId');
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     const parsed = OntologyConfigSchema.parse(await c.req.json());
     const config: OntologyConfig = {
       group_id: groupId,
@@ -1517,6 +1979,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
 
   // Clear group graph data (requires explicit group_ids confirmation)
   api.post('/graph/clear', async (c) => {
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = z
@@ -1528,6 +1992,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!groups || groups.length === 0) {
       return c.json({ error: 'At least one group_id must be specified' }, 400);
     }
+    const scoped = resolveApiReadGroups(c, groups);
+    if ('response' in scoped) return scoped.response;
     await svc.driver.clearData(groups);
     return c.json({ message: `Graph cleared for groups: ${groups.join(', ')}` });
   });
@@ -1598,6 +2064,13 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     const rawGroup = c.req.query('group_id');
     const includeGlobal = c.req.query('include_global') !== 'false';
+    const skillsLimitParam = Number.parseInt(c.req.query('skills_limit') ?? '200', 10);
+    const skillsLimit = Number.isFinite(skillsLimitParam)
+      ? Math.min(Math.max(skillsLimitParam, 1), 500)
+      : 200;
+    const skillsOffsetParam = Number.parseInt(c.req.query('skills_offset') ?? '0', 10);
+    const skillsOffset = Number.isFinite(skillsOffsetParam) ? Math.max(0, skillsOffsetParam) : 0;
+
     if (!svc) {
       return c.json({
         group_ids: [GLOBAL_LEARNING_GROUP],
@@ -1611,6 +2084,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
           active_blueprints: 0,
           skills_needing_attention: [],
         },
+        skills_total: 0,
         skills: [],
         profile: [],
         sessions: [],
@@ -1618,14 +2092,32 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         blueprints: [],
       });
     }
-    const explicitGroups = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
-    const scopeGroups =
-      rawGroup === '__all__'
-        ? null
-        : resolveLearningGroupIds(explicitGroups, svc.defaultGroupId, includeGlobal);
-    const [stats, skills, profile, sessions, pitfalls, blueprints] = await Promise.all([
+    const auth = c.get('auth');
+    let scopeGroups: string[] | null = null;
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      if (rawGroup && rawGroup !== '__all__') {
+        const forbidden = ensureGroupAccess(c, rawGroup);
+        if (forbidden) return forbidden;
+        const base = [rawGroup];
+        if (includeGlobal && isGroupAllowed(GLOBAL_LEARNING_GROUP, auth) && !base.includes(GLOBAL_LEARNING_GROUP)) {
+          base.push(GLOBAL_LEARNING_GROUP);
+        }
+        scopeGroups = base;
+      } else {
+        scopeGroups = [...auth.allowedGroups];
+      }
+    } else {
+      const explicitGroups = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+      scopeGroups =
+        rawGroup === '__all__'
+          ? null
+          : resolveLearningGroupIds(explicitGroups, svc.defaultGroupId, includeGlobal);
+    }
+
+    const [stats, skillsTotal, skills, profile, sessions, pitfalls, blueprints] = await Promise.all([
       svc.driver.getLearningStats(scopeGroups),
-      svc.driver.listSkills(scopeGroups, 'all', 100),
+      svc.driver.countSkills(scopeGroups, 'all', null),
+      svc.driver.listSkills(scopeGroups, 'all', skillsLimit, skillsOffset),
       svc.driver.listUserProfileTraits(scopeGroups, null),
       svc.driver.listSessionDigests(scopeGroups, 40),
       svc.driver.listPitfalls(scopeGroups, 'all', 100),
@@ -1634,6 +2126,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     return c.json({
       group_ids: scopeGroups ?? ['__all__'],
       stats,
+      skills_total: skillsTotal,
       skills: skills.map((s) => formatSkillResult(s, { includeContent: true, includeHistory: true })),
       profile: profile.map(formatProfileTraitResult),
       sessions: sessions.map((s) => formatSessionDigestResult(s)),
@@ -1642,11 +2135,27 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     });
   });
 
+  api.get('/learning/skills/:uuid', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const auth = c.get('auth');
+    const uuid = c.req.param('uuid');
+    const skill = await svc.driver.getSkillBySlugOrUuid(uuid, auth?.allowedGroups ?? null);
+    if (!skill || !isGroupAllowed(skill.group_id, auth)) {
+      return c.json({ error: `Skill '${uuid}' not found` }, 404);
+    }
+    return c.json({
+      skill: formatSkillResult(skill, { includeContent: true, includeHistory: true }),
+    });
+  });
+
   api.post('/learning/skills', async (c) => {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = SkillUpsertBodySchema.parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     let embedding: number[] | null | undefined = undefined;
     if (svc.engine.embedder) {
       const doc = buildSkillSearchDocument({
@@ -1673,6 +2182,65 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     });
   });
 
+  // Non-destructive rollback: publishes v(N+1) from a historical snapshot in `history`
+  api.post('/learning/skills/:uuid/rollback', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const uuid = c.req.param('uuid');
+    const body = z
+      .object({
+        target_version: z.coerce.number().int().min(1),
+        changelog: z.string().max(191).optional(),
+      })
+      .parse(await c.req.json());
+
+    const auth = c.get('auth');
+    const existing = await svc.driver.getSkillBySlugOrUuid(uuid, auth?.allowedGroups ?? null);
+    if (!existing || !isGroupAllowed(existing.group_id, auth)) {
+      return c.json({ error: `Skill '${uuid}' not found` }, 404);
+    }
+
+    const snapshot = existing.history.find((h) => h.version === body.target_version);
+    if (!snapshot) {
+      return c.json(
+        { error: `历史快照中未找到版本 v${body.target_version}（当前版本 v${existing.version}）` },
+        404,
+      );
+    }
+
+    let embedding: number[] | null | undefined = undefined;
+    if (svc.engine.embedder) {
+      const doc = buildSkillSearchDocument({
+        slug: existing.slug,
+        name: existing.name,
+        description: existing.description,
+        triggers: existing.triggers,
+        tags: existing.tags,
+        content: snapshot.content,
+      });
+      embedding = await svc.engine.embedder.create(doc).catch(() => null);
+    }
+
+    const { skill } = await svc.driver.upsertSkill({
+      group_id: existing.group_id,
+      slug: existing.slug,
+      name: existing.name,
+      description: existing.description,
+      triggers: existing.triggers,
+      tags: existing.tags,
+      content: snapshot.content,
+      changelog: body.changelog?.trim() || `Rollback to v${snapshot.version}`,
+      status: existing.status,
+      embedding,
+    });
+
+    return c.json({
+      message: `已非破坏性回滚至 v${snapshot.version} 内容，并发布为新版本 v${skill.version}`,
+      rolled_back_to_version: snapshot.version,
+      skill: formatSkillResult(skill, { includeContent: true, includeHistory: true }),
+    });
+  });
+
   api.post('/learning/skills/:uuid/feedback', async (c) => {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
@@ -1683,7 +2251,12 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         note: z.string().optional(),
       })
       .parse(await c.req.json());
-    const updated = await svc.driver.recordSkillFeedback(uuid, body.outcome, null);
+    const auth = c.get('auth');
+    const existing = await svc.driver.getSkillBySlugOrUuid(uuid, auth?.allowedGroups ?? null);
+    if (!existing || !isGroupAllowed(existing.group_id, auth)) {
+      return c.json({ error: `Skill '${uuid}' not found` }, 404);
+    }
+    const updated = await svc.driver.recordSkillFeedback(existing.uuid, body.outcome, [existing.group_id]);
     if (!updated) return c.json({ error: `Skill '${uuid}' not found` }, 404);
     const nudge = buildFeedbackNudge(updated, body.outcome, body.note);
     return c.json({
@@ -1697,6 +2270,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
+    const auth = c.get('auth');
+    const resolved = await svc.driver.resolveLearningRecordUuid('skill', { uuid });
+    if (!resolved || !isGroupAllowed(resolved.group_id, auth)) {
+      return c.json({ error: `Skill '${uuid}' not found` }, 404);
+    }
     const deleted = await svc.driver.deleteSkill(uuid);
     if (!deleted) return c.json({ error: `Skill '${uuid}' not found` }, 404);
     return c.json({ message: `技能 ${uuid} 已删除` });
@@ -1706,8 +2284,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const body = ProfileTraitBodySchema.parse(await c.req.json());
+    const groupId = body.group_id.trim() || GLOBAL_LEARNING_GROUP;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     const { trait, created } = await svc.driver.upsertUserProfileTrait({
-      group_id: body.group_id.trim() || GLOBAL_LEARNING_GROUP,
+      group_id: groupId,
       category: body.category as ProfileCategory,
       trait_key: body.trait_key,
       trait_value: body.trait_value,
@@ -1725,6 +2306,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
+    const auth = c.get('auth');
+    const target = await svc.driver.getUserProfileTraitByUuid(uuid);
+    if (!target || !isGroupAllowed(target.group_id, auth)) {
+      return c.json({ error: `Profile trait '${uuid}' not found` }, 404);
+    }
     const deleted = await svc.driver.deleteUserProfileTrait({ uuid });
     if (!deleted) return c.json({ error: `Profile trait '${uuid}' not found` }, 404);
     return c.json({ message: `画像条目 ${uuid} 已删除` });
@@ -1735,6 +2321,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const body = SessionDigestBodySchema.parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     const sessionId =
       body.session_id?.trim() || `sess-${new Date().toISOString().replace(/[:.]/g, '-')}`;
     const { session, created } = await svc.driver.saveSessionDigest({
@@ -1759,10 +2347,22 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const q = (c.req.query('q') ?? '').trim();
     const rawGroup = c.req.query('group_id');
     const limit = Math.min(Number.parseInt(c.req.query('limit') ?? '15', 10) || 15, 50);
-    const scopeGroups =
-      rawGroup && rawGroup !== '__all__'
-        ? resolveLearningGroupIds([rawGroup], svc.defaultGroupId, true)
-        : null;
+    const auth = c.get('auth');
+    let scopeGroups: string[] | null = null;
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      if (rawGroup && rawGroup !== '__all__') {
+        const forbidden = ensureGroupAccess(c, rawGroup);
+        if (forbidden) return forbidden;
+        scopeGroups = [rawGroup];
+      } else {
+        scopeGroups = [...auth.allowedGroups];
+      }
+    } else {
+      scopeGroups =
+        rawGroup && rawGroup !== '__all__'
+          ? resolveLearningGroupIds([rawGroup], svc.defaultGroupId, true)
+          : null;
+    }
     if (!q) {
       const list = await svc.driver.listSessionDigests(scopeGroups, limit);
       return c.json({
@@ -1781,6 +2381,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
+    const auth = c.get('auth');
+    const resolved = await svc.driver.resolveLearningRecordUuid('session_digest', { uuid });
+    if (!resolved || !isGroupAllowed(resolved.group_id, auth)) {
+      return c.json({ error: `Session digest '${uuid}' not found` }, 404);
+    }
     const deleted = await svc.driver.deleteSessionDigest(uuid);
     if (!deleted) return c.json({ error: `Session digest '${uuid}' not found` }, 404);
     return c.json({ message: `会话摘要 ${uuid} 已删除` });
@@ -1791,6 +2396,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const body = PitfallBodySchema.parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     let embedding: number[] | null | undefined = undefined;
     if (svc.engine.embedder) {
       const doc = buildPitfallSearchDocument({
@@ -1824,6 +2431,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
+    const auth = c.get('auth');
+    const resolved = await svc.driver.resolveLearningRecordUuid('pitfall', { uuid });
+    if (!resolved || !isGroupAllowed(resolved.group_id, auth)) {
+      return c.json({ error: `Pitfall '${uuid}' not found` }, 404);
+    }
     const deleted = await svc.driver.deletePitfall(uuid);
     if (!deleted) return c.json({ error: `Pitfall '${uuid}' not found` }, 404);
     return c.json({ message: `避坑记录 ${uuid} 已删除` });
@@ -1834,6 +2446,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (!svc) return dbNotConfiguredResponse(c);
     const body = BlueprintBodySchema.parse(await c.req.json());
     const groupId = body.group_id?.trim() || svc.defaultGroupId || GLOBAL_LEARNING_GROUP;
+    const forbidden = ensureGroupAccess(c, groupId);
+    if (forbidden) return forbidden;
     let embedding: number[] | null | undefined = undefined;
     if (svc.engine.embedder) {
       const doc = buildBlueprintSearchDocument({
@@ -1866,6 +2480,11 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const svc = requireService(c);
     if (!svc) return dbNotConfiguredResponse(c);
     const uuid = c.req.param('uuid');
+    const auth = c.get('auth');
+    const resolved = await svc.driver.resolveLearningRecordUuid('blueprint', { uuid });
+    if (!resolved || !isGroupAllowed(resolved.group_id, auth)) {
+      return c.json({ error: `Design blueprint '${uuid}' not found` }, 404);
+    }
     const deleted = await svc.driver.deleteDesignBlueprint(uuid);
     if (!deleted) return c.json({ error: `Design blueprint '${uuid}' not found` }, 404);
     return c.json({ message: `架构蓝图 ${uuid} 已删除` });
@@ -1883,18 +2502,34 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         limit: z.coerce.number().int().min(1).max(30).optional().default(12),
       })
       .parse(await c.req.json());
-    const explicit = body.group_id && body.group_id !== '__all__' ? [body.group_id] : null;
-    const scopeGroups =
-      body.group_id === '__all__'
-        ? null
-        : resolveLearningGroupIds(explicit, svc.defaultGroupId, body.include_global);
+    const auth = c.get('auth');
+    let scopeGroups: string[] | null = null;
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      if (body.group_id && body.group_id !== '__all__') {
+        const forbidden = ensureGroupAccess(c, body.group_id);
+        if (forbidden) return forbidden;
+        const base = [body.group_id];
+        if (body.include_global && isGroupAllowed(GLOBAL_LEARNING_GROUP, auth) && !base.includes(GLOBAL_LEARNING_GROUP)) {
+          base.push(GLOBAL_LEARNING_GROUP);
+        }
+        scopeGroups = base;
+      } else {
+        scopeGroups = [...auth.allowedGroups];
+      }
+    } else {
+      const explicit = body.group_id && body.group_id !== '__all__' ? [body.group_id] : null;
+      scopeGroups =
+        body.group_id === '__all__'
+          ? null
+          : resolveLearningGroupIds(explicit, svc.defaultGroupId, body.include_global);
+    }
     const taskQuery = body.task.trim();
     const tags = body.tags && body.tags.length > 0 ? body.tags : null;
     let queryVector: number[] | null = null;
     if (taskQuery && svc.engine.embedder) {
       queryVector = await svc.engine.embedder.create(taskQuery).catch(() => null);
     }
-    const [pitfalls, blueprints, skills, profile] = await Promise.all([
+    const [pitfalls, blueprints, skillPage, profile] = await Promise.all([
       svc.driver.searchPitfalls(taskQuery, {
         groupIds: scopeGroups,
         tags,
@@ -1909,25 +2544,174 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         includeSuperseded: false,
         limit: body.limit,
       }),
-      svc.driver.searchSkills(taskQuery, {
+      svc.driver.searchSkillsPaged(taskQuery, {
         groupIds: scopeGroups,
         tags,
         queryVector,
         includeDeprecated: false,
         limit: body.limit,
+        offset: 0,
       }),
       svc.driver.listUserProfileTraits(scopeGroups, null),
     ]);
     return c.json({
       group_ids: scopeGroups ?? ['__all__'],
+      total_skills: skillPage.total,
+      has_more_skills: skillPage.hits.length < skillPage.total,
       warnings: buildGuardrailWarnings(
         pitfalls.map((p) => p.pitfall),
         blueprints.map((b) => b.blueprint),
       ),
       pitfalls: pitfalls.map((p) => formatPitfallResult(p.pitfall, p.score)),
       blueprints: blueprints.map((b) => formatBlueprintResult(b.blueprint, b.score)),
-      skills: skills.map((s) => formatSkillResult(s.skill, { includeContent: true, score: s.score })),
+      skills: skillPage.hits.map((s) =>
+        formatSkillResult(s.skill, { includeContent: true, score: s.score }),
+      ),
       profile_traits: profile.map(formatProfileTraitResult),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Portable Secret-Free JSON Backup Export & Restore
+  // ---------------------------------------------------------------------------
+
+  api.get('/backup/export', async (c) => {
+    c.header('Cache-Control', 'no-store, private');
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const rawGroup = c.req.query('group_id');
+    const explicit = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+    const scoped = resolveApiReadGroups(c, explicit);
+    if ('response' in scoped) return scoped.response;
+
+    const snapshot = await exportBackupSnapshot(svc.driver, scoped.groups);
+    if (c.req.query('download') === '1') {
+      const stamp = new Date().toISOString().slice(0, 10);
+      const label = rawGroup && rawGroup !== '__all__' ? rawGroup.replace(/[^A-Za-z0-9_-]/g, '_') : 'all';
+      c.header(
+        'Content-Disposition',
+        `attachment; filename="graphiti-backup-${label}-${stamp}.json"`,
+      );
+    }
+    return c.json(snapshot);
+  });
+
+  api.post('/backup/import', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const body = z
+      .object({
+        backup: z.unknown(),
+        mode: z.enum(['merge', 'replace_groups']).optional().default('merge'),
+      })
+      .parse(await c.req.json());
+
+    const auth = c.get('auth');
+    if (body.mode === 'replace_groups' && auth?.blockDestructive) {
+      return c.json(
+        { error: '当前令牌禁止执行覆盖替换恢复（replace_groups），请使用增量合并模式（merge）' },
+        403,
+      );
+    }
+
+    try {
+      const summary = await importBackupSnapshot(svc.driver, body.backup, {
+        mode: body.mode,
+        allowedGroups: auth?.allowedGroups ?? null,
+      });
+      return c.json({
+        status: 'ok',
+        message: `备份恢复完成（${summary.mode === 'replace_groups' ? '按分区重建' : '增量合并'}），涉及 ${summary.affected_groups.length} 个分区`,
+        summary,
+      });
+    } catch (err) {
+      const msg = redactErrorSecrets(err instanceof Error ? err.message : String(err));
+      const status = msg.includes('outside token scope')
+        ? 403
+        : msg.includes('cross-group UUID conflict')
+          ? 409
+          : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Memory Health Audit & Selective Cleanup
+  // ---------------------------------------------------------------------------
+
+  api.get('/health-audit', async (c) => {
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const rawGroup = c.req.query('group_id');
+    const staleParam = Number.parseInt(c.req.query('stale_days') ?? '90', 10);
+    const staleDays = Number.isFinite(staleParam) ? Math.min(Math.max(staleParam, 1), 3650) : 90;
+    const explicit = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+    const scoped = resolveApiReadGroups(c, explicit);
+    if ('response' in scoped) return scoped.response;
+
+    const report = await svc.driver.getMemoryHealthReport(scoped.groups, staleDays);
+    return c.json(report);
+  });
+
+  api.post('/health-audit/cleanup', async (c) => {
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
+    const svc = requireService(c);
+    if (!svc) return dbNotConfiguredResponse(c);
+    const body = z
+      .object({
+        action: z.enum(['delete_orphan_nodes', 'delete_invalidated_edges', 'deprecate_skills']),
+        uuids: z.array(z.string().min(1).max(64)).min(1).max(200),
+      })
+      .parse(await c.req.json());
+
+    const auth = c.get('auth');
+    const uniqueUuids = Array.from(new Set(body.uuids));
+
+    if (body.action === 'delete_orphan_nodes') {
+      const res = await svc.driver.deleteOrphanEntityNodesByUuids(
+        uniqueUuids,
+        auth?.allowedGroups ?? null,
+      );
+      if (res.forbiddenGroup) {
+        return c.json({ error: '目标中包含当前令牌无权操作的分区节点', code: 'GROUP_SCOPE_FORBIDDEN' }, 403);
+      }
+      return c.json({
+        action: body.action,
+        affected_count: res.deletedCount,
+        message: `已清理 ${res.deletedCount} 个孤立实体节点`,
+      });
+    }
+
+    if (body.action === 'delete_invalidated_edges') {
+      const res = await svc.driver.deleteInvalidatedEntityEdgesByUuids(
+        uniqueUuids,
+        auth?.allowedGroups ?? null,
+      );
+      if (res.forbiddenGroup) {
+        return c.json({ error: '目标中包含当前令牌无权操作的分区事实边', code: 'GROUP_SCOPE_FORBIDDEN' }, 403);
+      }
+      return c.json({
+        action: body.action,
+        affected_count: res.deletedCount,
+        message: `已清理 ${res.deletedCount} 条历史失效事实边`,
+      });
+    }
+
+    // deprecate_skills
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      for (const uuid of uniqueUuids) {
+        const resolved = await svc.driver.resolveLearningRecordUuid('skill', { uuid });
+        if (resolved && !auth.allowedGroups.includes(resolved.group_id)) {
+          return c.json({ error: '目标中包含当前令牌无权操作的分区技能', code: 'GROUP_SCOPE_FORBIDDEN' }, 403);
+        }
+      }
+    }
+    const deprecatedCount = await svc.driver.deprecateSkillsByUuids(uniqueUuids);
+    return c.json({
+      action: body.action,
+      affected_count: deprecatedCount,
+      message: `已将 ${deprecatedCount} 条技能标记为已停用（deprecated）`,
     });
   });
 

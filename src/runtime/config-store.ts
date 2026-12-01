@@ -9,6 +9,7 @@
 
 import { z } from 'zod';
 import type { D1DatabaseLike, Env } from '../types/env.js';
+import { validateGroupIds } from '../types/graph.js';
 import type { CfSqlStorageLike } from './group-queue.js';
 import {
   clampPasscodeRememberDays,
@@ -19,6 +20,39 @@ import {
 
 export const RUNTIME_CONFIG_DO_NAME = '__runtime_config__';
 const SINGLETON_ROW_KEY = 'global';
+export const MAX_SCOPED_API_TOKENS = 20;
+
+export type ScopedApiTokenRole = 'readonly' | 'readwrite';
+
+export interface ScopedApiTokenEntry {
+  id: string;
+  label: string;
+  token: string;
+  role: ScopedApiTokenRole;
+  allowed_groups: string[];
+  block_destructive?: boolean;
+  created_at: string;
+}
+
+export interface PublicScopedApiTokenDTO {
+  id: string;
+  label: string;
+  token_hint: string | null;
+  role: ScopedApiTokenRole;
+  allowed_groups: string[];
+  block_destructive: boolean;
+  created_at: string;
+}
+
+export function generateScopedApiToken(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, '0');
+  }
+  return `gw_tok_${hex}`;
+}
 
 export interface StoredRuntimeConfig {
   mysql_host?: string;
@@ -45,6 +79,8 @@ export interface StoredRuntimeConfig {
   max_vector_scan_rows?: number;
 
   api_auth_token?: string;
+  mcp_block_destructive?: boolean;
+  scoped_api_tokens?: ScopedApiTokenEntry[];
 
   // Console-only access passcode (never echoed; does not affect /mcp)
   console_passcode_hash?: string;
@@ -55,6 +91,30 @@ export interface StoredRuntimeConfig {
 
   updated_at?: string;
 }
+
+const ScopedApiTokenEntrySchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  label: z.string().trim().min(1).max(128),
+  token: z.string().trim().min(8).max(512),
+  role: z.enum(['readonly', 'readwrite']),
+  allowed_groups: z.array(z.string().trim().min(1).max(128)).max(50).default([]),
+  block_destructive: z.boolean().optional(),
+  created_at: z.string().max(64),
+});
+
+export const AddScopedTokenInputSchema = z.object({
+  id: z.string().trim().min(1).max(64).optional(),
+  label: z.string().trim().min(1, '令牌备注名称不能为空').max(128),
+  role: z.enum(['readonly', 'readwrite']).default('readonly'),
+  allowed_groups: z.array(z.string().trim().min(1).max(128)).max(50).optional().default([]),
+  block_destructive: z.boolean().optional(),
+  token: z
+    .string()
+    .trim()
+    .regex(/^gw_tok_[A-Za-z0-9_-]{24,}$/, '自定义作用域令牌必须以 gw_tok_ 开头且至少 31 个字符')
+    .max(512)
+    .optional(),
+});
 
 export const RuntimeConfigPatchSchema = z.object({
   // Optional shorthand URI; if provided, parsed into host/port/user/password/database/ssl
@@ -88,6 +148,9 @@ export const RuntimeConfigPatchSchema = z.object({
 
   api_auth_token: z.string().max(512).optional(),
   clear_api_auth_token: z.boolean().optional(),
+  mcp_block_destructive: z.boolean().optional(),
+  add_scoped_token: AddScopedTokenInputSchema.optional(),
+  revoke_scoped_token_id: z.string().min(1).max(64).optional(),
 });
 
 export type RuntimeConfigPatch = z.infer<typeof RuntimeConfigPatchSchema>;
@@ -113,6 +176,8 @@ export const StoredRuntimeConfigSnapshotSchema = z.object({
   default_group_id: z.string().max(128).optional(),
   max_vector_scan_rows: z.number().int().min(100).max(100000).optional(),
   api_auth_token: z.string().max(512).optional(),
+  mcp_block_destructive: z.boolean().optional(),
+  scoped_api_tokens: z.array(ScopedApiTokenEntrySchema).max(MAX_SCOPED_API_TOKENS).optional(),
   console_passcode_hash: z.string().max(256).optional(),
   console_passcode_salt: z.string().max(128).optional(),
   console_passcode_secret: z.string().max(256).optional(),
@@ -246,8 +311,11 @@ export function redactErrorSecrets(message: string): string {
   return message
     .replace(/(mysql2?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi, '$1****$3')
     .replace(/(password\s*[:=]\s*)([^\s,;]+)/gi, '$1****')
+    .replace(/(x-api-key\s*[:=]\s*)([^\s,;]+)/gi, '$1****')
+    .replace(/(api[_-]?key\s*[:=]\s*)([^\s,;]+)/gi, '$1****')
     .replace(/(Bearer\s+)([^\s,;]+)/gi, '$1****')
-    .replace(/\b(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1****');
+    .replace(/\b(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1****')
+    .replace(/\b(gw_tok_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/g, '$1****');
 }
 
 export function maskSecretHint(secret: string | undefined): string | null {
@@ -372,7 +440,67 @@ export function mergeStoredConfig(
     next.api_auth_token = patch.api_auth_token.trim();
   }
 
+  if (patch.mcp_block_destructive !== undefined) {
+    next.mcp_block_destructive = Boolean(patch.mcp_block_destructive);
+  }
+
+  if (patch.revoke_scoped_token_id) {
+    const targetId = patch.revoke_scoped_token_id.trim();
+    const filtered = (next.scoped_api_tokens ?? []).filter((t) => t.id !== targetId);
+    if (filtered.length > 0) next.scoped_api_tokens = filtered;
+    else delete next.scoped_api_tokens;
+  }
+
+  if (patch.add_scoped_token) {
+    const existingList = [...(next.scoped_api_tokens ?? [])];
+    if (existingList.length >= MAX_SCOPED_API_TOKENS) {
+      throw new Error(`作用域令牌数量已达上限（最多 ${MAX_SCOPED_API_TOKENS} 个），请先吊销不再使用的令牌`);
+    }
+    const cleanGroups = Array.from(
+      new Set(
+        (patch.add_scoped_token.allowed_groups ?? [])
+          .map((g) => g.trim())
+          .filter((g) => g.length > 0),
+      ),
+    );
+    validateGroupIds(cleanGroups);
+    const idValue = patch.add_scoped_token.id?.trim() || crypto.randomUUID();
+    const labelValue = patch.add_scoped_token.label.trim().slice(0, 128);
+    if (!labelValue) {
+      throw new Error('令牌备注名称不能为空');
+    }
+    const tokenValue = patch.add_scoped_token.token?.trim() || generateScopedApiToken();
+    if (tokenValue.length < 12) {
+      throw new Error('作用域令牌长度不能少于 12 个字符');
+    }
+    if (next.api_auth_token && tokenValue === next.api_auth_token) {
+      throw new Error('作用域令牌不得与主 API_AUTH_TOKEN 相同');
+    }
+    if (existingList.some((t) => t.id === idValue)) {
+      throw new Error(`作用域令牌 ID '${idValue}' 已存在`);
+    }
+    if (existingList.some((t) => t.token === tokenValue)) {
+      throw new Error('作用域令牌值已存在，请重新生成');
+    }
+    const entry: ScopedApiTokenEntry = {
+      id: idValue,
+      label: labelValue,
+      token: tokenValue,
+      role: patch.add_scoped_token.role === 'readwrite' ? 'readwrite' : 'readonly',
+      allowed_groups: cleanGroups,
+      block_destructive:
+        patch.add_scoped_token.role === 'readonly'
+          ? true
+          : Boolean(patch.add_scoped_token.block_destructive),
+      created_at: new Date().toISOString(),
+    };
+    existingList.push(entry);
+    next.scoped_api_tokens = existingList;
+  }
+
   next.updated_at = new Date().toISOString();
+  // Pre-validate against DO snapshot schema before persisting to D1 so D1 and DO can never drift out of sync
+  StoredRuntimeConfigSnapshotSchema.parse(next);
   return next;
 }
 
@@ -1010,13 +1138,13 @@ const d1Initialized = new WeakSet<D1DatabaseLike>();
 
 async function ensureD1ConfigTable(db: D1DatabaseLike): Promise<void> {
   if (d1Initialized.has(db)) return;
-  await db.exec(
-    `CREATE TABLE IF NOT EXISTS runtime_config (
-      config_key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    )`,
-  );
+  // Use prepared DDL instead of D1 `exec()`, because Cloudflare D1 `exec()` splits SQL
+  // by newline and fails with `D1_EXEC_ERROR: incomplete input: SQLITE_ERROR` on multi-line DDL.
+  await db
+    .prepare(
+      'CREATE TABLE IF NOT EXISTS runtime_config (config_key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL)',
+    )
+    .run();
   d1Initialized.add(db);
 }
 
@@ -1334,6 +1462,8 @@ export interface PublicRuntimeConfigDTO {
 
   has_api_auth_token: boolean;
   api_auth_token_source: 'env' | 'console' | 'none';
+  mcp_block_destructive: boolean;
+  scoped_api_tokens: PublicScopedApiTokenDTO[];
 
   has_console_passcode: boolean;
   console_passcode_remember_days: number;
@@ -1400,6 +1530,16 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
 
     has_api_auth_token: Boolean(res.env.API_AUTH_TOKEN?.trim()),
     api_auth_token_source: res.apiAuthTokenSource,
+    mcp_block_destructive: Boolean(res.stored.mcp_block_destructive),
+    scoped_api_tokens: (res.stored.scoped_api_tokens ?? []).map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      token_hint: maskSecretHint(entry.token),
+      role: entry.role,
+      allowed_groups: [...entry.allowed_groups],
+      block_destructive: entry.role === 'readonly' || Boolean(entry.block_destructive),
+      created_at: entry.created_at,
+    })),
 
     has_console_passcode: Boolean(
       res.stored.console_passcode_hash &&

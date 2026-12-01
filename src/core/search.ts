@@ -42,7 +42,7 @@ export function emptySearchResults(): SearchResults {
 }
 
 // ---------------------------------------------------------------------------
-// All 15 Official Graphiti Search Recipes
+// All 16 Graphiti Search Recipes
 // ---------------------------------------------------------------------------
 
 export const SEARCH_RECIPES: Record<string, SearchConfig> = {

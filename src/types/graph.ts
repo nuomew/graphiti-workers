@@ -451,3 +451,59 @@ export interface LearningStats {
     success_rate: number;
   }>;
 }
+
+export interface EntityMergeResult {
+  target_uuid: string;
+  removed_uuid: string;
+  group_id: string;
+  moved_edges: number;
+  deduplicated_edges: number;
+  dropped_self_loops: number;
+  moved_mentions: number;
+  moved_communities: number;
+}
+
+export interface MemoryHealthReport {
+  group_ids: string[];
+  stale_days: number;
+  orphan_nodes: Array<{
+    uuid: string;
+    group_id: string;
+    name: string;
+    created_at: string;
+  }>;
+  invalidated_edges: Array<{
+    uuid: string;
+    group_id: string;
+    name: string;
+    fact: string;
+    invalid_at: string | null;
+    expired_at: string | null;
+  }>;
+  low_success_skills: Array<{
+    uuid: string;
+    group_id: string;
+    slug: string;
+    name: string;
+    version: number;
+    use_count: number;
+    failure_count: number;
+    success_rate: number;
+  }>;
+  stale_skills: Array<{
+    uuid: string;
+    group_id: string;
+    slug: string;
+    name: string;
+    version: number;
+    use_count: number;
+    last_used_at: string | null;
+    updated_at: string;
+  }>;
+  counts: {
+    orphan_nodes: number;
+    invalidated_edges: number;
+    low_success_skills: number;
+    stale_skills: number;
+  };
+}

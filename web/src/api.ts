@@ -35,9 +35,29 @@ export interface StatusPayload {
   workers_ai_quota?: WorkersAiQuotaDTO;
   workflows_enabled: boolean;
   auth_enabled: boolean;
+  mcp_block_destructive?: boolean;
   default_group_id: string;
   groups: string[];
   recipes: string[];
+}
+
+export interface ScopedApiTokenDTO {
+  id: string;
+  label: string;
+  token_hint: string | null;
+  role: 'readonly' | 'readwrite';
+  allowed_groups: string[];
+  block_destructive: boolean;
+  created_at: string;
+}
+
+export interface CreatedScopedTokenDTO {
+  id: string;
+  label: string;
+  role: 'readonly' | 'readwrite';
+  allowed_groups: string[];
+  block_destructive: boolean;
+  token: string;
 }
 
 export interface RuntimeConfigDTO {
@@ -75,6 +95,8 @@ export interface RuntimeConfigDTO {
 
   has_api_auth_token: boolean;
   api_auth_token_source: 'env' | 'console' | 'none';
+  mcp_block_destructive?: boolean;
+  scoped_api_tokens?: ScopedApiTokenDTO[];
 
   has_console_passcode?: boolean;
   console_passcode_remember_days?: number;
@@ -240,6 +262,7 @@ export interface JobDTO {
   job_type: string;
   status: 'queued' | 'running' | 'completed' | 'failed';
   workflow_instance_id: string | null;
+  can_retry?: boolean;
   payload: Record<string, unknown>;
   result: Record<string, unknown> | null;
   error_message: string | null;
@@ -389,11 +412,75 @@ export interface LearningOverviewDTO {
       success_rate: number;
     }>;
   };
+  skills_total?: number;
   skills: SkillDTO[];
   profile: UserProfileTraitDTO[];
   sessions: SessionDigestDTO[];
   pitfalls: PitfallDTO[];
   blueprints: DesignBlueprintDTO[];
+}
+
+export interface EntityMergeResultDTO {
+  target_uuid: string;
+  removed_uuid: string;
+  group_id: string;
+  moved_edges: number;
+  deduplicated_edges: number;
+  dropped_self_loops: number;
+  moved_mentions: number;
+  moved_communities: number;
+}
+
+export interface MemoryHealthReportDTO {
+  group_ids: string[];
+  stale_days: number;
+  orphan_nodes: Array<{
+    uuid: string;
+    group_id: string;
+    name: string;
+    created_at: string;
+  }>;
+  invalidated_edges: Array<{
+    uuid: string;
+    group_id: string;
+    name: string;
+    fact: string;
+    invalid_at: string | null;
+    expired_at?: string | null;
+  }>;
+  low_success_skills: Array<{
+    uuid: string;
+    group_id: string;
+    slug: string;
+    name: string;
+    version: number;
+    use_count: number;
+    failure_count: number;
+    success_rate: number;
+  }>;
+  stale_skills: Array<{
+    uuid: string;
+    group_id: string;
+    slug: string;
+    name: string;
+    version: number;
+    use_count: number;
+    last_used_at: string | null;
+    updated_at: string;
+  }>;
+  counts: {
+    orphan_nodes: number;
+    invalidated_edges: number;
+    low_success_skills: number;
+    stale_skills: number;
+  };
+}
+
+export interface BackupImportSummaryDTO {
+  mode: 'merge' | 'replace_groups';
+  affected_groups: string[];
+  imported: Record<string, number>;
+  note: string;
 }
 
 const TOKEN_STORAGE_KEY = 'graphiti_console_token';
@@ -549,7 +636,12 @@ export const api = {
   getStatus: (token?: string) => apiFetch<StatusPayload>('/api/status', {}, token),
   getConfig: (token?: string) => apiFetch<RuntimeConfigDTO>('/api/config', {}, token),
   saveConfig: (payload: Record<string, unknown>, token?: string) =>
-    apiFetch<{ status: string; message: string; config: RuntimeConfigDTO }>(
+    apiFetch<{
+      status: string;
+      message: string;
+      config: RuntimeConfigDTO;
+      created_scoped_token?: CreatedScopedTokenDTO;
+    }>(
       '/api/config',
       { method: 'PUT', body: JSON.stringify(payload) },
       token,
@@ -608,6 +700,35 @@ export const api = {
       { method: 'DELETE' },
       token,
     ),
+  updateNode: (
+    uuid: string,
+    payload: {
+      name?: string;
+      summary?: string;
+      labels?: string[];
+      attributes?: Record<string, unknown>;
+    },
+    token?: string,
+  ) =>
+    apiFetch<{ message: string; node: GraphNodeDTO }>(
+      `/api/nodes/${encodeURIComponent(uuid)}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token,
+    ),
+  mergeNodes: (
+    payload: {
+      source_uuid: string;
+      target_uuid: string;
+      group_id?: string;
+      merge_summary?: boolean;
+    },
+    token?: string,
+  ) =>
+    apiFetch<{ message: string; result: EntityMergeResultDTO; target_node: GraphNodeDTO | null }>(
+      '/api/nodes/merge',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
   reindexVectors: (
     payload: { group_ids?: string[]; batch_size?: number } = {},
     token?: string,
@@ -649,6 +770,14 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ group_id: groupId }) },
       token,
     ),
+  retryJob: (jobId: string, token?: string) =>
+    apiFetch<{
+      mode: string;
+      job_id: string;
+      retried_from_job_id: string;
+      workflow_instance_id: string | null;
+      message: string;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }, token),
   getOntology: (groupId: string, token?: string) =>
     apiFetch<OntologyConfigDTO>(`/api/ontology/${encodeURIComponent(groupId)}`, {}, token),
   saveOntology: (groupId: string, config: Omit<OntologyConfigDTO, 'group_id'>, token?: string) =>
@@ -663,10 +792,27 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ group_ids: groupIds }) },
       token,
     ),
-  getLearningOverview: (groupId: string, token?: string) =>
-    apiFetch<LearningOverviewDTO>(
-      `/api/learning/overview?group_id=${encodeURIComponent(groupId)}`,
-      {},
+  getLearningOverview: (
+    groupId: string,
+    tokenOrOpts?: string | { skills_limit?: number; skills_offset?: number; token?: string },
+  ) => {
+    const qs = new URLSearchParams({ group_id: groupId });
+    let token: string | undefined;
+    if (typeof tokenOrOpts === 'string') {
+      token = tokenOrOpts;
+    } else if (tokenOrOpts) {
+      if (tokenOrOpts.skills_limit) qs.set('skills_limit', String(tokenOrOpts.skills_limit));
+      if (tokenOrOpts.skills_offset) qs.set('skills_offset', String(tokenOrOpts.skills_offset));
+      token = tokenOrOpts.token;
+    }
+    return apiFetch<LearningOverviewDTO>(`/api/learning/overview?${qs.toString()}`, {}, token);
+  },
+  getSkillDetail: (uuid: string, token?: string) =>
+    apiFetch<{ skill: SkillDTO }>(`/api/learning/skills/${encodeURIComponent(uuid)}`, {}, token),
+  rollbackSkill: (uuid: string, targetVersion: number, changelog?: string, token?: string) =>
+    apiFetch<{ message: string; rolled_back_to_version: number; skill: SkillDTO }>(
+      `/api/learning/skills/${encodeURIComponent(uuid)}/rollback`,
+      { method: 'POST', body: JSON.stringify({ target_version: targetVersion, changelog }) },
       token,
     ),
   upsertSkill: (payload: Record<string, unknown>, token?: string) =>
@@ -758,4 +904,35 @@ export const api = {
       skills: SkillDTO[];
       profile_traits: UserProfileTraitDTO[];
     }>('/api/learning/guardrails/recall', { method: 'POST', body: JSON.stringify(payload) }, token),
+  exportBackup: (groupId?: string, token?: string) =>
+    apiFetch<Record<string, unknown>>(
+      `/api/backup/export${groupId && groupId !== '__all__' ? `?group_id=${encodeURIComponent(groupId)}` : ''}`,
+      {},
+      token,
+    ),
+  importBackup: (
+    backup: unknown,
+    mode: 'merge' | 'replace_groups' = 'merge',
+    token?: string,
+  ) =>
+    apiFetch<{ status: string; message: string; summary: BackupImportSummaryDTO }>(
+      '/api/backup/import',
+      { method: 'POST', body: JSON.stringify({ backup, mode }) },
+      token,
+    ),
+  getHealthAudit: (groupId?: string, staleDays = 90, token?: string) => {
+    const qs = new URLSearchParams({ stale_days: String(staleDays) });
+    if (groupId && groupId !== '__all__') qs.set('group_id', groupId);
+    return apiFetch<MemoryHealthReportDTO>(`/api/health-audit?${qs.toString()}`, {}, token);
+  },
+  cleanupHealthAudit: (
+    action: 'delete_orphan_nodes' | 'delete_invalidated_edges' | 'deprecate_skills',
+    uuids: string[],
+    token?: string,
+  ) =>
+    apiFetch<{ action: string; affected_count: number; message: string }>(
+      '/api/health-audit/cleanup',
+      { method: 'POST', body: JSON.stringify({ action, uuids }) },
+      token,
+    ),
 };
