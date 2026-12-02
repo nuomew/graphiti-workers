@@ -5,33 +5,33 @@
 基于官方开源上游 [`getzep/graphiti`](https://github.com/getzep/graphiti)（`graphiti-core 0.32.1` + `mcp-server 1.1.5`，Apache-2.0 协议）完整移植与二次开发的 **TypeScript 原生 Cloudflare Workers 版本**：
 
 - **纯 MySQL 5.7 存储**：无需 Neo4j、FalkorDB 或任何外部向量数据库，二进制向量紧凑存入 `MEDIUMBLOB`，严格兼容 MySQL 5.7 语法与索引限制（共 **16 张表**，学习闭环与工程复利 5 张表支持按需懒建表自愈；`listGroupIds` 自动合并核心图谱表与 5 张学习表）。
-- **Cloudflare 原生全栈能力**：**Workers + Workers Static Assets (`run_worker_first`) + D1 (`CONFIG_DB`) + SQLite Durable Objects + Workflows + Workers AI** 一体化部署。
-- **零命令行网页配置与边缘口令门禁**：部署完成打开浏览器即可图形化配置 MySQL 5.7、大模型与向量模型、现场测试连接、一键初始化全部 16 张表；支持 **控制台访问口令（`PBKDF2-SHA256` + `HttpOnly` Cookie 1–30 天本机免验）**，未验证访问 `/` 或前端静态包会在 Worker 边缘直接返回 HTTP 401 独立门禁拦截。
-- **完整双时态图谱 + 云端自进化闭环 + 工程复利（26 个 MCP 工具 + 2 个原生 Prompt）**：完整兼容上游 13 个 Graphiti 工具，内置技能演化（支持分页、`offset`/`total`/`has_more`、反馈胜率加权排序与非破坏性历史回滚）、故障避坑本、设计架构蓝图、跨库护栏召回、用户偏好档案、跨会话记忆、异步任务查询与学习记录删除，并支持 **MCP 高危软锁（`mcp_block_destructive`）与作用域/只读 API 令牌（`gw_tok_...`）**，开箱对接 Antigravity、Claude Code、Cursor、Windsurf 及 Cloudflare Zero Trust MCP Portals。
+- **Cloudflare 原生全栈能力**：**Workers + Workers Static Assets (`run_worker_first`) + D1 (`CONFIG_DB`) + R2 (`IMAGE_BUCKET`) + SQLite Durable Objects + Workflows + Workers AI** 一体化部署。
+- **零命令行网页配置与边缘口令门禁**：部署完成打开浏览器即可图形化配置 MySQL 5.7、大模型与向量模型、**SophNet 视觉生图 API 与 R2 图库**、现场测试连接、一键初始化全部 16 张表；支持 **控制台访问口令（`PBKDF2-SHA256` + `HttpOnly` Cookie 1–30 天本机免验）**，未验证访问 `/` 或前端静态包会在 Worker 边缘直接返回 HTTP 401 独立门禁拦截。
+- **完整双时态图谱 + 云端自进化闭环 + 工程复利 + AI 视觉生图 R2 归档（29 个 MCP 工具 + 2 个原生 Prompt）**：完整兼容上游 13 个 Graphiti 工具，内置技能演化（支持分页、`offset`/`total`/`has_more`、反馈胜率加权排序与非破坏性历史回滚）、故障避坑本、设计架构蓝图、跨库护栏召回、用户偏好档案、跨会话记忆、异步任务查询与学习记录删除，并新增 **SophNet 生图 + Cloudflare R2 持久化工具（`generate_image` / `check_image_task` / `list_generated_images`）**，支持 **MCP 高危软锁（`mcp_block_destructive`）与作用域/只读 API 令牌（`gw_tok_...`）**，开箱对接 Antigravity、Claude Code、Cursor、Windsurf 及 Cloudflare Zero Trust MCP Portals。
 - **GRAPHITI ASTRA 中文控制台**：238px 磨砂雪白侧边栏与右斜青蓝（`#128AFA`）激活导航条、双主题（日间「晴空沙勒」/ 夜间「星夜沙勒」）、Hero 画廊 + KPI + 星区卡片总览页、星轨星座图谱画布（支持 1-hop 实体档案**手工编辑与重复实体合并**）、长文 Markdown 自动分段录入与失败任务一键重试、**零凭据 JSON 备份导出/恢复**，以及 **6 页签 11 大领域自主提取与魔导书武装库**（含技能历史 Diff/一键回滚、`SKILL.md` 拖拽解析预填与 **健康度体检清理**）。
-
 
 ---
 
 ## 一、一键部署到 Cloudflare Workers（零命令行）
 
 1. 点击上方 **Deploy to Cloudflare** 按钮（或在 Cloudflare Dashboard → **Workers & Pages → 导入 Git 仓库** 关联本仓库）。
-   - [`wrangler.jsonc`](./wrangler.jsonc) 已配置 `"build": { "command": "npm run build:web" }` 与原生绑定（`CONFIG_DB` D1、`GROUP_QUEUE_DO`、`EPISODE_WORKFLOW`、`COMMUNITY_WORKFLOW`、`AI`、`ASSETS`），部署时自动创建 D1 并编译中文控制台一键上线。
+   - [`wrangler.jsonc`](./wrangler.jsonc) 已配置 `"build": { "command": "npm run build:web" }` 与原生绑定（`CONFIG_DB` D1、`IMAGE_BUCKET` R2、`GROUP_QUEUE_DO`、`EPISODE_WORKFLOW`、`COMMUNITY_WORKFLOW`、`AI`、`ASSETS`），部署时自动创建 D1 并编译中文控制台一键上线（若账号首次使用 R2，请先在 Cloudflare Dashboard 开通 R2 并创建或关联 `graphiti-generated-images` 存储桶）。
 2. 部署完成后，直接打开分配好的 Worker 网址 `/`（或 `/admin`）：
    - **步骤 1 · 配置 MySQL 5.7 数据库**：首次打开未连库时，前往 **「系统设置」** 填写 **主机 / 端口（默认 `3306`）/ 数据库名 / 用户名 / 密码 / TLS 加密开关**（或直接粘贴 `mysql://用户名:密码@主机:3306/数据库名` 点击 **解析填充**）→ 点击 **「测试连接」** 核验 MySQL 版本与延迟 → 点击 **「保存数据库配置」** → 点击 **「一键初始化 MySQL 5.7 表结构（16 张表）」**（也可手动导入 [`migrations/0001_init_mysql57.sql`](./migrations/0001_init_mysql57.sql)）。
    - **步骤 2 · 配置大模型与向量模型**：
-     - 填入任意 OpenAI 兼容对话接口（如 OpenAI、智谱、DeepSeek、OpenRouter、OneAPI 等）的 **Base URL / API Key / 主推理模型 / 轻量模型**；
+     - 填入任意 OpenAI 兼容对话接口（如 OpenAI、智谱、SophNet、DeepSeek、OpenRouter、OneAPI 等）的 **Base URL / API Key / 主推理模型 / 轻量模型**；
      - **向量引擎**可二选一：
        - **Cloudflare Workers AI（内置免费额度，推荐）**：自动挂载 `env.AI`，零外部 Key，默认 **`@cf/baai/bge-m3`**（`1024` 维，中英多语言，每日免费 10,000 Neurons ≈ 930 万 tokens）；
-       - **OpenAI 兼容接口**：支持复用上方地址/Key，或在下方填写 **独立向量 Base URL / Key** 混搭第三方标准 `/v1/embeddings` 服务（如 `text-embedding-3-small`、`BAAI/bge-m3`）；
+       - **OpenAI 兼容接口**：支持复用上方地址/Key，或在下方填写 **独立向量 Base URL / Key** 混搭第三方标准 `/v1/embeddings` 服务（如 `text-embedding-3-small`、`embedding-3`、`BAAI/bge-m3`）；
      - 点击 **「测试模型」** 同时验证对话模型与向量模型（自动探测并校准向量维度）→ 双绿后点击 **「保存模型配置」**。
    - **步骤 3 · 设置访问保护令牌、高危软锁、作用域令牌与控制台访问口令（强烈建议）**：
-     - 在 **「MCP 26 工具接入」** 中设置主 `API_AUTH_TOKEN`，可按需开启 **MCP 高危删除软锁（`mcp_block_destructive`）** 防止 Agent 误删数据（仅拦截 `/mcp`，不影响 Web 控制台管理员维护），或签发限定分区与读写权限的 **作用域 / 只读 API 令牌（`gw_tok_...`，创建时仅展示一次明文，支持随时吊销）**；
-     - 在 **「访问口令」** 页签中设置控制台口令（支持 1–30 天本机 `HttpOnly` Cookie 免验，换机或清理 Cookie 后强制在 Worker 边缘重新验证）；
-     - 在 **「备份与恢复」** 页签中可一键导出/恢复 **零凭据、无向量体积的 `graphiti-workers-backup/v1` JSON 快照**（支持 `merge` 增量合并与 `replace_groups` 按分区重建）。
+     - 在 **「MCP 29 工具接入」** 中设置主 `API_AUTH_TOKEN`，可按需开启 **MCP 高危删除软锁（`mcp_block_destructive`）** 防止 Agent 误删数据（仅拦截 `/mcp`，不影响 Web 控制台管理员维护），或签发限定分区与读写权限的 **作用域 / 只读 API 令牌（`gw_tok_...`，创建时仅展示一次明文，支持随时吊销）**；
+     - 在 **「AI 生图与 R2 存储」** 页签中可配置 SophNet API Base URL（默认 `https://www.sophnet.com/api/open-apis/projects/easyllms`）、SophNet API Key（支持控制台 D1 持久化或 `IMAGE_API_KEY` Worker Secret，永不回显明文）、默认生图模型（如 `Qwen-Image-Plus` / `Z-Image-Turbo` / `doubao-seedream-5-0-260128` / `qwen-image-2.0-pro`）及可选 R2 自定义公开访问域名（默认留空即直接使用本 Worker `/media/r2/generated/*` 永久直链，免签名永不过期），并可在线试跑生图与浏览/管理 R2 图库；
+     - 在 **「访问口令门禁」** 页签中设置控制台口令（支持 1–30 天本机 `HttpOnly` Cookie 免验，换机或清理 Cookie 后强制在 Worker 边缘重新验证）；
+     - 在 **「数据备份与恢复」** 页签中可一键导出/恢复 **零凭据、无向量体积的 `graphiti-workers-backup/v1` JSON 快照**（支持 `merge` 增量合并与 `replace_groups` 按分区重建）。
 
 > **持久化与安全说明**：控制台运行时配置与口令哈希（`PBKDF2-SHA256` + 随机盐 + 可轮换 HMAC 密钥）主存于 Cloudflare D1（`CONFIG_DB`）并镜像同步到 SQLite Durable Object（`GroupSerialQueueDO`），跨设备与后台 Workflows 实时共享；接口返回与错误日志严格脱敏，永不回传明文数据库密码、口令或 API Key。
-> 也完全兼容在 Cloudflare Dashboard → **Settings → Variables and Secrets** 配置 `MYSQL_URI`、`OPENAI_API_KEY`、`API_AUTH_TOKEN` 或挂载 `HYPERDRIVE`（优先级：`HYPERDRIVE` 绑定 > D1/DO 控制台配置 > Worker Secrets/Vars；环境变量中的 `API_AUTH_TOKEN` 为最高安全底线）。
+> 也完全兼容在 Cloudflare Dashboard → **Settings → Variables and Secrets** 配置 `MYSQL_URI`、`OPENAI_API_KEY`、`IMAGE_API_KEY`、`API_AUTH_TOKEN` 或挂载 `HYPERDRIVE`（优先级：`HYPERDRIVE` 绑定 > D1/DO 控制台配置 > Worker Secrets/Vars；环境变量中的 `API_AUTH_TOKEN` 为最高安全底线）。
 
 ---
 
@@ -58,6 +58,7 @@
   }
 }
 ```
+> **Antigravity 懒加载提示**：若客户端采用懒加载 Schema，首次调用某个工具前先读取对应 `<toolName>.json` 确认参数，再执行调用。
 
 #### Cloudflare Zero Trust MCP Portal
 在 **Cloudflare Zero Trust → Access controls → MCP Portals** 中直接注册 `https://<your-worker>.workers.dev/mcp`，即可结合 Cloudflare Access 统一鉴权分发给团队 Agent。
@@ -202,7 +203,7 @@
 
 - **拓扑 1（推荐 · 双客户端 / 双 MCP 实例硬隔离）**：
   - 编程 IDE（Antigravity / Claude Code / Cursor）使用主令牌或覆盖代码项目分区的 `readwrite` 令牌；
-  - 纯日常聊天客户端（Claude Desktop / Cherry Studio / Open WebUI）前往控制台 **「系统设置 → MCP 26 工具接入」** 单独签发作用域子令牌（`gw_tok_...`）：
+  - 纯日常聊天客户端（Claude Desktop / Cherry Studio / Open WebUI）前往控制台 **「系统设置 → MCP 29 工具接入」** 单独签发作用域子令牌（`gw_tok_...`）：
     1. 签发前须已配置主 `API_AUTH_TOKEN` 或控制台访问口令（防止管理员自锁）；
     2. **权限角色务必选择 `readwrite`（读写）**——界面默认值为 `readonly`，若未切换，聊天端所有写记忆工具均会报 `Permission denied`；
     3. 保持勾选 **「禁止破坏性删除」**（`block_destructive: true`）；
@@ -213,7 +214,7 @@
 
 ---
 
-### 4. 全部 26 个 MCP 工具详解（按场景分类）
+### 4. 全部 29 个 MCP 工具详解（按场景分类）
 
 > **通用参数规则**：
 > - `group_id` / `group_ids`：分区标识（建议使用小写短横线，如 `my-app`、`daily`、`backend-service`、`web-console`）；**`main` 专用于跨项目全局规则、通用偏好与通用技能**，严禁把单一项目的业务细节或日常流水账倾倒进 `main`。
@@ -266,6 +267,13 @@
 | `delete_learning_record` | **破坏性 · 须用户明确授权** | `kind*(skill\|pitfall\|blueprint\|session_digest)`, `uuid` 或 `slug_or_session_id`, `group_id` | 精准删除指定学习记录，强制分区隔离（受 `mcp_block_destructive` 软锁保护） |
 | `clear_graph` | **高危破坏性 · 严禁擅自调用** | `group_ids` | 清空指定分组的全部图谱节点与边数据（受 `mcp_block_destructive` 软锁保护） |
 
+#### F. AI 视觉生图与 Cloudflare R2 存储（3 个，对接 SophNet 视觉模型）
+| 工具名 | 适用时机 | 核心参数与约束 | 作用说明 |
+| --- | --- | --- | --- |
+| `generate_image` | AI 需要「纯文字提示词生图 (T2I)」或「参考图 + 提示词生图 (I2I)」并存 R2 时 | `prompt*(<=4000)`, `mode(auto\|text_to_image\|image_to_image)`, `model(def=IMAGE_MODEL, I2I自动切Qwen-Image-Edit-2509)`, `negative_prompt(<=2000)`, `reference_images(1-3项, 推荐HTTPS/R2直链; inline base64限<=700 KB字符/总<=1 MB防10ms CPU超限)`, `size(如"1024*1024"/"1280*1280"/"2K")`, `n(1-4; 异步按1张/请求分步归档, 同步钳制1张)`, `seed`, `prompt_extend`, `watermark(def=false)`, `save_to_jpeg`, `output_format(png\|jpeg\|webp, Seedream 4.5/4.0自动剔除)`, `api_mode(auto\|async_task\|volces_sync\|bailian_sync)`, `group_id(1-64位小写)`, `wait(def=false, 免费版10ms分步提交; 设true最多短轮询2次)`, `include_image_content(def=false, 限<=512 KiB)` | 支持 **文字提示词 (T2I)** 与 **参考图 + 提示词 (I2I)** 两种模式；为严格遵守 Workers 免费版 `10ms` CPU 限制，异步模型默认 `wait=false`（提交即返 `task_id` 与 `generation_mode`，由多次轻量 `check_image_task` 分步轮询并逐张零拷贝流式写入 R2），同步模型每请求流式归档 1 张，全量通过 SSRF/魔数/20 MiB 防线并返回永久 Worker 直链（免 MySQL 可用） |
+| `check_image_task` | 当 `generate_image` 返回 `status="pending"` 与 `task_id`（或 `task_status="ARCHIVING"`）时分步收图入库 | `task_id*(<=128)`, `group_id(1-64位小写)`, `model`, `prompt`, `size`, `generation_mode(text_to_image\|image_to_image)`, `include_image_content(def=false, 限<=512 KiB)` | 每次调用仅执行 1 次 `GET /imagegenerator/task/{taskId}` 并最多流式归档 **1 张**未入库图片到 R2（经私有 O(1) `tasks/{group}/{taskId}.json` 清单按 `image_index` 严格去重，不受旧对象分页影响）；多图任务（`n=2..4`）按 `archived_count`/`total_count`/`remaining_count` 分次调用直至 `status="succeeded"`，全归档后幂等复用零下载 |
+| `list_generated_images` | 检索已归档到 Cloudflare R2 的历史生图记录与链接 | `group_id(1-64位小写)`, `limit(def=20,max=100)`, `cursor` | 只读按最新在前倒序分页列出 R2 已存图片的持久化 URL、`r2_key`、模型、提示词、分辨率 `size`、体积与创建时间（严格受 `allowed_groups` 规范小写分区隔离，零跳页丢数据） |
+
 ---
 
 ### 5. 高频工具标准调用入参示例
@@ -274,7 +282,7 @@
 ```json
 {
   "task": "优化 MySQL 5.7 向量查询并同步前端控制台",
-  "group_ids": ["my-app"],
+  "group_ids": ["my-project"],
   "include_global": true,
   "limit": 6
 }
@@ -283,7 +291,7 @@
 #### 示例 2：收到纠正或修完复杂 Bug 后沉淀避坑（`record_pitfall`）
 ```json
 {
-  "group_id": "my-app",
+  "group_id": "my-project",
   "slug": "mcp-stateless-get-sse-405",
   "title": "无状态 Workers MCP 收到 GET SSE 必须直接返回 405",
   "severity": "critical",
@@ -299,7 +307,7 @@
 #### 示例 3：架构或核心设计定案（`record_design_blueprint`）
 ```json
 {
-  "group_id": "my-app",
+  "group_id": "my-project",
   "slug": "adr-console-edge-passcode-d1",
   "title": "控制台访问口令 Worker 边缘硬拦截与 D1 持久化方案",
   "context": "需要在多台设备间共享控制台配置，并阻止未验证访客加载任何前端资源与 API",
@@ -320,7 +328,7 @@
   "description": "修改 Workers 项目代码后执行类型检查、单测、干跑打包并推送触发自动部署",
   "triggers": ["部署workers", "发布检查", "构建验证"],
   "tags": ["步骤记录", "后台设计", "程序架构"],
-  "changelog": "同步 D1 绑定与 53 个测试用例验证命令",
+  "changelog": "同步单连接聚合启动、MySQL 5.7 瘦身优化与 68 个测试用例验证命令",
   "status": "active",
   "content": "## 步骤\n1. npm run typecheck\n2. npm test\n3. npm run build\n4. 推送主分支并核验线上 /health"
 }
@@ -347,6 +355,35 @@
 ```
 > **控长铁律**：单条 `episode_body` 控制在 **200–350 字**、聚焦单一主题，避免在 Workers Free（10ms CPU）下引发长文本抽图超时或实体粘连；不要整篇倾倒整份文档。
 
+#### 示例 6：文字提示词生图（T2I）与免费版 10ms 分步归档 R2（`generate_image` + `check_image_task`）
+```json
+{
+  "mode": "text_to_image",
+  "prompt": "一幅精致的二次元水彩插画，阳光透过玻璃花房洒在桌上的蓝白茶杯旁",
+  "negative_prompt": "模糊，低质量，文字水印",
+  "model": "Qwen-Image-Plus",
+  "size": "1024*1024",
+  "n": 2,
+  "watermark": false,
+  "group_id": "main"
+}
+```
+> 为遵守 Cloudflare Workers 免费版 `10ms` CPU 限制，异步模型默认 `wait: false`：第 1 次请求在 `<1ms` CPU 内提交任务并立即返回 `status: "pending"` 与 `task_id`；AI 随后分次调用 `check_image_task({"task_id": "...", "group_id": "main", "prompt": "...", "size": "1024*1024"})`，每次独立请求仅做 1 次状态查询并至多零拷贝流式落盘 **1 张**未入库图片到 R2（状态 `ARCHIVING` 返回 `archived_count`/`total_count`/`remaining_count`），直至全部归档并返回 `status: "succeeded"` 与永久直链。
+
+#### 示例 7：参考图 + 提示词生图（I2I，`generate_image`）
+```json
+{
+  "mode": "image_to_image",
+  "prompt": "保持人物主体姿势不变，将画面风格改为清透日系水彩插画，背景改为樱花玻璃花房",
+  "reference_images": [
+    "https://your-worker.workers.dev/media/r2/references/main/8203790000000-20261202-550e8400-e29b-41d4-a716-446655440000.png"
+  ],
+  "size": "1280*1280",
+  "group_id": "main"
+}
+```
+> 传入 `reference_images`（1–3 张）且未显式指定模型时，若默认配置为纯文生图模型（如 `Qwen-Image-Plus`），系统会自动切换为 `Qwen-Image-Edit-2509`（亦支持显式指定 `doubao-seedream-5-0-260128` / `qwen-image-2.0-pro` / `wan2.7-image-pro`）。本地参考图推荐先逐张调用 `POST /api/images/reference` 直传 R2 换取永久 HTTPS 链接；若直接传 inline Base64 Data URI，单张限 `<= 700 KB` 字符且总计 `<= 1 MB` 字符。
+
 ---
 
 ### 6. 原生 MCP Prompts（2 个）
@@ -364,7 +401,7 @@
 
 `故障排查` · `步骤记录` · `程序架构` · `后台设计` · `前端设计` · `UI布局` · `二次元设计` · `3D模型` · `Blender` · `Unity` · `逆向工程`
 
-> **安全红线**：云端记忆、Git 文档与配置示例中均**严禁**写入 `.env`、数据库密码、访问口令、API Key、Bearer Token 或含密码连接串。
+> **安全红线**：云端记忆库与 Git 仓库文档均**严禁**写入 `.env`、数据库密码、访问口令、API Key、Bearer Token 或含密码连接串。
 
 ---
 
@@ -382,7 +419,7 @@
   * `CONFIG_DB`（D1）主存运行时配置与口令哈希并自动迁移/镜像至 `GroupSerialQueueDO`，保障跨设备一致与后台 Workflows 访问。
   * `GroupSerialQueueDO` 保证同一 `group_id` 严格 FIFO 串行入图，杜绝实体/边写入竞态。
   * `EpisodeIngestionWorkflow` 与 `CommunityBuildWorkflow` 将多轮 LLM 抽取/消歧/摘要/入库拆分为持久化可重试步骤。
-* **GRAPHITI ASTRA 中文 Web 控制台**：
+* **GRAPHITI ASTRA 中文 Web 控制台（v7 沙勒 OS）**：
   * **高质感二次元工作台**：238px 磨砂雪白侧边栏 + 右斜青蓝（`#128AFA`）激活导航条、双主题切换（晴空沙勒 / 星夜沙勒）、Hero 画廊 + 4 项彩条 KPI + 倾斜 `SEC-01` 星区卡 + 最近记忆时间线、星轨图谱画布与 1-hop 实体档案抽屉（支持实体手工编辑与同分区重复实体合并）；
   * **边缘 401 口令门禁与作用域令牌**：未验证请求在 Worker 边缘即拦截，验证通过后颁发 1–30 天本机 `HttpOnly` Cookie 并直接放行控制台 `/api/*`；支持 MCP 高危删除软锁与作用域/只读 API 令牌（`gw_tok_...`）管理；
   * **11 大领域自主提取、魔导书武装库与健康度体检**：内置 **6 个全宽页签（技能与步骤 / 故障避坑本 / 设计蓝图库 / 用户偏好档案 / 跨会话摘要 / 健康度体检）**，支持分页浏览、技能版本历史逐行 Diff 与非破坏性一键回滚、`SKILL.md` 拖拽解析预填、顶部跨库聚合提取栏、11 领域快捷筛选芯片（含 `逆向工程`）与单卡/整包一键复制 Markdown。
@@ -394,14 +431,16 @@
 | 路径 | 用途 |
 | --- | --- |
 | `GET /health` | 公开健康探针（免鉴权） |
-| `GET /api/passcode/status`、`POST /api/passcode/verify`、`POST /api/passcode/logout`、`PUT /api/passcode` | 控制台访问口令状态查询、验证签发 `HttpOnly` Cookie、登出与修改口令 |
-| `GET /api/status`、`GET /api/groups` | 数据库、模型、工作流、全量分组（含 5 张学习表分组）与高危软锁状态 |
-| `GET / PUT /api/config` | 读取（脱敏）与持久保存数据库 / 大模型 / 向量 / 主令牌 / `mcp_block_destructive` 软锁 / 作用域令牌配置（D1 + DO 双写） |
-| `POST /api/config/test-db`、`POST /api/config/test-llm` | 实测 MySQL 5.7 连通性与延迟；同步探测对话模型与向量模型（含实际维度校验） |
+| `GET /media/r2/generated/*`、`GET /media/r2/references/*` | 直接通过当前 Worker 永久直链读取 R2 中的生成图片与已上传参考图（免签名永不过期，零 D1 查询，依赖随机 UUID 隔离访问，强制光栅图 MIME 白名单 `415` + `nosniff` + `CSP: sandbox` + `Content-Length` + `ETag` / `immutable` 缓存；上传/列表/删除/生图仍严格鉴权） |
+| `GET /api/passcode/status`、`POST /api/passcode/verify`、`POST /api/passcode/logout`、`PUT /api/passcode` | 控制台访问口令状态查询（已鉴权时附带 `database_configured` 提示）、验证签发 `HttpOnly` Cookie、登出与修改口令 |
+| `GET /api/bootstrap`、`GET /api/status`、`GET /api/groups` | 控制台单连接启动聚合（一次握手并发返回状态、图谱快照与轻量学习 KPI）、系统/生图/R2 状态、全量分组（单次 9 表 `UNION`）与高危软锁状态 |
+| `GET / PUT /api/config` | 读取（脱敏）与持久保存数据库 / 大模型 / 向量 / SophNet 生图与 R2 公开域 / 主令牌 / `mcp_block_destructive` 软锁 / 作用域令牌配置（D1 + DO 双写） |
+| `POST /api/config/test-db`、`POST /api/config/test-llm`、`POST /api/config/test-image` | 实测 MySQL 5.7 连通性与延迟；同步探测对话与向量模型；零扣费探测 R2 桶绑定与 SophNet 生图配置 |
+| `GET / DELETE /api/images`、`POST /api/images/reference`、`POST /api/images/generate`、`POST /api/images/task` | 浏览/删除 R2 图库或吊销已上传的 `references/` 对象（尊重分区作用域与防删保护；可按需在 R2 桶为 `references/` 与 `tasks/` 前缀配置 Lifecycle 自动过期）、分步流式上传单张参考图至 R2 换取永久直链、控制台在线双模式（T2I / I2I）生图与分步多请求轮询归档 |
 | `POST /api/init-schema`、`POST /api/vectors/reindex` | 云端一键幂等初始化全部 16 张 MySQL 5.7 表；切换向量模型后实测维度并批量重建向量索引 |
 | `GET /api/graph`、`POST /api/search` | 图谱快照与 16 套混合检索演练场 |
 | `PUT / DELETE /api/nodes/:uuid`、`POST /api/nodes/merge` | 实体节点手工编辑（改名自动重算向量）、级联删除与同分区重复实体合并（去重边并保留溯源） |
-| `GET /api/learning/overview`、`GET /api/learning/skills/:uuid`、`POST /api/learning/skills/:uuid/rollback` | 自进化学习总览（支持 `skills_limit`/`skills_offset` 分页）、技能历史版本详情与非破坏性回滚（发布 `v(N+1)`） |
+| `GET /api/learning/overview`、`GET /api/learning/skills/:uuid`、`POST /api/learning/skills/:uuid/rollback` | 自进化学习总览（支持 `skills_limit`/`skills_offset` 分页与 `include_history=false` 列表瘦身）、技能历史版本详情与非破坏性回滚（发布 `v(N+1)`） |
 | `POST / DELETE /api/learning/skills`、`.../pitfalls`、`.../blueprints`、`.../sessions` 与 `PUT / DELETE /api/learning/profile` | 自进化技能、故障避坑本、设计蓝图、跨会话摘要与偏好档案 CRUD 及反馈记录 |
 | `POST /api/learning/guardrails/recall` | 跨三库一站式语义 + 反馈胜率加权 + `tags` 领域标签聚合提取（含护栏预警与完整技能正文） |
 | `GET /api/backup/export`、`POST /api/backup/import` | 零凭据、无向量的 `graphiti-workers-backup/v1` JSON 备份导出与恢复（`merge` / `replace_groups`） |
@@ -416,9 +455,9 @@
 
 | 角色 | 推荐配置 | 说明 |
 | --- | --- | --- |
-| 对话模型 (`LLM_MODEL` / `LLM_SMALL_MODEL`) | 任意支持结构化 JSON 的 OpenAI 兼容模型（如 `gpt-4.1-mini` / `deepseek-chat`） | 负责实体/事实抽取、消歧、冲突检测与摘要 |
+| 对话模型 (`LLM_MODEL` / `LLM_SMALL_MODEL`) | 任意支持结构化 JSON 的 OpenAI 兼容模型（如 `gpt-4.1-mini` / `glm-4-flash` / `deepseek-chat`） | 负责实体/事实抽取、消歧、冲突检测与摘要 |
 | 向量模型 (`EMBEDDING_MODEL`) | **Cloudflare Workers AI：`@cf/baai/bge-m3`（1024 维）** | 免费约 930 万 tokens/天（超额 \$0.012/百万），免外部 Key，1024 维比 1536/2048 维更省 MySQL 空间与 Workers CPU |
-| 向量模型（第三方替代） | 独立填写标准 `/v1/embeddings` 地址与 Key（如 `BAAI/bge-m3`、`text-embedding-3-small`） | 适合超大规模单日批量灌库；注意入图后勿随意混用不同维度模型 |
+| 向量模型（第三方替代） | 独立填写标准 `/v1/embeddings` 地址与 Key（如 `BAAI/bge-m3`、`embedding-3`、`text-embedding-3-small`） | 适合超大规模单日批量灌库；注意入图后勿随意混用不同维度模型 |
 
 ---
 
@@ -443,21 +482,21 @@ npx wrangler hyperdrive create graphiti-mysql57 \
 │   ├── types/                         # 领域模型、MCP 契约与 Worker Env 类型
 │   ├── driver/                        # 纯 MySQL 5.7 存储引擎（二进制向量/BFS/FULLTEXT+BM25/懒建表自愈/11领域与学习表分组）
 │   ├── llm/                           # OpenAI 兼容 LLM、OpenAI/Workers AI Embedder、重排器
-│   ├── core/                          # Graphiti 0.32.1 双时态内核、学习闭环/工程复利、零凭据备份、16 套检索、社区/Saga
+│   ├── core/                          # Graphiti 0.32.1 双时态内核、学习闭环/工程复利、SophNet 生图与 R2 归档 (image-gen.ts)、零凭据备份、16 套检索、社区/Saga
 │   ├── runtime/                       # D1+DO 配置存储、边缘 401 口令门禁 (passcode.ts)、DO 队列、Workflows、作用域鉴权与高危软锁
-│   ├── mcp/                           # 无状态 Streamable HTTP 26 个 MCP 工具 + 2 个原生 Prompt
-│   └── api/                           # Hono REST 控制台、11 领域知识提取、备份恢复、健康度体检与实体合并 API
+│   ├── mcp/                           # 无状态 Streamable HTTP 29 个 MCP 工具 + 2 个原生 Prompt
+│   └── api/                           # Hono REST 控制台、AI 生图与 R2 图库、11 领域知识提取、备份恢复、健康度体检与实体合并 API
 ├── web/                               # React 19 + Vite GRAPHITI ASTRA 中文控制台源码
 │   └── src/components/                # WorkspaceHome.tsx / GraphCanvas.tsx / LearningPanel.tsx / WorkspaceViews.tsx / PasscodeGate.tsx
-├── tests/                             # Vitest 单元测试与端到端集成测试（7 套件 / 53 用例）
-└── wrangler.jsonc                     # Cloudflare Workers + D1 + DO + Workflows + AI + Static Assets 配置
+├── tests/                             # Vitest 单元测试与端到端集成测试（8 套件 / 68 用例）
+└── wrangler.jsonc                     # Cloudflare Workers + D1 + R2 + DO + Workflows + AI + Static Assets 配置
 ```
 
 常用工程命令：
 ```bash
 npm install          # 安装依赖
 npm run typecheck    # Worker 与 Web 双端严格 TypeScript 检查
-npm test             # 运行全部 Vitest 单元测试与集成测试（7 套件 / 53 用例）
+npm test             # 运行全部 Vitest 单元测试与集成测试（8 套件 / 68 用例）
 npm run build        # 类型检查 + 编译前端 + Wrangler 干跑打包校验
 npm run deploy       # 构建并部署到 Cloudflare Workers
 ```

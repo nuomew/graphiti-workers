@@ -22,6 +22,9 @@
       },
       "API_AUTH_TOKEN": {
         "description": "Optional Bearer token protecting /mcp and /api/* endpoints."
+      },
+      "IMAGE_API_KEY": {
+        "description": "Optional SophNet API key for MCP image generation (can also be configured in Web Console)."
       }
     }
   },

@@ -18,7 +18,7 @@ import {
   ApiError,
   clearStoredPasscodeSession,
   type GraphSnapshotDTO,
-  type LearningOverviewDTO,
+  type LearningStatsDTO,
   type PasscodeStatusDTO,
   type StatusPayload,
   loadStoredToken,
@@ -57,7 +57,7 @@ export const App: React.FC = () => {
   const [token, setToken] = useState(loadStoredToken());
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [snapshot, setSnapshot] = useState<GraphSnapshotDTO | null>(null);
-  const [learning, setLearning] = useState<LearningOverviewDTO | null>(null);
+  const [learningStats, setLearningStats] = useState<LearningStatsDTO | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<string>('__all__');
   const [selection, setSelection] = useState<SelectionTarget>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -85,6 +85,11 @@ export const App: React.FC = () => {
     JSON.stringify({ status: 'ready', engine: 'graphiti-astra-workers' }, null, 2),
   );
   const toastTimer = useRef<number | null>(null);
+  const refreshReqRef = useRef(0);
+  const dbConfiguredHintRef = useRef(false);
+  dbConfiguredHintRef.current = Boolean(
+    status?.database.configured ?? passcodeStatus.database_configured,
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -144,6 +149,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setPasscodeRequiredHandler((mode) => {
+      refreshReqRef.current += 1;
+      setLoading(false);
+      setStatus(null);
+      setSnapshot(null);
+      setLearningStats(null);
       if (mode === 'api_token') {
         setPasscodeStatus((prev) => ({ ...prev, api_token_required: true, authenticated: false }));
         setPasscodeGate('token_locked');
@@ -165,28 +175,41 @@ export const App: React.FC = () => {
   }, [checkPasscodeGate]);
 
   const handleLockConsoleNow = useCallback(async () => {
+    refreshReqRef.current += 1;
+    setLoading(false);
     await api.logoutPasscode(token).catch(() => {});
     clearStoredPasscodeSession();
     setStatus(null);
     setSnapshot(null);
-    setLearning(null);
+    setLearningStats(null);
     setPasscodeStatus((prev) => ({ ...prev, authenticated: false, expires_at: null }));
     setPasscodeGate('locked');
   }, [token]);
 
   const refreshAll = useCallback(async () => {
     if (passcodeGate !== 'unlocked') return;
+    const reqId = ++refreshReqRef.current;
     setLoading(true);
     try {
-      const [st, snap, learn] = await Promise.all([
-        api.getStatus(token),
-        api.getGraph(selectedGroup, 600, token),
-        api.getLearningOverview(selectedGroup, token).catch(() => null),
-      ]);
-      setStatus(st);
-      setSnapshot(snap);
-      if (learn) setLearning(learn);
+      const boot = await api.getBootstrap(selectedGroup, {
+        limit: 250,
+        episode_limit: 30,
+        token,
+      });
+      if (reqId !== refreshReqRef.current) return;
+      setStatus(boot.status);
+      setSnapshot(boot.snapshot);
+      setLearningStats(boot.learning_stats);
+      if (typeof boot.status.database.configured === 'boolean') {
+        const configuredNow = boot.status.database.configured;
+        setPasscodeStatus((prev) =>
+          prev.database_configured === configuredNow
+            ? prev
+            : { ...prev, database_configured: configuredNow },
+        );
+      }
     } catch (err) {
+      if (reqId !== refreshReqRef.current) return;
       if (
         err instanceof ApiError &&
         err.status === 401 &&
@@ -200,7 +223,7 @@ export const App: React.FC = () => {
         upstream_parity: 'getzep/graphiti@0.32.1',
         database: {
           provider: 'mysql-5.7',
-          configured: false,
+          configured: dbConfiguredHintRef.current,
           connected: false,
           error: err instanceof Error ? err.message : String(err),
         },
@@ -215,7 +238,9 @@ export const App: React.FC = () => {
         recipes: ['COMBINED_HYBRID_SEARCH_RRF'],
       });
     } finally {
-      setLoading(false);
+      if (reqId === refreshReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [passcodeGate, selectedGroup, token]);
 
@@ -235,7 +260,11 @@ export const App: React.FC = () => {
 
   const activeGroup =
     selectedGroup === '__all__' ? status?.default_group_id || 'main' : selectedGroup;
-  const isOnline = status?.status === 'ok';
+  const dbState: 'connecting' | 'online' | 'offline' =
+    status === null ? 'connecting' : status.status === 'ok' ? 'online' : 'offline';
+  const dbConfiguredHint = Boolean(
+    status?.database.configured ?? passcodeStatus.database_configured,
+  );
   const quota = status?.workers_ai_quota;
   const quotaPct = quota ? Math.max(0, Math.min(100, quota.remaining_percent)) : 100;
 
@@ -293,7 +322,7 @@ export const App: React.FC = () => {
           }}
           onUnlocked={(nextStatus, nextApiToken) => {
             if (nextApiToken !== undefined) setToken(nextApiToken);
-            setPasscodeStatus(nextStatus);
+            setPasscodeStatus((prev) => ({ ...prev, ...nextStatus }));
             setPasscodeGate('unlocked');
             notify(
               'ok',
@@ -360,9 +389,17 @@ export const App: React.FC = () => {
                 <strong>ASTRA</strong>
                 <span>OS</span>
               </div>
-              <div className={`sidebar-online-line ${isOnline ? 'online' : 'offline'}`}>
-                <span className="dot" />
-                <span>{isOnline ? '在线同步 · 26 MCP' : '待配置数据库'}</span>
+              <div className={`sidebar-online-line ${dbState}`} role="status" aria-live="polite">
+                <span className="dot" aria-hidden="true" />
+                <span>
+                  {dbState === 'online'
+                    ? '在线同步 · 29 MCP'
+                    : dbState === 'connecting'
+                      ? '正在连接云端库...'
+                      : dbConfiguredHint
+                        ? '数据库连接异常'
+                        : '待配置数据库'}
+                </span>
               </div>
             </div>
           </button>
@@ -395,7 +432,7 @@ export const App: React.FC = () => {
                 <span className="nav-en">{en}</span>
                 <span className="nav-zh">{zh}</span>
               </span>
-              {key === 'settings' && !isOnline && <span className="nav-alert-dot" />}
+              {key === 'settings' && dbState === 'offline' && <span className="nav-alert-dot" />}
             </button>
           ))}
         </nav>
@@ -521,8 +558,10 @@ export const App: React.FC = () => {
           <WorkspaceHome
             status={status}
             snapshot={snapshot}
-            learning={learning}
+            learningStats={learningStats}
             groups={groups}
+            loading={loading}
+            dbConfiguredHint={dbConfiguredHint}
             onQuickSearch={(q) => {
               setSearchSeedQuery(q);
               setPage('search');
@@ -549,6 +588,7 @@ export const App: React.FC = () => {
               highlightedNodeIds={highlightedNodes}
               highlightedEdgeIds={highlightedEdges}
               loading={loading}
+              dbConfiguredHint={dbConfiguredHint}
               drawerOpen={drawerOpen}
               onToggleDrawer={() => setDrawerOpen((v) => !v)}
               onSelectGroup={(g) => {
@@ -586,7 +626,7 @@ export const App: React.FC = () => {
             activeGroup={activeGroup}
             selectedGroup={selectedGroup}
             onNotify={notify}
-            onOverviewLoaded={setLearning}
+            onOverviewLoaded={(data) => setLearningStats(data.stats)}
           />
         )}
 
@@ -625,7 +665,9 @@ export const App: React.FC = () => {
             passcodeStatus={passcodeStatus}
             onMutated={refreshAll}
             onTokenChanged={(next) => setToken(next)}
-            onPasscodeChanged={(nextStatus) => setPasscodeStatus(nextStatus)}
+            onPasscodeChanged={(nextStatus) =>
+              setPasscodeStatus((prev) => ({ ...prev, ...nextStatus }))
+            }
             onLockConsole={() => void handleLockConsoleNow()}
             onNotify={notify}
           />

@@ -7,6 +7,18 @@ import { type Context, Hono } from 'hono';
 import { z } from 'zod';
 import { exportBackupSnapshot, importBackupSnapshot } from '../core/backup.js';
 import {
+  assertSafeExternalUrl,
+  CANONICAL_R2_GROUP_RE,
+  checkSophNetImageTask,
+  deleteGeneratedImageInR2,
+  generateImageToR2,
+  listGeneratedImagesInR2,
+  MAX_REFERENCE_DATA_URI_CHARS,
+  MAX_REFERENCE_UPLOAD_BYTES,
+  sanitizeSecretError,
+  uploadReferenceImageToR2,
+} from '../core/image-gen.js';
+import {
   buildBlueprintSearchDocument,
   buildFeedbackNudge,
   buildGuardrailWarnings,
@@ -17,7 +29,7 @@ import {
 } from '../core/learning.js';
 import { cloneRecipe, SEARCH_RECIPES } from '../core/search.js';
 import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../core/temporal.js';
-import { MySQL57GraphDriver } from '../driver/mysql57.js';
+import { isMysqlMissingTableError, MySQL57GraphDriver } from '../driver/mysql57.js';
 import {
   type AuthCheckResult,
   isGroupAllowed,
@@ -56,8 +68,14 @@ import {
   verifyPasscodeSessionToken,
 } from '../runtime/passcode.js';
 import type { RequestServiceContext, ServiceOverrides } from '../runtime/service.js';
-import type { Env } from '../types/env.js';
-import { getDefaultGroupId } from '../types/env.js';
+import {
+  DEFAULT_SOPHNET_IMAGE_BASE_URL,
+  DEFAULT_SOPHNET_IMAGE_MODEL,
+  type Env,
+  getDefaultGroupId,
+  getImageApiBaseUrl,
+  getImageModel,
+} from '../types/env.js';
 import type {
   BlueprintStatus,
   EntityEdge,
@@ -193,6 +211,49 @@ const TestLlmBodySchema = z.object({
   embedding_api_key: z.string().max(512).optional(),
   embedding_model: z.string().max(128).optional(),
   embedding_dim: z.coerce.number().int().min(1).max(8192).optional(),
+});
+
+const TestImageConfigBodySchema = z.object({
+  image_api_base_url: z.string().max(512).optional(),
+  image_api_key: z.string().max(512).optional(),
+  image_model: z.string().max(128).optional(),
+  image_r2_public_base_url: z.string().max(512).optional(),
+});
+
+const GenerateImageApiBodySchema = z.object({
+  prompt: z.string().trim().min(1, '请填写生图提示词').max(4000),
+  mode: z.enum(['auto', 'text_to_image', 'image_to_image']).optional().default('auto'),
+  model: z.string().trim().max(128).optional(),
+  negative_prompt: z.string().trim().max(2000).optional(),
+  reference_images: z.array(z.string().min(1).max(MAX_REFERENCE_DATA_URI_CHARS)).max(3).optional(),
+  size: z.string().trim().max(32).optional(),
+  n: z.coerce.number().int().min(1).max(4).optional(),
+  seed: z.coerce.number().int().min(0).max(2_147_483_647).optional(),
+  prompt_extend: z.boolean().optional(),
+  watermark: z.boolean().optional().default(false),
+  save_to_jpeg: z.boolean().optional(),
+  output_format: z.enum(['png', 'jpeg', 'webp']).optional(),
+  api_mode: z.enum(['auto', 'async_task', 'volces_sync', 'bailian_sync']).optional().default('auto'),
+  group_id: z
+    .string()
+    .trim()
+    .regex(CANONICAL_R2_GROUP_RE, 'R2 分区名仅允许小写字母、数字、下划线和短横线（1-64 字符）')
+    .optional(),
+  // Default false so async models stay strictly within Workers Free 10ms CPU via stepped multi-requests
+  wait: z.boolean().optional().default(false),
+});
+
+const CheckImageTaskApiBodySchema = z.object({
+  task_id: z.string().trim().min(1).max(128),
+  group_id: z
+    .string()
+    .trim()
+    .regex(CANONICAL_R2_GROUP_RE, 'R2 分区名仅允许小写字母、数字、下划线和短横线（1-64 字符）')
+    .optional(),
+  model: z.string().trim().max(128).optional(),
+  prompt: z.string().trim().max(4000).optional(),
+  size: z.string().trim().max(32).optional(),
+  generation_mode: z.enum(['text_to_image', 'image_to_image']).optional(),
 });
 
 const VerifyPasscodeBodySchema = z.object({
@@ -413,6 +474,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       Boolean(resolved.env.API_AUTH_TOKEN?.trim()) ||
       Boolean(resolved.stored.scoped_api_tokens?.length);
 
+    const databaseConfigured = Boolean(overrides?.driver || resolved.databaseSource !== 'none');
+
     if (!enabled) {
       const apiTokenValid =
         !apiTokenRequired ||
@@ -425,6 +488,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         expires_at: null,
         updated_at: resolved.stored.console_passcode_updated_at ?? null,
         config_store_backend: resolved.configStoreBackend,
+        ...(apiTokenValid ? { database_configured: databaseConfigured } : {}),
       });
     }
 
@@ -444,6 +508,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       expires_at: verified.valid ? verified.expiresAt : null,
       updated_at: resolved.stored.console_passcode_updated_at ?? null,
       config_store_backend: resolved.configStoreBackend,
+      ...(verified.valid ? { database_configured: databaseConfigured } : {}),
     });
   });
 
@@ -460,14 +525,27 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       DEFAULT_PASSCODE_REMEMBER_DAYS,
     );
 
+    const databaseConfigured = Boolean(overrides?.driver || resolved.databaseSource !== 'none');
     if (!hash || !salt || !secret) {
+      const tokenRequired = Boolean(
+        resolved.env.API_AUTH_TOKEN?.trim() || resolved.stored.scoped_api_tokens?.length,
+      );
+      const tokenAuthorized =
+        !tokenRequired ||
+        verifyRequestAuth(c.req.raw, resolved.env, resolved.stored, 'api').authorized;
       return c.json({
         ok: true,
         enabled: false,
-        authenticated: true,
+        authenticated: tokenAuthorized,
         remember_days: rememberDays,
         session_token: null,
         expires_at: null,
+        ...(tokenAuthorized
+          ? {
+              config_store_backend: resolved.configStoreBackend,
+              database_configured: databaseConfigured,
+            }
+          : {}),
       });
     }
 
@@ -537,6 +615,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         remember_days: issued.rememberDays,
         session_token: issued.token,
         expires_at: issued.expiresAt,
+        config_store_backend: resolved.configStoreBackend,
+        database_configured: databaseConfigured,
         message: `验证通过，本机 ${issued.rememberDays} 天内免验证（仅保留本地）`,
       });
     });
@@ -1029,36 +1109,487 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     });
   });
 
-  // ---------------------------------------------------------------------------
-  // Status & runtime telemetry (never fails 500 when DB is unconfigured)
-  // ---------------------------------------------------------------------------
-  api.get('/status', async (c) => {
+  // Validate SophNet image API configuration & live Cloudflare R2 bucket binding (zero-cost probe)
+  api.post('/config/test-image', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    c.header('Cache-Control', 'no-store, private');
     const resolved = c.get('resolvedEnv');
-    const svc = requireService(c);
-    const defaultGroupId = getDefaultGroupId(resolved.env);
-    const configured = Boolean(overrides?.driver || resolved.databaseSource !== 'none');
+    const rawBody = (await c.req.json().catch(() => ({}))) as unknown;
+    const body = TestImageConfigBodySchema.parse(rawBody);
 
-    let dbConnected = false;
-    let dbError: string | null = null;
-    let groups: string[] = [];
+    const baseUrl = (
+      body.image_api_base_url?.trim() ||
+      resolved.env.IMAGE_API_BASE_URL?.trim() ||
+      DEFAULT_SOPHNET_IMAGE_BASE_URL
+    ).replace(/\/+$/, '');
+    const apiKey = body.image_api_key?.trim() || resolved.env.IMAGE_API_KEY?.trim() || '';
+    const model = body.image_model?.trim() || getImageModel(resolved.env) || DEFAULT_SOPHNET_IMAGE_MODEL;
+    const publicBaseUrl = (
+      body.image_r2_public_base_url !== undefined
+        ? body.image_r2_public_base_url.trim()
+        : resolved.env.IMAGE_R2_PUBLIC_BASE_URL?.trim() || ''
+    ).replace(/\/+$/, '');
 
-    const auth = c.get('auth');
-    if (!svc) {
-      dbError = '尚未配置 MySQL 5.7 数据库连接，请前往「配置」页签填写数据库地址并保存。';
-    } else {
+    const r2Probe = await (async (): Promise<{
+      bound: boolean;
+      ok: boolean;
+      latency_ms: number;
+      error?: string;
+    }> => {
+      if (!resolved.env.IMAGE_BUCKET) {
+        return {
+          bound: false,
+          ok: false,
+          latency_ms: 0,
+          error: '未绑定 R2 存储桶 (IMAGE_BUCKET)，请确认已在 Cloudflare 开通 R2 并配置 wrangler.jsonc r2_buckets',
+        };
+      }
+      const start = Date.now();
       try {
-        dbConnected = await svc.driver.ping();
-        if (dbConnected) {
-          const allGroups = await svc.driver.listGroupIds().catch(() => []);
-          groups = auth?.allowedGroups
-            ? allGroups.filter((g) => auth.allowedGroups!.includes(g))
-            : allGroups;
-        }
+        await resolved.env.IMAGE_BUCKET.list({ prefix: 'generated/', limit: 1 });
+        return {
+          bound: true,
+          ok: true,
+          latency_ms: Date.now() - start,
+        };
       } catch (err) {
-        dbError = redactErrorSecrets(err instanceof Error ? err.message : String(err));
+        return {
+          bound: true,
+          ok: false,
+          latency_ms: Date.now() - start,
+          error: sanitizeSecretError(err, apiKey),
+        };
+      }
+    })();
+
+    let baseUrlError: string | undefined;
+    let safeEchoBaseUrl = '';
+    try {
+      const parsedBase = assertSafeExternalUrl(baseUrl, Boolean(overrides?.allowInsecureImageUrl));
+      safeEchoBaseUrl = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, '')}`;
+    } catch (err) {
+      baseUrlError = sanitizeSecretError(err, apiKey);
+      safeEchoBaseUrl = '(invalid URL)';
+    }
+
+    let publicUrlError: string | undefined;
+    if (publicBaseUrl) {
+      try {
+        const parsed = new URL(publicBaseUrl);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          publicUrlError = 'R2 公开访问域名必须以 https:// 或 http:// 开头';
+        } else if (parsed.username || parsed.password) {
+          publicUrlError = 'R2 公开访问域名不得包含内联用户名或密码';
+        }
+      } catch {
+        publicUrlError = 'R2 公开访问域名格式无效';
       }
     }
 
+    const sophnetOk = Boolean(apiKey) && !baseUrlError && !publicUrlError;
+    const sophnetError = !apiKey
+      ? '尚未填写 SophNet API Key（请填写后测试，或先保存密钥）'
+      : baseUrlError || publicUrlError;
+
+    const allOk = r2Probe.ok && sophnetOk;
+    const parts: string[] = [
+      r2Probe.ok
+        ? `R2 存储桶 [IMAGE_BUCKET] 正常（${r2Probe.latency_ms} ms）`
+        : `R2 存储桶异常：${r2Probe.error}`,
+      sophnetOk
+        ? `SophNet 生图配置 [${model}] 就绪（不消耗生图额度）`
+        : `SophNet 生图配置未就绪：${sophnetError}`,
+    ];
+
+    return c.json({
+      ok: allOk,
+      r2: r2Probe,
+      sophnet: {
+        ok: sophnetOk,
+        base_url: safeEchoBaseUrl,
+        model,
+        has_api_key: Boolean(apiKey),
+        ...(sophnetError ? { error: sophnetError } : {}),
+      },
+      public_url_mode: publicBaseUrl ? 'r2_public_domain' : 'worker_direct',
+      message: parts.join(' ｜ '),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // SophNet AI Image Generation & Cloudflare R2 Gallery endpoints
+  // (Works independently of MySQL DB setup)
+  // ---------------------------------------------------------------------------
+
+  const extractOrigin = (reqUrl: string): string | undefined => {
+    try {
+      return new URL(reqUrl).origin;
+    } catch {
+      return undefined;
+    }
+  };
+
+  api.get('/images', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    const rawGroup = c.req.query('group_id')?.trim() || '';
+    const requestedGroup = rawGroup && rawGroup !== '__all__' ? rawGroup : null;
+    if (requestedGroup) {
+      const denied = ensureGroupAccess(c, requestedGroup);
+      if (denied) return denied;
+    }
+    const limit = Math.min(100, Math.max(1, Number.parseInt(c.req.query('limit') ?? '24', 10) || 24));
+    const cursor = c.req.query('cursor')?.trim() || undefined;
+
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({
+        r2_bound: false,
+        images: [],
+        truncated: false,
+        cursor: null,
+        message: '尚未挂载 R2 桶绑定 (IMAGE_BUCKET)',
+      });
+    }
+
+    try {
+      const result = await listGeneratedImagesInR2({
+        groupId: requestedGroup,
+        allowedGroups: auth?.allowedGroups ?? null,
+        limit,
+        cursor,
+        options: {
+          env: resolved.env,
+          requestOrigin: extractOrigin(c.req.url),
+        },
+      });
+      return c.json({
+        r2_bound: true,
+        images: result.images,
+        truncated: result.truncated,
+        cursor: result.cursor,
+      });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      const status = msg.startsWith('Permission denied:') ? 403 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  // Step 1 of Workers-Free-10ms-safe I2I workflow: upload 1 raw binary reference image directly to R2
+  // (`references/{group}/...`) with zero base64/JSON CPU overhead and return its permanent Worker URL.
+  const ALLOWED_REF_UPLOAD_CONTENT_TYPES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'application/octet-stream',
+  ]);
+  api.post('/images/reference', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    const rawGroup = c.req.query('group_id')?.trim();
+    const targetGroup =
+      rawGroup ||
+      (auth?.allowedGroups?.length === 1 ? auth.allowedGroups[0]! : getDefaultGroupId(resolved.env));
+    if (!CANONICAL_R2_GROUP_RE.test(targetGroup)) {
+      return c.json(
+        { error: 'R2 分区名仅允许小写字母、数字、下划线和短横线（1-64 字符）' },
+        400,
+      );
+    }
+    const denied = ensureGroupAccess(c, targetGroup);
+    if (denied) return denied;
+
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+
+    const declaredMime = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (declaredMime && !ALLOWED_REF_UPLOAD_CONTENT_TYPES.has(declaredMime)) {
+      return c.json(
+        { error: '仅支持上传 PNG、JPEG、WebP 或 GIF 原始图片流作为参考图' },
+        415,
+      );
+    }
+
+    const contentEncoding = (c.req.header('content-encoding') ?? '').trim().toLowerCase();
+    const rawContentLengthHeader = c.req.header('content-length');
+    const contentLengthHeader =
+      contentEncoding && contentEncoding !== 'identity' ? null : rawContentLengthHeader;
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_REFERENCE_UPLOAD_BYTES) {
+        return c.json(
+          { error: `参考图大小超过上限（单张最大 ${Math.round(MAX_REFERENCE_UPLOAD_BYTES / 1024 / 1024)} MiB）` },
+          413,
+        );
+      }
+    }
+
+    try {
+      const uploaded = await uploadReferenceImageToR2({
+        body: c.req.raw.body,
+        fallbackArrayBuffer: () => c.req.raw.arrayBuffer(),
+        contentLengthHeader,
+        groupId: targetGroup,
+        options: {
+          env: resolved.env,
+          requestOrigin: extractOrigin(c.req.url),
+        },
+      });
+      return c.json({
+        status: 'ok',
+        ...uploaded,
+      });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      const status = msg.includes('safety limit') ? 413 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  api.post('/images/generate', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    const contentLengthHeader = c.req.header('content-length');
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > 1_200_000) {
+        return c.json(
+          {
+            error:
+              '生图 JSON 请求体超过 Workers 免费版 10ms CPU 限制（1.2 MB）；请先调用 POST /api/images/reference 上传参考图换取 HTTPS 直链',
+          },
+          413,
+        );
+      }
+    }
+    let rawJson: unknown;
+    try {
+      rawJson = await c.req.json();
+    } catch {
+      return c.json({ error: '请求体必须为合法 JSON' }, 400);
+    }
+    const body = GenerateImageApiBodySchema.parse(rawJson);
+    const targetGroup =
+      body.group_id?.trim() ||
+      (auth?.allowedGroups?.length === 1 ? auth.allowedGroups[0]! : getDefaultGroupId(resolved.env));
+    const denied = ensureGroupAccess(c, targetGroup);
+    if (denied) return denied;
+
+    try {
+      const outcome = await generateImageToR2(
+        {
+          prompt: body.prompt,
+          mode: body.mode,
+          model: body.model,
+          negative_prompt: body.negative_prompt,
+          reference_images: body.reference_images,
+          size: body.size,
+          n: body.n,
+          seed: body.seed,
+          prompt_extend: body.prompt_extend,
+          watermark: body.watermark,
+          save_to_jpeg: body.save_to_jpeg,
+          output_format: body.output_format,
+          api_mode: body.api_mode,
+          group_id: targetGroup,
+          wait: body.wait,
+        },
+        {
+          env: resolved.env,
+          requestOrigin: extractOrigin(c.req.url),
+          fetchImpl: overrides?.imageFetch,
+          sleepImpl: overrides?.imageSleep,
+          allowInsecureDownloadUrl: overrides?.allowInsecureImageUrl,
+        },
+      );
+      return c.json(outcome);
+    } catch (err) {
+      return c.json(
+        { error: sanitizeSecretError(err, resolved.env.IMAGE_API_KEY) },
+        400,
+      );
+    }
+  });
+
+  api.post('/images/task', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    const body = CheckImageTaskApiBodySchema.parse(await c.req.json());
+    const targetGroup =
+      body.group_id?.trim() ||
+      (auth?.allowedGroups?.length === 1 ? auth.allowedGroups[0]! : getDefaultGroupId(resolved.env));
+    const denied = ensureGroupAccess(c, targetGroup);
+    if (denied) return denied;
+
+    try {
+      const outcome = await checkSophNetImageTask(
+        {
+          task_id: body.task_id,
+          group_id: targetGroup,
+          model: body.model,
+          prompt: body.prompt,
+          size: body.size,
+          generation_mode: body.generation_mode,
+        },
+        {
+          env: resolved.env,
+          requestOrigin: extractOrigin(c.req.url),
+          fetchImpl: overrides?.imageFetch,
+          sleepImpl: overrides?.imageSleep,
+          allowInsecureDownloadUrl: overrides?.allowInsecureImageUrl,
+        },
+      );
+      return c.json(outcome);
+    } catch (err) {
+      return c.json(
+        { error: sanitizeSecretError(err, resolved.env.IMAGE_API_KEY) },
+        400,
+      );
+    }
+  });
+
+  api.delete('/images', async (c) => {
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    let key = c.req.query('key')?.trim() || '';
+    if (!key) {
+      const body = (await c.req.json().catch(() => ({}))) as { key?: unknown };
+      if (typeof body.key === 'string') key = body.key.trim();
+    }
+    if (!key) {
+      return c.json({ error: '缺少要删除的 R2 图片 key' }, 400);
+    }
+    try {
+      const result = await deleteGeneratedImageInR2({
+        key,
+        env: resolved.env,
+        allowedGroups: auth?.allowedGroups ?? null,
+      });
+      return c.json({
+        status: 'ok',
+        ...result,
+        message: '已从 Cloudflare R2 删除该图片',
+      });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      const status = msg.startsWith('Permission denied:') ? 403 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Status, single-connection bootstrap & runtime telemetry (never fails 500 when DB is unconfigured)
+  // ---------------------------------------------------------------------------
+  const emptyLearningStats = () => ({
+    total_skills: 0,
+    active_skills: 0,
+    profile_traits: 0,
+    session_digests: 0,
+    active_pitfalls: 0,
+    critical_pitfalls: 0,
+    active_blueprints: 0,
+    skills_needing_attention: [] as Array<{
+      uuid: string;
+      group_id: string;
+      slug: string;
+      name: string;
+      version: number;
+      use_count: number;
+      failure_count: number;
+      success_rate: number;
+    }>,
+  });
+
+  const emptyGraphSnapshotPayload = (groupIds: string[]) => ({
+    group_ids: groupIds,
+    counts: {
+      entities: 0,
+      edges: 0,
+      episodes: 0,
+      communities: 0,
+      sagas: 0,
+      invalidated_edges: 0,
+    },
+    nodes: [] as ReturnType<typeof toNodeResult>[],
+    edges: [] as ReturnType<typeof formatFactResult>[],
+    episodes: [] as ReturnType<typeof formatEpisodeResult>[],
+    communities: [] as Array<{
+      uuid: string;
+      name: string;
+      group_id: string;
+      summary: string;
+      created_at: string;
+    }>,
+    community_edges: [] as Array<{
+      uuid: string;
+      source_node_uuid: string;
+      target_node_uuid: string;
+      group_id: string;
+    }>,
+    sagas: [] as Array<{
+      uuid: string;
+      name: string;
+      group_id: string;
+      summary: string;
+      first_episode_uuid: string | null;
+      last_episode_uuid: string | null;
+      last_summarized_at: string | null;
+      last_summarized_episode_valid_at: string | null;
+      created_at: string;
+    }>,
+  });
+
+  const formatGraphSnapshotPayload = (
+    snapshot: Awaited<ReturnType<RequestServiceContext['driver']['getGraphSnapshot']>>,
+  ) => ({
+    group_ids: snapshot.group_ids,
+    counts: snapshot.counts,
+    nodes: snapshot.nodes.map(toNodeResult),
+    edges: snapshot.edges.map(formatFactResult),
+    episodes: snapshot.episodes.map(formatEpisodeResult),
+    communities: snapshot.communities.map((comm) => ({
+      uuid: comm.uuid,
+      name: comm.name,
+      group_id: comm.group_id,
+      summary: comm.summary,
+      created_at: comm.created_at.toISOString(),
+    })),
+    community_edges: snapshot.community_edges.map((ce) => ({
+      uuid: ce.uuid,
+      source_node_uuid: ce.source_node_uuid,
+      target_node_uuid: ce.target_node_uuid,
+      group_id: ce.group_id,
+    })),
+    sagas: snapshot.sagas.map((s) => ({
+      uuid: s.uuid,
+      name: s.name,
+      group_id: s.group_id,
+      summary: s.summary,
+      first_episode_uuid: s.first_episode_uuid,
+      last_episode_uuid: s.last_episode_uuid,
+      last_summarized_at: s.last_summarized_at?.toISOString() ?? null,
+      last_summarized_episode_valid_at: s.last_summarized_episode_valid_at?.toISOString() ?? null,
+      created_at: s.created_at.toISOString(),
+    })),
+  });
+
+  const buildStatusPayload = (params: {
+    resolved: EffectiveEnvResolution;
+    svc: RequestServiceContext | null;
+    dbConnected: boolean;
+    dbError: string | null;
+    groups: string[];
+    workersAiQuota: Awaited<ReturnType<typeof getWorkersAiQuotaSnapshot>>;
+  }) => {
+    const { resolved, svc, dbConnected, dbError, groups, workersAiQuota } = params;
+    const defaultGroupId = getDefaultGroupId(resolved.env);
+    const configured = Boolean(overrides?.driver || resolved.databaseSource !== 'none');
     const llmConfigured = Boolean(svc?.engine.llmClient || resolved.env.OPENAI_API_KEY?.trim());
     const embedderConfigured = Boolean(
       svc?.engine.embedder ||
@@ -1066,10 +1597,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         resolved.env.EMBEDDING_API_KEY?.trim() ||
         resolved.env.OPENAI_API_KEY?.trim(),
     );
-
-    const workersAiQuota = await getWorkersAiQuotaSnapshot(resolved.env, overrides?.configStore);
-
-    return c.json({
+    return {
       status: dbConnected ? 'ok' : 'error',
       service: 'graphiti-workers-mysql57',
       upstream_parity: 'getzep/graphiti@0.32.1 + mcp-server@1.1.5',
@@ -1084,6 +1612,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       llm_model: svc?.engine.llmClient?.model ?? resolved.env.LLM_MODEL ?? null,
       embedder_configured: embedderConfigured,
       embedder_model: svc?.engine.embedder?.model ?? resolved.env.EMBEDDING_MODEL ?? null,
+      image_gen_configured: Boolean(resolved.env.IMAGE_API_KEY?.trim() && resolved.env.IMAGE_BUCKET),
+      image_model: resolved.env.IMAGE_API_KEY?.trim() ? getImageModel(resolved.env) : null,
+      image_api_base_url: getImageApiBaseUrl(resolved.env),
+      r2_bound: Boolean(resolved.env.IMAGE_BUCKET),
       workers_ai_quota: workersAiQuota,
       workflows_enabled: Boolean(resolved.env.GROUP_QUEUE_DO && resolved.env.EPISODE_WORKFLOW),
       auth_enabled:
@@ -1093,6 +1625,208 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       default_group_id: defaultGroupId,
       groups,
       recipes: Object.keys(SEARCH_RECIPES),
+    };
+  };
+
+  const probeConnectedAndGroups = async (
+    svc: RequestServiceContext,
+    auth: AuthCheckResult | undefined,
+  ): Promise<{ dbConnected: boolean; dbError: string | null; groups: string[]; schemaMissing: boolean }> => {
+    try {
+      // Single 9-table UNION verifies MySQL connectivity and fetches all group partitions in 1 RTT (no redundant SELECT 1 ping)
+      const allGroups = await svc.driver.listGroupIds();
+      const groups = auth?.allowedGroups
+        ? allGroups.filter((g) => auth.allowedGroups!.includes(g))
+        : allGroups;
+      return { dbConnected: true, dbError: null, groups, schemaMissing: false };
+    } catch (err) {
+      if (isMysqlMissingTableError(err)) {
+        // Fresh MySQL database connected cleanly before 16-table schema initialization
+        try {
+          const ok = await svc.driver.ping();
+          return {
+            dbConnected: ok,
+            dbError: ok ? null : '数据库未响应健康探测',
+            groups: [],
+            schemaMissing: ok,
+          };
+        } catch (pingErr) {
+          return {
+            dbConnected: false,
+            dbError: redactErrorSecrets(pingErr instanceof Error ? pingErr.message : String(pingErr)),
+            groups: [],
+            schemaMissing: false,
+          };
+        }
+      }
+      return {
+        dbConnected: false,
+        dbError: redactErrorSecrets(err instanceof Error ? err.message : String(err)),
+        groups: [],
+        schemaMissing: false,
+      };
+    }
+  };
+
+  api.get('/status', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const svc = requireService(c);
+    const auth = c.get('auth');
+
+    // Run DO Workers AI quota lookup in parallel with MySQL probe to avoid stacked roundtrips
+    const quotaPromise = getWorkersAiQuotaSnapshot(resolved.env, overrides?.configStore);
+
+    let dbConnected = false;
+    let dbError: string | null = null;
+    let groups: string[] = [];
+
+    if (!svc) {
+      dbError = '尚未配置 MySQL 5.7 数据库连接，请前往「配置」页签填写数据库地址并保存。';
+    } else {
+      const probe = await probeConnectedAndGroups(svc, auth);
+      dbConnected = probe.dbConnected;
+      dbError = probe.dbError;
+      groups = probe.groups;
+    }
+
+    const workersAiQuota = await quotaPromise;
+    return c.json(
+      buildStatusPayload({
+        resolved,
+        svc,
+        dbConnected,
+        dbError,
+        groups,
+        workersAiQuota,
+      }),
+    );
+  });
+
+  // Single-connection console bootstrap endpoint: loads status + graph snapshot + lightweight learning KPI stats
+  // over ONE MySQL TCP/TLS handshake without pulling multi-MB skill content/history or duplicating listGroupIds().
+  api.get('/bootstrap', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const svc = requireService(c);
+    const auth = c.get('auth');
+    const defaultGroupId = getDefaultGroupId(resolved.env);
+
+    const rawGroup = c.req.query('group_id');
+    const includeGlobal = c.req.query('include_global') !== 'false';
+    const limitParam = Number.parseInt(c.req.query('limit') ?? '250', 10);
+    const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 1000) : 250;
+    const episodeLimitParam = Number.parseInt(c.req.query('episode_limit') ?? '30', 10);
+    const episodeLimit = Number.isFinite(episodeLimitParam)
+      ? Math.min(Math.max(episodeLimitParam, 0), 200)
+      : 30;
+
+    const requestedGroups = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+    const scoped = resolveApiReadGroups(c, requestedGroups);
+    if ('response' in scoped) return scoped.response;
+
+    const scopedFallbackGroups =
+      scoped.groups ?? (auth?.allowedGroups?.length ? [...auth.allowedGroups] : [defaultGroupId]);
+    const quotaPromise = getWorkersAiQuotaSnapshot(resolved.env, overrides?.configStore);
+
+    if (!svc) {
+      const workersAiQuota = await quotaPromise;
+      return c.json({
+        status: buildStatusPayload({
+          resolved,
+          svc: null,
+          dbConnected: false,
+          dbError: '尚未配置 MySQL 5.7 数据库连接，请前往「配置」页签填写数据库地址并保存。',
+          groups: [],
+          workersAiQuota,
+        }),
+        snapshot: emptyGraphSnapshotPayload(scopedFallbackGroups),
+        learning_stats: emptyLearningStats(),
+      });
+    }
+
+    const probe = await probeConnectedAndGroups(svc, auth);
+    if (!probe.dbConnected) {
+      const workersAiQuota = await quotaPromise;
+      return c.json({
+        status: buildStatusPayload({
+          resolved,
+          svc,
+          dbConnected: false,
+          dbError: probe.dbError,
+          groups: [],
+          workersAiQuota,
+        }),
+        snapshot: emptyGraphSnapshotPayload(scopedFallbackGroups),
+        learning_stats: emptyLearningStats(),
+      });
+    }
+
+    let learningScopeGroups: string[] | null = null;
+    if (auth?.allowedGroups && auth.allowedGroups.length > 0) {
+      if (rawGroup && rawGroup !== '__all__') {
+        const base = [rawGroup];
+        if (
+          includeGlobal &&
+          isGroupAllowed(GLOBAL_LEARNING_GROUP, auth) &&
+          !base.includes(GLOBAL_LEARNING_GROUP)
+        ) {
+          base.push(GLOBAL_LEARNING_GROUP);
+        }
+        learningScopeGroups = base;
+      } else {
+        learningScopeGroups = [...auth.allowedGroups];
+      }
+    } else {
+      const explicitGroups = rawGroup && rawGroup !== '__all__' ? [rawGroup] : null;
+      learningScopeGroups =
+        rawGroup === '__all__' || !rawGroup
+          ? null
+          : resolveLearningGroupIds(explicitGroups, svc.defaultGroupId, includeGlobal);
+    }
+
+    let fatalDbError: string | null = null;
+    const captureSubqueryErr = (err: unknown): boolean => {
+      if (isMysqlMissingTableError(err)) return true;
+      if (!fatalDbError) {
+        fatalDbError = redactErrorSecrets(err instanceof Error ? err.message : String(err));
+      }
+      return false;
+    };
+
+    const [snapshotPayload, learningStats, workersAiQuota] = await Promise.all([
+      probe.schemaMissing
+        ? Promise.resolve(emptyGraphSnapshotPayload(scopedFallbackGroups))
+        : svc.driver
+            .getGraphSnapshot(scoped.groups, limit, {
+              episodeLimit,
+              resolvedGroupIds: probe.groups,
+            })
+            .then(formatGraphSnapshotPayload)
+            .catch((err) => {
+              captureSubqueryErr(err);
+              return emptyGraphSnapshotPayload(scopedFallbackGroups);
+            }),
+      probe.schemaMissing
+        ? Promise.resolve(emptyLearningStats())
+        : svc.driver
+            .getLearningStats(learningScopeGroups, { autoCreateTables: false })
+            .catch((err) => {
+              captureSubqueryErr(err);
+              return emptyLearningStats();
+            }),
+      quotaPromise,
+    ]);
+
+    return c.json({
+      status: buildStatusPayload({
+        resolved,
+        svc,
+        dbConnected: fatalDbError === null,
+        dbError: fatalDbError,
+        groups: fatalDbError === null ? probe.groups : [],
+        workersAiQuota,
+      }),
+      snapshot: snapshotPayload,
+      learning_stats: learningStats,
     });
   });
 
@@ -1159,38 +1893,7 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const scoped = resolveApiReadGroups(c, requestedGroups);
     if ('response' in scoped) return scoped.response;
     const snapshot = await svc.driver.getGraphSnapshot(scoped.groups, limit);
-
-    return c.json({
-      group_ids: snapshot.group_ids,
-      counts: snapshot.counts,
-      nodes: snapshot.nodes.map(toNodeResult),
-      edges: snapshot.edges.map(formatFactResult),
-      episodes: snapshot.episodes.map(formatEpisodeResult),
-      communities: snapshot.communities.map((comm) => ({
-        uuid: comm.uuid,
-        name: comm.name,
-        group_id: comm.group_id,
-        summary: comm.summary,
-        created_at: comm.created_at.toISOString(),
-      })),
-      community_edges: snapshot.community_edges.map((ce) => ({
-        uuid: ce.uuid,
-        source_node_uuid: ce.source_node_uuid,
-        target_node_uuid: ce.target_node_uuid,
-        group_id: ce.group_id,
-      })),
-      sagas: snapshot.sagas.map((s) => ({
-        uuid: s.uuid,
-        name: s.name,
-        group_id: s.group_id,
-        summary: s.summary,
-        first_episode_uuid: s.first_episode_uuid,
-        last_episode_uuid: s.last_episode_uuid,
-        last_summarized_at: s.last_summarized_at?.toISOString() ?? null,
-        last_summarized_episode_valid_at: s.last_summarized_episode_valid_at?.toISOString() ?? null,
-        created_at: s.created_at.toISOString(),
-      })),
-    });
+    return c.json(formatGraphSnapshotPayload(snapshot));
   });
 
   // Full hybrid search playground across all 16 recipes
@@ -2114,10 +2817,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
           : resolveLearningGroupIds(explicitGroups, svc.defaultGroupId, includeGlobal);
     }
 
-    const [stats, skillsTotal, skills, profile, sessions, pitfalls, blueprints] = await Promise.all([
+    const includeHistory = c.req.query('include_history') !== 'false';
+    const [stats, skills, profile, sessions, pitfalls, blueprints] = await Promise.all([
       svc.driver.getLearningStats(scopeGroups),
-      svc.driver.countSkills(scopeGroups, 'all', null),
-      svc.driver.listSkills(scopeGroups, 'all', skillsLimit, skillsOffset),
+      svc.driver.listSkills(scopeGroups, 'all', skillsLimit, skillsOffset, includeHistory),
       svc.driver.listUserProfileTraits(scopeGroups, null),
       svc.driver.listSessionDigests(scopeGroups, 40),
       svc.driver.listPitfalls(scopeGroups, 'all', 100),
@@ -2126,8 +2829,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     return c.json({
       group_ids: scopeGroups ?? ['__all__'],
       stats,
-      skills_total: skillsTotal,
-      skills: skills.map((s) => formatSkillResult(s, { includeContent: true, includeHistory: true })),
+      skills_total: stats.total_skills,
+      skills: skills.map((s) => formatSkillResult(s, { includeContent: true, includeHistory })),
       profile: profile.map(formatProfileTraitResult),
       sessions: sessions.map((s) => formatSessionDigestResult(s)),
       pitfalls: pitfalls.map((p) => formatPitfallResult(p)),

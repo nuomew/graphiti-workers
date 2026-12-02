@@ -325,14 +325,42 @@ function mapBlueprintRow(row: RowDataPacket, withEmbedding = false): DesignBluep
   };
 }
 
+const MYSQL_MISSING_TABLE_MSG_RE = /table\b[\s\S]*doesn't exist/i;
+const LEARNING_TABLE_NAME_RE =
+  /(agent_skills|user_profiles|session_digests|pitfall_records|design_blueprints)/i;
+
+function extractErrorMessages(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 3 && cur; depth++) {
+    if (typeof cur === 'string') {
+      parts.push(cur);
+      break;
+    }
+    if (typeof cur === 'object') {
+      const rec = cur as { message?: unknown; cause?: unknown };
+      if (typeof rec.message === 'string') parts.push(rec.message);
+      cur = rec.cause;
+    } else {
+      break;
+    }
+  }
+  return parts.join(' | ');
+}
+
+export function isMysqlMissingTableError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 3 && cur && typeof cur === 'object'; depth++) {
+    const e = cur as { errno?: number; code?: string; message?: string; cause?: unknown };
+    if (e.errno === 1146 || e.code === 'ER_NO_SUCH_TABLE') return true;
+    if (typeof e.message === 'string' && MYSQL_MISSING_TABLE_MSG_RE.test(e.message)) return true;
+    cur = e.cause;
+  }
+  return false;
+}
+
 function isMissingTableError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { errno?: number; code?: string; message?: string };
-  return (
-    e.errno === 1146 ||
-    e.code === 'ER_NO_SUCH_TABLE' ||
-    (typeof e.message === 'string' && e.message.includes("doesn't exist"))
-  );
+  return isMysqlMissingTableError(err);
 }
 
 export class MySQL57GraphDriver implements GraphStorageDriver {
@@ -2561,32 +2589,47 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   }
 
   async listGroupIds(): Promise<string[]> {
-    const coreRows = await this.queryRows(
-      `SELECT group_id FROM entity_nodes
+    const fullUnionSql = `SELECT group_id FROM entity_nodes
        UNION SELECT group_id FROM episodic_nodes
        UNION SELECT group_id FROM community_nodes
-       UNION SELECT group_id FROM saga_nodes`,
-    );
-    const groups = new Set<string>(coreRows.map((r) => String(r.group_id)));
-    // Include groups that only exist in learning/compounding tables so they remain selectable in Console & API.
-    const learningRows = await this.withLearningTables(() =>
-      this.queryRows(
-        `SELECT group_id FROM agent_skills
-         UNION SELECT group_id FROM user_profiles
-         UNION SELECT group_id FROM session_digests
-         UNION SELECT group_id FROM pitfall_records
-         UNION SELECT group_id FROM design_blueprints`,
-      ),
-    ).catch(() => []);
-    for (const r of learningRows) {
-      groups.add(String(r.group_id));
+       UNION SELECT group_id FROM saga_nodes
+       UNION SELECT group_id FROM agent_skills
+       UNION SELECT group_id FROM user_profiles
+       UNION SELECT group_id FROM session_digests
+       UNION SELECT group_id FROM pitfall_records
+       UNION SELECT group_id FROM design_blueprints`;
+    try {
+      // Single-roundtrip 9-table UNION saves 1 full RTT on every status/graph/bootstrap request
+      const rows = await this.queryRows(fullUnionSql);
+      return Array.from(new Set(rows.map((r) => String(r.group_id)))).sort();
+    } catch (err) {
+      if (!isMissingTableError(err)) throw err;
+      // Read-only probe must NEVER trigger CREATE TABLE DDL side-effects on uninitialized databases:
+      // if a core table is missing, rethrow immediately (1 RTT) so callers can probe ping();
+      // if only a learning table is missing on an older 11-table DB, fall back read-only to the 4 core tables.
+      if (!LEARNING_TABLE_NAME_RE.test(extractErrorMessages(err))) {
+        throw err;
+      }
+      const coreRows = await this.queryRows(
+        `SELECT group_id FROM entity_nodes
+         UNION SELECT group_id FROM episodic_nodes
+         UNION SELECT group_id FROM community_nodes
+         UNION SELECT group_id FROM saga_nodes`,
+      );
+      return Array.from(new Set(coreRows.map((r) => String(r.group_id)))).sort();
     }
-    return Array.from(groups).sort();
   }
 
-  async getGraphSnapshot(groupIds: string[] | null, limit = 200): Promise<GraphSnapshot> {
-    const resolvedGroups =
-      groupIds && groupIds.length > 0 ? groupIds : await this.listGroupIds();
+  async getGraphSnapshot(
+    groupIds: string[] | null,
+    limit = 200,
+    options?: { episodeLimit?: number; resolvedGroupIds?: string[] },
+  ): Promise<GraphSnapshot> {
+    const hasExplicitFilter = Boolean(groupIds && groupIds.length > 0);
+    const resolvedGroups = hasExplicitFilter
+      ? [...groupIds!]
+      : (options?.resolvedGroupIds ?? (await this.listGroupIds()));
+
     if (resolvedGroups.length === 0) {
       return {
         group_ids: [],
@@ -2607,42 +2650,119 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       };
     }
 
-    const ph = placeholders(resolvedGroups.length);
-    const [
-      initialNodes,
-      edges,
-      episodes,
-      communities,
-      sagas,
-      commEdgeRows,
-      entityCountRows,
-      edgeCountRows,
-      invalidEdgeCountRows,
-      episodeCountRows,
-      commCountRows,
-      sagaCountRows,
-    ] = await Promise.all([
-      this.getEntityNodesByGroupIds(resolvedGroups, limit),
-      this.getEntityEdgesByGroupIds(resolvedGroups, limit * 2),
-      this.getEpisodicNodesByGroupIds(resolvedGroups, limit),
-      this.getCommunityNodesByGroupIds(resolvedGroups, limit),
-      this.getSagasByGroupIds(resolvedGroups),
-      this.queryRows(`SELECT * FROM community_edges WHERE group_id IN (${ph}) LIMIT ?`, [
-        ...resolvedGroups,
-        limit * 4,
-      ]),
-      this.queryRows(`SELECT COUNT(*) AS cnt FROM entity_nodes WHERE group_id IN (${ph})`, resolvedGroups),
-      this.queryRows(`SELECT COUNT(*) AS cnt FROM entity_edges WHERE group_id IN (${ph})`, resolvedGroups),
-      this.queryRows(
-        `SELECT COUNT(*) AS cnt FROM entity_edges WHERE group_id IN (${ph}) AND (invalid_at IS NOT NULL OR expired_at IS NOT NULL)`,
-        resolvedGroups,
-      ),
-      this.queryRows(`SELECT COUNT(*) AS cnt FROM episodic_nodes WHERE group_id IN (${ph})`, resolvedGroups),
-      this.queryRows(`SELECT COUNT(*) AS cnt FROM community_nodes WHERE group_id IN (${ph})`, resolvedGroups),
-      this.queryRows(`SELECT COUNT(*) AS cnt FROM saga_nodes WHERE group_id IN (${ph})`, resolvedGroups),
+    const safeLimit = Math.max(1, Math.floor(limit || 200));
+    const episodeLimit =
+      options?.episodeLimit !== undefined ? Math.max(0, Math.floor(options.episodeLimit)) : safeLimit;
+    const ph = hasExplicitFilter ? placeholders(resolvedGroups.length) : '';
+    const whereClause = hasExplicitFilter ? `WHERE group_id IN (${ph})` : '';
+    const invalidWhereClause = hasExplicitFilter
+      ? `WHERE group_id IN (${ph}) AND (invalid_at IS NOT NULL OR expired_at IS NOT NULL)`
+      : 'WHERE (invalid_at IS NOT NULL OR expired_at IS NOT NULL)';
+    const countParams = hasExplicitFilter
+      ? [
+          ...resolvedGroups,
+          ...resolvedGroups,
+          ...resolvedGroups,
+          ...resolvedGroups,
+          ...resolvedGroups,
+          ...resolvedGroups,
+        ]
+      : [];
+
+    // Collapse all 6 COUNT(*) queries into 1 scalar-subquery roundtrip (strictly MySQL 5.7 safe)
+    // and short-circuit empty tables so sparse graphs skip 2–5 unnecessary SQL roundtrips.
+    const countRows = await this.queryRows(
+      `SELECT
+         (SELECT COUNT(*) FROM entity_nodes ${whereClause}) AS entities,
+         (SELECT COUNT(*) FROM entity_edges ${whereClause}) AS edges,
+         (SELECT COUNT(*) FROM entity_edges ${invalidWhereClause}) AS invalidated_edges,
+         (SELECT COUNT(*) FROM episodic_nodes ${whereClause}) AS episodes,
+         (SELECT COUNT(*) FROM community_nodes ${whereClause}) AS communities,
+         (SELECT COUNT(*) FROM saga_nodes ${whereClause}) AS sagas`,
+      countParams,
+    );
+    const cnt = countRows[0];
+    const counts = {
+      entities: Number(cnt?.entities ?? 0),
+      edges: Number(cnt?.edges ?? 0),
+      episodes: Number(cnt?.episodes ?? 0),
+      communities: Number(cnt?.communities ?? 0),
+      sagas: Number(cnt?.sagas ?? 0),
+      invalidated_edges: Number(cnt?.invalidated_edges ?? 0),
+    };
+
+    if (
+      counts.entities === 0 &&
+      counts.edges === 0 &&
+      counts.episodes === 0 &&
+      counts.communities === 0 &&
+      counts.sagas === 0
+    ) {
+      return {
+        group_ids: resolvedGroups,
+        nodes: [],
+        edges: [],
+        episodes: [],
+        communities: [],
+        community_edges: [],
+        sagas: [],
+        counts,
+      };
+    }
+
+    const [initialNodes, edges, episodes, communities, sagas, commEdgeRows] = await Promise.all([
+      counts.entities > 0
+        ? hasExplicitFilter
+          ? this.getEntityNodesByGroupIds(resolvedGroups, safeLimit)
+          : this.queryRows(
+              `SELECT uuid, group_id, name, labels_json, summary, attributes_json, created_at
+               FROM entity_nodes ORDER BY created_at DESC, uuid DESC LIMIT ?`,
+              [safeLimit],
+            ).then((rows) => rows.map((r) => mapEntityRow(r, false)))
+        : Promise.resolve<EntityNode[]>([]),
+      counts.edges > 0
+        ? hasExplicitFilter
+          ? this.getEntityEdgesByGroupIds(resolvedGroups, safeLimit * 2)
+          : this.queryRows(
+              `SELECT uuid, group_id, source_node_uuid, target_node_uuid, name, fact,
+                      episodes_json, attributes_json, created_at, valid_at, invalid_at, expired_at, reference_time
+               FROM entity_edges ORDER BY created_at DESC, uuid DESC LIMIT ?`,
+              [safeLimit * 2],
+            ).then((rows) => rows.map((r) => mapEntityEdgeRow(r, false)))
+        : Promise.resolve<EntityEdge[]>([]),
+      counts.episodes > 0 && episodeLimit > 0
+        ? hasExplicitFilter
+          ? this.getEpisodicNodesByGroupIds(resolvedGroups, episodeLimit)
+          : this.queryRows(
+              'SELECT * FROM episodic_nodes ORDER BY created_at DESC, uuid DESC LIMIT ?',
+              [episodeLimit],
+            ).then((rows) => rows.map(mapEpisodicRow))
+        : Promise.resolve<EpisodicNode[]>([]),
+      counts.communities > 0
+        ? hasExplicitFilter
+          ? this.getCommunityNodesByGroupIds(resolvedGroups, safeLimit)
+          : this.queryRows(
+              `SELECT uuid, group_id, name, labels_json, summary, created_at
+               FROM community_nodes ORDER BY created_at DESC LIMIT ?`,
+              [safeLimit],
+            ).then((rows) => rows.map((r) => mapCommunityRow(r, false)))
+        : Promise.resolve<CommunityNode[]>([]),
+      counts.sagas > 0
+        ? hasExplicitFilter
+          ? this.getSagasByGroupIds(resolvedGroups)
+          : this.queryRows('SELECT * FROM saga_nodes ORDER BY created_at DESC').then((rows) =>
+              rows.map(mapSagaRow),
+            )
+        : Promise.resolve<SagaNode[]>([]),
+      counts.communities > 0
+        ? this.queryRows(
+            `SELECT * FROM community_edges ${whereClause} LIMIT ?`,
+            hasExplicitFilter ? [...resolvedGroups, safeLimit * 4] : [safeLimit * 4],
+          )
+        : Promise.resolve<RowDataPacket[]>([]),
     ]);
 
-    const resolvedGroupSet = new Set(resolvedGroups);
+    const resolvedGroupSet = hasExplicitFilter ? new Set(resolvedGroups) : null;
     const nodeMap = new Map(initialNodes.map((n) => [n.uuid, n]));
     const missingEndpointIds = new Set<string>();
     for (const edge of edges) {
@@ -2654,7 +2774,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       for (let i = 0; i < allMissing.length; i += 500) {
         const extraNodes = await this.getEntityNodesByUuids(allMissing.slice(i, i + 500));
         for (const node of extraNodes) {
-          if (resolvedGroupSet.has(node.group_id) && !nodeMap.has(node.uuid)) {
+          if ((!resolvedGroupSet || resolvedGroupSet.has(node.group_id)) && !nodeMap.has(node.uuid)) {
             nodeMap.set(node.uuid, node);
           }
         }
@@ -2672,17 +2792,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       communities,
       community_edges,
       sagas,
-      counts: {
-        entities: Number(entityCountRows[0]?.cnt ?? nodes.length),
-        edges: Number(edgeCountRows[0]?.cnt ?? edges.length),
-        episodes: Number(episodeCountRows[0]?.cnt ?? episodes.length),
-        communities: Number(commCountRows[0]?.cnt ?? communities.length),
-        sagas: Number(sagaCountRows[0]?.cnt ?? sagas.length),
-        invalidated_edges: Number(
-          invalidEdgeCountRows[0]?.cnt ??
-            edges.filter((e) => e.invalid_at !== null || e.expired_at !== null).length,
-        ),
-      },
+      counts,
     };
   }
 
@@ -3097,6 +3207,7 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     status: SkillStatus | 'all' = 'active',
     limit = 100,
     offset = 0,
+    includeHistory = true,
   ): Promise<AgentSkill[]> {
     return this.withLearningTables(async () => {
       const clauses: string[] = [];
@@ -3112,10 +3223,16 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       const safeLimit = Math.max(0, Math.floor(limit));
       const safeOffset = Math.max(0, Math.floor(offset));
+      // Omit `history_json` (up to 10 full Markdown versions per skill) on lightweight list calls
+      const cols = includeHistory
+        ? `uuid, group_id, slug, name, description, triggers_json, tags_json, content,
+           version, changelog, history_json, status, use_count, success_count, failure_count,
+           last_used_at, created_at, updated_at`
+        : `uuid, group_id, slug, name, description, triggers_json, tags_json, content,
+           version, changelog, status, use_count, success_count, failure_count,
+           last_used_at, created_at, updated_at`;
       const rows = await this.queryRows(
-        `SELECT uuid, group_id, slug, name, description, triggers_json, tags_json, content,
-                version, changelog, history_json, status, use_count, success_count, failure_count,
-                last_used_at, created_at, updated_at
+        `SELECT ${cols}
          FROM agent_skills ${where}
          ORDER BY updated_at DESC, uuid DESC LIMIT ? OFFSET ?`,
         [...params, safeLimit, safeOffset],
@@ -3982,17 +4099,19 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         clauses.push("status = 'active'");
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const rows = await this.queryRows(
-        `SELECT * FROM pitfall_records ${where} ORDER BY hit_count DESC, updated_at DESC LIMIT 500`,
-        params,
-      );
-
       const requiredTags = sanitizeStringList(options?.tags).map((t) => t.toLowerCase());
       const trimmedQuery = query.trim();
       const queryNorm =
         options?.queryVector && options.queryVector.length > 0
           ? normalizeL2(options.queryVector)
           : null;
+      const pitfallCols = queryNorm
+        ? 'uuid, group_id, slug, title, severity, symptom, root_cause, anti_pattern, correct_pattern, verify_command, tags_json, status, hit_count, embedding, created_at, updated_at'
+        : 'uuid, group_id, slug, title, severity, symptom, root_cause, anti_pattern, correct_pattern, verify_command, tags_json, status, hit_count, created_at, updated_at';
+      const rows = await this.queryRows(
+        `SELECT ${pitfallCols} FROM pitfall_records ${where} ORDER BY hit_count DESC, updated_at DESC LIMIT 500`,
+        params,
+      );
 
       const hits: PitfallSearchHit[] = [];
       for (const row of rows) {
@@ -4281,17 +4400,19 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         clauses.push("status = 'active'");
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const rows = await this.queryRows(
-        `SELECT * FROM design_blueprints ${where} ORDER BY updated_at DESC LIMIT 500`,
-        params,
-      );
-
       const requiredTags = sanitizeStringList(options?.tags).map((t) => t.toLowerCase());
       const trimmedQuery = query.trim();
       const queryNorm =
         options?.queryVector && options.queryVector.length > 0
           ? normalizeL2(options.queryVector)
           : null;
+      const blueprintCols = queryNorm
+        ? 'uuid, group_id, slug, title, context, options_considered, decision, guardrails, tags_json, status, superseded_by, version, embedding, created_at, updated_at'
+        : 'uuid, group_id, slug, title, context, options_considered, decision, guardrails, tags_json, status, superseded_by, version, created_at, updated_at';
+      const rows = await this.queryRows(
+        `SELECT ${blueprintCols} FROM design_blueprints ${where} ORDER BY updated_at DESC LIMIT 500`,
+        params,
+      );
 
       const hits: BlueprintSearchHit[] = [];
       for (const row of rows) {
@@ -4552,8 +4673,11 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
     });
   }
 
-  async getLearningStats(groupIds?: string[] | null): Promise<LearningStats> {
-    return this.withLearningTables(async () => {
+  async getLearningStats(
+    groupIds?: string[] | null,
+    options?: { autoCreateTables?: boolean },
+  ): Promise<LearningStats> {
+    const run = async (): Promise<LearningStats> => {
       const hasGroups = Boolean(groupIds && groupIds.length > 0);
       const groupClause = hasGroups ? `group_id IN (${placeholders(groupIds!.length)})` : '';
       const groupParams = hasGroups ? [...groupIds!] : [];
@@ -4561,37 +4685,55 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
       const whereActive = groupClause
         ? `WHERE ${groupClause} AND status = 'active'`
         : `WHERE status = 'active'`;
+      const aggParams = hasGroups
+        ? [
+            ...groupParams,
+            ...groupParams,
+            ...groupParams,
+            ...groupParams,
+            ...groupParams,
+            ...groupParams,
+            ...groupParams,
+          ]
+        : [];
 
-      const [skillRows, profileRows, sessionRows, pitfallRows, blueprintRows, attentionRows] =
-        await Promise.all([
-          this.queryRows(
-            `SELECT COUNT(*) AS total_skills,
-                    SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_skills
-             FROM agent_skills ${whereAll}`,
-            groupParams,
-          ),
-          this.queryRows(`SELECT COUNT(*) AS cnt FROM user_profiles ${whereAll}`, groupParams),
-          this.queryRows(`SELECT COUNT(*) AS cnt FROM session_digests ${whereAll}`, groupParams),
-          this.queryRows(
-            `SELECT COUNT(*) AS active_pitfalls,
-                    SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS critical_pitfalls
-             FROM pitfall_records ${whereActive}`,
-            groupParams,
-          ),
-          this.queryRows(
-            `SELECT COUNT(*) AS active_blueprints FROM design_blueprints ${whereActive}`,
-            groupParams,
-          ),
-          this.queryRows(
-            `SELECT * FROM agent_skills ${whereActive} AND (failure_count >= 2 OR use_count >= 2)
-             ORDER BY failure_count DESC, updated_at DESC LIMIT 200`,
-            groupParams,
-          ),
-        ]);
+      // Collapse 5 table COUNT(*) queries into 1 scalar-subquery roundtrip and fetch only 8 lightweight
+      // scalar columns for low-success skills (never pulling LONGTEXT content/history_json or MEDIUMBLOB embedding).
+      const [aggRows, attentionRows] = await Promise.all([
+        this.queryRows(
+          `SELECT
+             (SELECT COUNT(*) FROM agent_skills ${whereAll}) AS total_skills,
+             (SELECT COUNT(*) FROM agent_skills ${whereActive}) AS active_skills,
+             (SELECT COUNT(*) FROM user_profiles ${whereAll}) AS profile_traits,
+             (SELECT COUNT(*) FROM session_digests ${whereAll}) AS session_digests,
+             (SELECT COUNT(*) FROM pitfall_records ${whereActive}) AS active_pitfalls,
+             (SELECT COUNT(*) FROM pitfall_records ${whereActive} AND severity = 'critical') AS critical_pitfalls,
+             (SELECT COUNT(*) FROM design_blueprints ${whereActive}) AS active_blueprints`,
+          aggParams,
+        ),
+        this.queryRows(
+          `SELECT uuid, group_id, slug, name, version, use_count, success_count, failure_count
+           FROM agent_skills ${whereActive}
+             AND (failure_count >= 2 OR (use_count >= 2 AND (success_count + failure_count) > 0 AND success_count * 1000 <= 650 * (success_count + failure_count)))
+           ORDER BY failure_count DESC, updated_at DESC LIMIT 200`,
+          groupParams,
+        ),
+      ]);
 
+      const agg = aggRows[0];
       const needsAttention = attentionRows
-        .map((r) => mapSkillRow(r, false))
-        .filter(skillNeedsAttention)
+        .map((r) => ({
+          uuid: String(r.uuid),
+          group_id: String(r.group_id),
+          slug: String(r.slug),
+          name: String(r.name),
+          version: Number(r.version ?? 1),
+          use_count: Number(r.use_count ?? 0),
+          success_count: Number(r.success_count ?? 0),
+          failure_count: Number(r.failure_count ?? 0),
+          status: 'active' as SkillStatus,
+        }))
+        .filter((s) => skillNeedsAttention(s))
         .map((s) => ({
           uuid: s.uuid,
           group_id: s.group_id,
@@ -4604,16 +4746,20 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
         }));
 
       return {
-        total_skills: Number(skillRows[0]?.total_skills ?? 0),
-        active_skills: Number(skillRows[0]?.active_skills ?? 0),
-        profile_traits: Number(profileRows[0]?.cnt ?? 0),
-        session_digests: Number(sessionRows[0]?.cnt ?? 0),
-        active_pitfalls: Number(pitfallRows[0]?.active_pitfalls ?? 0),
-        critical_pitfalls: Number(pitfallRows[0]?.critical_pitfalls ?? 0),
-        active_blueprints: Number(blueprintRows[0]?.active_blueprints ?? 0),
+        total_skills: Number(agg?.total_skills ?? 0),
+        active_skills: Number(agg?.active_skills ?? 0),
+        profile_traits: Number(agg?.profile_traits ?? 0),
+        session_digests: Number(agg?.session_digests ?? 0),
+        active_pitfalls: Number(agg?.active_pitfalls ?? 0),
+        critical_pitfalls: Number(agg?.critical_pitfalls ?? 0),
+        active_blueprints: Number(agg?.active_blueprints ?? 0),
         skills_needing_attention: needsAttention,
       };
-    });
+    };
+    if (options?.autoCreateTables === false) {
+      return run();
+    }
+    return this.withLearningTables(run);
   }
 
   async getMemoryHealthReport(

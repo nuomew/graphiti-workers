@@ -11,7 +11,7 @@ import {
 import {
   api,
   type GraphSnapshotDTO,
-  type LearningOverviewDTO,
+  type LearningStatsDTO,
   type StatusPayload,
 } from '../api';
 import { getGroupColor } from './GraphCanvas';
@@ -19,8 +19,10 @@ import { getGroupColor } from './GraphCanvas';
 interface WorkspaceHomeProps {
   status: StatusPayload | null;
   snapshot: GraphSnapshotDTO | null;
-  learning: LearningOverviewDTO | null;
+  learningStats: LearningStatsDTO | null;
   groups: string[];
+  loading?: boolean;
+  dbConfiguredHint?: boolean;
   onQuickSearch: (query: string) => void;
   onEnterSector: (groupId: string) => void;
   onNavigate: (page: 'graph' | 'learning' | 'search' | 'ingest' | 'settings') => void;
@@ -31,8 +33,10 @@ interface WorkspaceHomeProps {
 export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   status,
   snapshot,
-  learning,
+  learningStats,
   groups,
+  loading = false,
+  dbConfiguredHint = false,
   onQuickSearch,
   onEnterSector,
   onNavigate,
@@ -42,7 +46,9 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   const [quickQuery, setQuickQuery] = useState('');
   const [busyUuid, setBusyUuid] = useState<string | null>(null);
 
-  const isOnline = status?.status === 'ok';
+  const dbState: 'connecting' | 'online' | 'offline' =
+    status === null ? 'connecting' : status.status === 'ok' ? 'online' : 'offline';
+  const isConfigured = Boolean(status?.database.configured ?? dbConfiguredHint);
   const counts = snapshot?.counts;
   const recentEpisodes = snapshot?.episodes ?? [];
 
@@ -76,9 +82,9 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   }, [groups, snapshot]);
 
   const totalArchive =
-    (learning?.stats.active_skills ?? 0) +
-    (learning?.stats.active_pitfalls ?? 0) +
-    (learning?.stats.active_blueprints ?? 0);
+    (learningStats?.active_skills ?? 0) +
+    (learningStats?.active_pitfalls ?? 0) +
+    (learningStats?.active_blueprints ?? 0);
 
   const quota = status?.workers_ai_quota;
   const quotaPct = quota ? Math.max(0, Math.min(100, quota.remaining_percent)) : 100;
@@ -113,17 +119,38 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           <div className="schale-hero-body">
             <div className="schale-hero-eyebrow">
               <span className="skew-tag azure">SCHALE ARCHIVE</span>
-              <span className={`hero-status-pill ${isOnline ? 'online' : 'offline'}`}>
-                <span className="dot" />
-                {isOnline ? '云端记忆库已同步' : '等待配置 MySQL 5.7'}
+              <span
+                className={`hero-status-pill ${
+                  dbState === 'online' && loading ? 'connecting' : dbState
+                }`}
+                role="status"
+                aria-live="polite"
+              >
+                <span className="dot" aria-hidden="true" />
+                {dbState === 'online'
+                  ? loading
+                    ? '正在同步分区数据...'
+                    : '云端记忆库已同步'
+                  : dbState === 'connecting'
+                    ? '正在连接云端记忆库...'
+                    : isConfigured
+                      ? 'MySQL 5.7 连接异常'
+                      : '等待配置 MySQL 5.7'}
               </span>
             </div>
 
             <h1 className="schale-hero-title">Astra 云端记忆工作台</h1>
             <p className="schale-hero-sub">
-              {isOnline
-                ? `双时态知识图谱与 26 项 MCP 工程记忆中枢 · 已接入 ${sectors.length} 个项目分区与 ${totalArchive} 份技能避坑档案`
-                : status?.database.error || '尚未连接 MySQL 5.7 数据库，前往「系统设置」完成配置并一键初始化 16 张表即可启用。'}
+              {dbState === 'online'
+                ? `双时态知识图谱与 29 项 MCP 工程记忆与生图中枢 · 已接入 ${sectors.length} 个项目分区与 ${totalArchive} 份技能避坑档案`
+                : dbState === 'connecting'
+                  ? isConfigured
+                    ? '已检测到 MySQL 5.7 数据库配置，正在建立连接并同步分区与核心指标...'
+                    : '正在同步云端记忆库与运行状态...'
+                  : status?.database.error ||
+                    (isConfigured
+                      ? '已配置 MySQL 5.7 数据库，但当前连接失败或超时，请前往「系统设置」排查连通性与凭据。'
+                      : '尚未连接 MySQL 5.7 数据库，前往「系统设置」完成配置并一键初始化 16 张表即可启用。')}
             </p>
 
             <form className="schale-hero-search" onSubmit={handleQuickSubmit}>
@@ -150,9 +177,9 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
               <button type="button" className="hero-quick-btn" onClick={() => onNavigate('ingest')}>
                 <Plus size={14} /> 录入新记忆
               </button>
-              {!isOnline && (
+              {dbState === 'offline' && (
                 <button type="button" className="hero-quick-btn accent" onClick={() => onNavigate('settings')}>
-                  <Database size={14} /> 前往配置数据库
+                  <Database size={14} /> {isConfigured ? '检查数据库配置' : '前往配置数据库'}
                 </button>
               )}
             </div>
@@ -173,8 +200,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             <span className="kpi-kicker">GRIMOIRE · 技能与避坑</span>
             <strong className="kpi-num">{totalArchive.toLocaleString('en-US')}</strong>
             <span className="kpi-meta">
-              {learning?.stats.active_skills ?? 0} 技能 · {learning?.stats.active_pitfalls ?? 0} 避坑 ·{' '}
-              {learning?.stats.active_blueprints ?? 0} 蓝图
+              {learningStats?.active_skills ?? 0} 技能 · {learningStats?.active_pitfalls ?? 0} 避坑 ·{' '}
+              {learningStats?.active_blueprints ?? 0} 蓝图
             </span>
           </button>
 
@@ -192,7 +219,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             <span className="kpi-kicker">SECTORS · 活跃分区</span>
             <strong className="kpi-num">{sectors.length}</strong>
             <span className="kpi-meta mono">
-              {status?.llm_model || '未配置推理模型'}
+              {dbState === 'connecting' ? '正在读取模型配置...' : status?.llm_model || '未配置推理模型'}
             </span>
           </button>
         </section>
@@ -270,9 +297,13 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
             {recentEpisodes.length === 0 ? (
               <div className="timeline-empty">
                 <img src="/assets/schale-avatar.jpg?v=7" alt="Astra" className="empty-avatar-sm" />
-                <div className="card-title" style={{ fontSize: 14 }}>暂无近期记忆</div>
+                <div className="card-title" style={{ fontSize: 14 }}>
+                  {dbState === 'connecting' || loading ? '正在同步近期记忆...' : '暂无近期记忆'}
+                </div>
                 <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                  写入记忆便签或调用 MCP `add_memory` 后将按时间线展示。
+                  {dbState === 'connecting' || loading
+                    ? '正在从云端 MySQL 5.7 加载最近记忆事件，请稍候。'
+                    : '写入记忆便签或调用 MCP `add_memory` 后将按时间线展示。'}
                 </p>
               </div>
             ) : (

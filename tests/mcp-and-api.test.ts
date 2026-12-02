@@ -99,7 +99,7 @@ async function callMcpJsonRpc(
   return { status: res.status, json: (await res.json()) as Record<string, unknown> };
 }
 
-describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
+describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
   it('enforces Bearer API_AUTH_TOKEN while keeping /health accessible', async () => {
     const driver = new InMemoryMySQL57Driver();
     const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
@@ -128,12 +128,12 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(okAuth.status).toBe(200);
   });
 
-  it('registers all 26 MCP tools and executes them end-to-end over Streamable HTTP', async () => {
+  it('registers all 29 MCP tools and executes them end-to-end over Streamable HTTP', async () => {
     const driver = new InMemoryMySQL57Driver();
     const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
     const env: Env = { DEFAULT_GROUP_ID: 'myth' };
 
-    // 1. tools/list must contain all 13 upstream + 8 learning-loop + 5 ops/compounding tools (26 total)
+    // 1. tools/list must contain all 13 upstream + 8 learning-loop + 5 ops/compounding + 3 image/R2 tools (29 total)
     const listRes = await callMcpJsonRpc(app, env, {
       jsonrpc: '2.0',
       id: 1,
@@ -144,7 +144,7 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     const tools = ((listRes.json.result as { tools: Array<{ name: string }> }).tools).map(
       (t) => t.name,
     );
-    const expected26 = [
+    const expected29 = [
       'add_memory',
       'search_nodes',
       'search_memory_facts',
@@ -171,11 +171,14 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       'recall_guardrails',
       'get_ingestion_job',
       'delete_learning_record',
+      'generate_image',
+      'check_image_task',
+      'list_generated_images',
     ];
-    for (const toolName of expected26) {
+    for (const toolName of expected29) {
       expect(tools).toContain(toolName);
     }
-    expect(tools).toHaveLength(26);
+    expect(tools).toHaveLength(29);
 
     // 1b. Stateless MCP endpoint MUST return 405 on GET SSE & DELETE so clients skip standalone SSE retries
     const getSseRes = await app.fetch(
@@ -2056,9 +2059,16 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     );
     expect(invalidCommBuild.status).toBe(400);
 
-    // 6. get_status redacts secrets on ping exception, and DO /enqueue failure redacts DB credentials
+    // 6. get_status redacts secrets on DB probe exception without issuing a second ping(), and DO /enqueue failure redacts DB credentials
     const leakingPingDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    let leakPingCalls = 0;
+    let leakStatsCalls = 0;
     leakingPingDriver.ping = async () => {
+      leakPingCalls++;
+      throw new Error('Access denied for mysql://root:supersecret123@db.internal:3306/prod');
+    };
+    leakingPingDriver.getLearningStats = async () => {
+      leakStatsCalls++;
       throw new Error('Access denied for mysql://root:supersecret123@db.internal:3306/prod');
     };
     const leakApp = createApp({ driver: leakingPingDriver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
@@ -2072,6 +2082,8 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(statusText).toContain('"status": "error"');
     expect(statusText).not.toContain('supersecret123');
     expect(statusText).toContain('****');
+    expect(leakStatsCalls).toBe(1);
+    expect(leakPingCalls).toBe(0);
 
     const failEnqueueDo = {
       idFromName: (name: string) => ({ name }) as unknown as DurableObjectId,
@@ -3988,5 +4000,513 @@ describe('All 26 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(listedJob?.can_retry).toBe(true);
     expect(listedJob?.payload.content).toBeUndefined();
     expect(listedJob?.payload.content_preview).toBe('FULL_PRIVATE_PREVIEW');
+  });
+
+  it('serves single-connection /api/bootstrap, authenticated database_configured hint, slim overview, SELECT-first D1, and zero-redundant-ping get_status', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const env: Env = {
+      API_AUTH_TOKEN: 'admin-boot-token',
+      DEFAULT_GROUP_ID: 'main',
+    };
+    const now = new Date('2026-12-02T10:00:00Z');
+    await driver.saveEntityNode({
+      uuid: 'boot-n-a',
+      group_id: 'proj-a',
+      name: 'AlphaNode',
+      labels: ['Entity'],
+      summary: 'A',
+      name_embedding: null,
+      attributes: {},
+      created_at: now,
+    });
+    await driver.saveEntityNode({
+      uuid: 'boot-n-b',
+      group_id: 'proj-b',
+      name: 'BetaNode',
+      labels: ['Entity'],
+      summary: 'B',
+      name_embedding: null,
+      attributes: {},
+      created_at: now,
+    });
+    for (let i = 0; i < 4; i++) {
+      await driver.saveEpisodicNode({
+        uuid: `boot-ep-${i}`,
+        group_id: 'proj-a',
+        name: `Ep ${i}`,
+        labels: ['Episodic'],
+        source: 'text',
+        source_description: 'test',
+        content: `Episode body ${i}`,
+        valid_at: new Date(now.getTime() + i * 1000),
+        created_at: new Date(now.getTime() + i * 1000),
+        entity_edges: [],
+        episode_metadata: {},
+      });
+    }
+    await driver.upsertSkill({
+      group_id: 'proj-a',
+      slug: 'deploy-fast',
+      name: 'Deploy Fast',
+      description: 'Fast deploy playbook',
+      content: 'Old step 1',
+      triggers: ['deploy'],
+      tags: ['程序架构'],
+      changelog: 'v1',
+      status: 'active',
+    });
+    await driver.upsertSkill({
+      group_id: 'proj-a',
+      slug: 'deploy-fast',
+      name: 'Deploy Fast',
+      description: 'Fast deploy playbook',
+      content: 'Step 1\nStep 2',
+      triggers: ['deploy'],
+      tags: ['程序架构'],
+      changelog: 'v2',
+      status: 'active',
+    });
+    // Also seed proj-b active & deprecated skills to verify scoped learning_stats isolation & total_skills vs active_skills
+    await driver.upsertSkill({
+      group_id: 'proj-b',
+      slug: 'beta-active',
+      name: 'Beta Active',
+      description: 'Beta playbook',
+      content: 'Beta body',
+      triggers: ['beta'],
+      tags: ['后台设计'],
+      changelog: 'v1',
+      status: 'active',
+    });
+    await driver.upsertSkill({
+      group_id: 'proj-b',
+      slug: 'beta-legacy',
+      name: 'Beta Legacy',
+      description: 'Old deprecated playbook',
+      content: 'Deprecated body',
+      triggers: ['legacy'],
+      tags: ['后台设计'],
+      changelog: 'v1',
+      status: 'deprecated',
+    });
+
+    // Spy on driver calls to verify single-connection bootstrap & zero redundant ping/countSkills/listGroupIds
+    let pingCalls = 0;
+    let listGroupCalls = 0;
+    let countSkillCalls = 0;
+    const spiedDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    spiedDriver.ping = async () => {
+      pingCalls++;
+      return driver.ping();
+    };
+    spiedDriver.listGroupIds = async () => {
+      listGroupCalls++;
+      return driver.listGroupIds();
+    };
+    spiedDriver.countSkills = async (...args: Parameters<InMemoryMySQL57Driver['countSkills']>) => {
+      countSkillCalls++;
+      return driver.countSkills(...args);
+    };
+
+    const app = createApp({
+      driver: spiedDriver,
+      configStore,
+      llmClient: new MockLLM(),
+      embedder: new MockEmbedder(),
+    });
+    const adminHeaders = { Authorization: 'Bearer admin-boot-token' };
+
+    // 1. GET /api/passcode/status hides database_configured from unauthenticated callers, exposes it once authenticated
+    //    and GET /api/bootstrap rejects unauthenticated requests with 401
+    const unauthBoot = await app.fetch(new Request('http://localhost/api/bootstrap'), env);
+    expect(unauthBoot.status).toBe(401);
+
+    const unauthPass = await app.fetch(new Request('http://localhost/api/passcode/status'), env);
+    expect(unauthPass.status).toBe(200);
+    const unauthJson = (await unauthPass.json()) as Record<string, unknown>;
+    expect(unauthJson.authenticated).toBe(false);
+    expect(unauthJson.database_configured).toBeUndefined();
+
+    const authPass = await app.fetch(
+      new Request('http://localhost/api/passcode/status', { headers: adminHeaders }),
+      env,
+    );
+    expect(authPass.status).toBe(200);
+    const authJson = (await authPass.json()) as Record<string, unknown>;
+    expect(authJson.authenticated).toBe(true);
+    expect(authJson.database_configured).toBe(true);
+
+    // 2. GET /api/bootstrap returns status + snapshot (honoring episode_limit) + learning_stats in 1 listGroupIds & 0 ping calls
+    const bootRes = await app.fetch(
+      new Request('http://localhost/api/bootstrap?group_id=__all__&limit=250&episode_limit=2', {
+        headers: adminHeaders,
+      }),
+      env,
+    );
+    expect(bootRes.status).toBe(200);
+    const bootJson = (await bootRes.json()) as {
+      status: { status: string; groups: string[] };
+      snapshot: { nodes: Array<{ uuid: string }>; episodes: Array<{ uuid: string }> };
+      learning_stats: { total_skills: number; active_skills: number };
+    };
+    expect(bootJson.status.status).toBe('ok');
+    expect(bootJson.status.groups).toEqual(['proj-a', 'proj-b']);
+    expect(bootJson.snapshot.nodes).toHaveLength(2);
+    expect(bootJson.snapshot.episodes).toHaveLength(2);
+    expect(bootJson.learning_stats.total_skills).toBe(3);
+    expect(bootJson.learning_stats.active_skills).toBe(2);
+    expect(listGroupCalls).toBe(1);
+    expect(pingCalls).toBe(0);
+
+    // 3. Scoped token isolation on GET /api/bootstrap (groups, snapshot AND learning_stats)
+    const addScopedRes = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          add_scoped_token: {
+            id: 'tok-proj-a',
+            label: 'Proj A Only',
+            token: 'gw_tok_proj_a_bootstrap_test_token_0001',
+            role: 'readonly',
+            allowed_groups: ['proj-a'],
+            block_destructive: true,
+          },
+        }),
+      }),
+      env,
+    );
+    expect(addScopedRes.status).toBe(200);
+    const scopedHeaders = { Authorization: 'Bearer gw_tok_proj_a_bootstrap_test_token_0001' };
+    const scopedDenied = await app.fetch(
+      new Request('http://localhost/api/bootstrap?group_id=proj-b', { headers: scopedHeaders }),
+      env,
+    );
+    expect(scopedDenied.status).toBe(403);
+    const scopedOk = await app.fetch(
+      new Request('http://localhost/api/bootstrap?group_id=__all__', { headers: scopedHeaders }),
+      env,
+    );
+    expect(scopedOk.status).toBe(200);
+    const scopedJson = (await scopedOk.json()) as {
+      status: { groups: string[] };
+      snapshot: { nodes: Array<{ group_id: string }> };
+      learning_stats: { total_skills: number; active_skills: number };
+    };
+    expect(scopedJson.status.groups).toEqual(['proj-a']);
+    expect(scopedJson.snapshot.nodes.every((n) => n.group_id === 'proj-a')).toBe(true);
+    expect(scopedJson.learning_stats.total_skills).toBe(1);
+    expect(scopedJson.learning_stats.active_skills).toBe(1);
+
+    // 3b. Passcode-enabled mode: unauthenticated /api/passcode/status hides database_configured,
+    //     POST /api/passcode/verify & authenticated /api/passcode/status return it, and unauth /api/bootstrap -> 401
+    const passEnableRes = await app.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'ConsolePass2026!', remember_days: 7 }),
+      }),
+      env,
+    );
+    expect(passEnableRes.status).toBe(200);
+    const lockedStatus = (await (
+      await app.fetch(new Request('http://localhost/api/passcode/status'), env)
+    ).json()) as Record<string, unknown>;
+    expect(lockedStatus.enabled).toBe(true);
+    expect(lockedStatus.authenticated).toBe(false);
+    expect(lockedStatus.database_configured).toBeUndefined();
+
+    const verifyRes = await app.fetch(
+      new Request('http://localhost/api/passcode/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'ConsolePass2026!' }),
+      }),
+      env,
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as {
+      authenticated: boolean;
+      session_token: string;
+      database_configured?: boolean;
+      config_store_backend?: string;
+    };
+    expect(verifyJson.authenticated).toBe(true);
+    expect(verifyJson.database_configured).toBe(true);
+    expect(verifyJson.config_store_backend).toBe('memory');
+
+    const lockedBoot = await app.fetch(
+      new Request('http://localhost/api/bootstrap', { headers: adminHeaders }),
+      env,
+    );
+    expect(lockedBoot.status).toBe(401);
+
+    const unlockedPassStatus = (await (
+      await app.fetch(
+        new Request('http://localhost/api/passcode/status', {
+          headers: { [PASSCODE_SESSION_HEADER]: verifyJson.session_token },
+        }),
+        env,
+      )
+    ).json()) as Record<string, unknown>;
+    expect(unlockedPassStatus.authenticated).toBe(true);
+    expect(unlockedPassStatus.database_configured).toBe(true);
+
+    const unlockedBoot = await app.fetch(
+      new Request('http://localhost/api/bootstrap', {
+        headers: { [PASSCODE_SESSION_HEADER]: verifyJson.session_token },
+      }),
+      env,
+    );
+    expect(unlockedBoot.status).toBe(200);
+
+    // Disable passcode again so subsequent Bearer-token checks stay independent
+    const passDisableRes = await app.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: {
+          ...adminHeaders,
+          [PASSCODE_SESSION_HEADER]: verifyJson.session_token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ clear_passcode: true }),
+      }),
+      env,
+    );
+    expect(passDisableRes.status).toBe(200);
+
+    // 4. GET /api/learning/overview?include_history=false omits history and skips duplicate countSkills(); default keeps history
+    //    and skills_total reflects stats.total_skills (including deprecated skills)
+    const slimOverviewRes = await app.fetch(
+      new Request('http://localhost/api/learning/overview?group_id=__all__&include_history=false', {
+        headers: adminHeaders,
+      }),
+      env,
+    );
+    expect(slimOverviewRes.status).toBe(200);
+    const slimOverview = (await slimOverviewRes.json()) as {
+      skills_total: number;
+      stats: { total_skills: number; active_skills: number };
+      skills: Array<{ slug: string; content?: string; history?: unknown }>;
+    };
+    expect(slimOverview.skills_total).toBe(3);
+    expect(slimOverview.stats.total_skills).toBe(3);
+    expect(slimOverview.stats.active_skills).toBe(2);
+    const deploySlim = slimOverview.skills.find((s) => s.slug === 'deploy-fast')!;
+    expect(deploySlim.content).toBe('Step 1\nStep 2');
+    expect(deploySlim.history).toBeUndefined();
+    expect(countSkillCalls).toBe(0);
+
+    const fullOverviewRes = await app.fetch(
+      new Request('http://localhost/api/learning/overview?group_id=__all__', {
+        headers: adminHeaders,
+      }),
+      env,
+    );
+    const fullOverview = (await fullOverviewRes.json()) as {
+      skills: Array<{ slug: string; history?: Array<{ version: number }> }>;
+    };
+    expect(fullOverview.skills.find((s) => s.slug === 'deploy-fast')!.history).toHaveLength(1);
+
+    // 5. GET /api/bootstrap & /api/passcode/status gracefully report unconfigured DB & keep scoped snapshot.group_ids bounded
+    const unconfStore = new InMemoryRuntimeConfigStore();
+    const unconfApp = createApp({ configStore: unconfStore });
+    await unconfApp.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          add_scoped_token: {
+            id: 'tok-unconf-a',
+            label: 'Unconf Proj A',
+            token: 'gw_tok_unconf_proj_a_bootstrap_00001',
+            role: 'readonly',
+            allowed_groups: ['proj-a'],
+            block_destructive: true,
+          },
+        }),
+      }),
+      env,
+    );
+    const unconfPass = await unconfApp.fetch(
+      new Request('http://localhost/api/passcode/status', { headers: adminHeaders }),
+      env,
+    );
+    expect(((await unconfPass.json()) as Record<string, unknown>).database_configured).toBe(false);
+    const unconfRes = await unconfApp.fetch(
+      new Request('http://localhost/api/bootstrap', {
+        headers: { Authorization: 'Bearer gw_tok_unconf_proj_a_bootstrap_00001' },
+      }),
+      env,
+    );
+    expect(unconfRes.status).toBe(200);
+    const unconfJson = (await unconfRes.json()) as {
+      status: { status: string; database: { configured: boolean; connected: boolean } };
+      snapshot: { group_ids: string[]; nodes: unknown[] };
+      learning_stats: { total_skills: number };
+    };
+    expect(unconfJson.status.status).toBe('error');
+    expect(unconfJson.status.database.configured).toBe(false);
+    expect(unconfJson.status.database.connected).toBe(false);
+    expect(unconfJson.snapshot.group_ids).toEqual(['proj-a']);
+    expect(unconfJson.snapshot.nodes).toEqual([]);
+    expect(unconfJson.learning_stats.total_skills).toBe(0);
+
+    // 6. MCP get_status, GET /api/status, and GET /api/bootstrap handle healthy, ER_NO_SUCH_TABLE, probe failure, and mid-request disconnect
+    pingCalls = 0;
+    const mcpOk = await callMcpJsonRpc(
+      app,
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 9101,
+        method: 'tools/call',
+        params: { name: 'get_status', arguments: {} },
+      },
+      'admin-boot-token',
+    );
+    const mcpOkText = (mcpOk.json.result as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(mcpOkText).toContain('"status": "ok"');
+    expect(pingCalls).toBe(0);
+
+    let freshPingCalls = 0;
+    let freshSnapCalls = 0;
+    let freshStatsCalls = 0;
+    const freshDbDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    freshDbDriver.listGroupIds = async () => {
+      const err = new Error("Table 'db.entity_nodes' doesn't exist") as Error & { code?: string; errno?: number };
+      err.code = 'ER_NO_SUCH_TABLE';
+      err.errno = 1146;
+      throw err;
+    };
+    freshDbDriver.getGraphSnapshot = async () => {
+      freshSnapCalls++;
+      return driver.getGraphSnapshot(null);
+    };
+    freshDbDriver.getLearningStats = async () => {
+      freshStatsCalls++;
+      const err = new Error("Table 'db.agent_skills' doesn't exist") as Error & { code?: string; errno?: number };
+      err.code = 'ER_NO_SUCH_TABLE';
+      err.errno = 1146;
+      throw err;
+    };
+    freshDbDriver.ping = async () => {
+      freshPingCalls++;
+      return true;
+    };
+    const freshApp = createApp({ driver: freshDbDriver, configStore });
+    const mcpFresh = await callMcpJsonRpc(
+      freshApp,
+      env,
+      {
+        jsonrpc: '2.0',
+        id: 9102,
+        method: 'tools/call',
+        params: { name: 'get_status', arguments: {} },
+      },
+      'admin-boot-token',
+    );
+    const mcpFreshText = (mcpFresh.json.result as { content: Array<{ text: string }> }).content[0]!.text;
+    expect(mcpFreshText).toContain('"status": "ok"');
+    expect(freshPingCalls).toBe(1);
+    expect(freshStatsCalls).toBe(1);
+
+    // REST /api/bootstrap & /api/status on uninitialized fresh DB fall back to ping() and skip graph/stats reads
+    freshPingCalls = 0;
+    freshSnapCalls = 0;
+    freshStatsCalls = 0;
+    const freshBootRes = await freshApp.fetch(
+      new Request('http://localhost/api/bootstrap', { headers: adminHeaders }),
+      env,
+    );
+    const freshBootJson = (await freshBootRes.json()) as { status: { status: string; database: { connected: boolean } } };
+    expect(freshBootJson.status.status).toBe('ok');
+    expect(freshBootJson.status.database.connected).toBe(true);
+    expect(freshPingCalls).toBe(1);
+    expect(freshSnapCalls).toBe(0);
+    expect(freshStatsCalls).toBe(0);
+
+    const freshStatusRes = await freshApp.fetch(
+      new Request('http://localhost/api/status', { headers: adminHeaders }),
+      env,
+    );
+    expect(((await freshStatusRes.json()) as { status: string }).status).toBe('ok');
+    expect(freshPingCalls).toBe(2);
+
+    // Connection error during probe -> redacted error without calling ping()
+    let probeErrPings = 0;
+    const errProbeDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    errProbeDriver.listGroupIds = async () => {
+      throw new Error('ETIMEDOUT mysql://root:probe_secret_999@db.example:3306/prod');
+    };
+    errProbeDriver.ping = async () => {
+      probeErrPings++;
+      return true;
+    };
+    const errProbeApp = createApp({ driver: errProbeDriver, configStore });
+    const errProbeBoot = (await (
+      await errProbeApp.fetch(new Request('http://localhost/api/bootstrap', { headers: adminHeaders }), env)
+    ).json()) as { status: { status: string; database: { connected: boolean; error: string } } };
+    expect(errProbeBoot.status.status).toBe('error');
+    expect(errProbeBoot.status.database.connected).toBe(false);
+    expect(errProbeBoot.status.database.error).not.toContain('probe_secret_999');
+    expect(errProbeBoot.status.database.error).toContain('****');
+    expect(probeErrPings).toBe(0);
+
+    // Mid-bootstrap disconnect after listGroupIds() succeeds -> MUST NOT swallow error or report status:'ok'
+    const midDropDriver = Object.create(driver) as InMemoryMySQL57Driver;
+    midDropDriver.listGroupIds = async () => ['proj-a'];
+    midDropDriver.getGraphSnapshot = async () => {
+      throw new Error('PROTOCOL_CONNECTION_LOST mysql://root:drop_secret_888@db.example:3306/prod');
+    };
+    const midDropApp = createApp({ driver: midDropDriver, configStore });
+    const midDropBoot = (await (
+      await midDropApp.fetch(new Request('http://localhost/api/bootstrap', { headers: adminHeaders }), env)
+    ).json()) as { status: { status: string; database: { connected: boolean; error: string } } };
+    expect(midDropBoot.status.status).toBe('error');
+    expect(midDropBoot.status.database.connected).toBe(false);
+    expect(midDropBoot.status.database.error).not.toContain('drop_secret_888');
+    expect(midDropBoot.status.database.error).toContain('****');
+
+    // 7. readRuntimeConfig SELECT-first on D1 skips cold-start DDL, forbids db.exec(), AND self-heals if table is later dropped in same isolate
+    let tableExists = true;
+    const d1Sqls: string[] = [];
+    const selfHealD1: D1DatabaseLike = {
+      exec: async () => {
+        throw new Error('D1 exec() must not be called for DDL');
+      },
+      prepare(sql: string): D1PreparedStatementLike {
+        d1Sqls.push(sql);
+        const stmt: D1PreparedStatementLike = {
+          bind: () => stmt,
+          first: async <T = Record<string, unknown>>() => {
+            if (!tableExists) {
+              throw new Error('D1_ERROR', { cause: new Error('SQLITE_ERROR: no such table: runtime_config') });
+            }
+            return ({ value_json: JSON.stringify({ default_group_id: 'fast-d1' }) }) as T;
+          },
+          run: async () => {
+            if (sql.includes('CREATE TABLE IF NOT EXISTS runtime_config')) {
+              tableExists = true;
+            }
+            return { success: true };
+          },
+        };
+        return stmt;
+      },
+    };
+    const fastCfg = await readRuntimeConfig({ CONFIG_DB: selfHealD1 });
+    expect(fastCfg.stored.default_group_id).toBe('fast-d1');
+    expect(d1Sqls).toHaveLength(1);
+    expect(d1Sqls[0]).toContain('SELECT value_json FROM runtime_config');
+    expect(d1Sqls.some((s) => s.includes('CREATE TABLE'))).toBe(false);
+
+    // Simulate table dropped after same isolate cached d1Initialized -> must evict cache, recreate table via prepare().run(), and succeed
+    tableExists = false;
+    const healedCfg = await readRuntimeConfig({ CONFIG_DB: selfHealD1 });
+    expect(healedCfg.stored.default_group_id).toBe('fast-d1');
+    expect(tableExists).toBe(true);
+    expect(d1Sqls.some((s) => s.includes('CREATE TABLE IF NOT EXISTS runtime_config'))).toBe(true);
   });
 });

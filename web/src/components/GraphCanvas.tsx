@@ -74,6 +74,7 @@ interface GraphCanvasProps {
   highlightedNodeIds: Set<string>;
   highlightedEdgeIds: Set<string>;
   loading: boolean;
+  dbConfiguredHint?: boolean;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onSelectGroup: (group: string) => void;
@@ -632,6 +633,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   highlightedNodeIds,
   highlightedEdgeIds,
   loading,
+  dbConfiguredHint = false,
   drawerOpen,
   onToggleDrawer,
   onSelectGroup,
@@ -849,7 +851,10 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     });
   };
 
-  const isOnline = status?.status === 'ok';
+  const dbState: 'connecting' | 'online' | 'offline' =
+    status === null ? 'connecting' : status.status === 'ok' ? 'online' : 'offline';
+  const isConfigured = Boolean(status?.database.configured ?? dbConfiguredHint);
+  const isStageLoading = dbState === 'connecting' || (loading && !snapshot);
   const counts = snapshot?.counts;
   const denseGraph = visibleEdges.length > 26;
   const isStarRender = layoutMode !== 'partition';
@@ -962,7 +967,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               padding: 24,
             }}
           >
-            <div className="moe-subcard" style={{ maxWidth: 440, textAlign: 'center', alignItems: 'center', padding: 28 }}>
+            <div
+              className="moe-subcard"
+              style={{ maxWidth: 440, textAlign: 'center', alignItems: 'center', padding: 28 }}
+              role={isStageLoading ? 'status' : undefined}
+              aria-live={isStageLoading ? 'polite' : undefined}
+            >
               <div className="passcode-avatar-ring" style={{ width: 88, height: 88 }}>
                 <img
                   src="/assets/schale-avatar.jpg?v=7"
@@ -971,16 +981,29 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 />
               </div>
               <strong style={{ color: 'var(--text-strong)', fontSize: 16 }}>
-                {isOnline ? '当前分区暂无实体星核' : '尚未连接 MySQL 5.7 记忆库'}
+                {isStageLoading
+                  ? '正在连接并加载知识星图...'
+                  : dbState === 'online'
+                    ? '当前分区暂无实体星核'
+                    : isConfigured
+                      ? 'MySQL 5.7 连接异常'
+                      : '尚未连接 MySQL 5.7 记忆库'}
               </strong>
               <div className="muted" style={{ fontSize: 13 }}>
-                {isOnline
-                  ? `分区「${selectedGroup === '__all__' ? '全部' : selectedGroup}」暂无实体节点，前往「记忆录入」写入第一条记忆即可点亮星图。`
-                  : status?.database.error || '前往「系统设置」完成 MySQL 5.7 连接并一键初始化 16 张表即可开始。'}
+                {isStageLoading
+                  ? isConfigured
+                    ? '已检测到 MySQL 5.7 配置，正在同步分区节点与双时态关系...'
+                    : '正在同步云端记忆库与星图节点...'
+                  : dbState === 'online'
+                    ? `分区「${selectedGroup === '__all__' ? '全部' : selectedGroup}」暂无实体节点，前往「记忆录入」写入第一条记忆即可点亮星图。`
+                    : status?.database.error ||
+                      (isConfigured
+                        ? '已配置 MySQL 5.7 数据库，但当前连接失败或超时，请前往「系统设置」排查连通性与凭据。'
+                        : '前往「系统设置」完成 MySQL 5.7 连接并一键初始化 16 张表即可开始。')}
               </div>
-              {!isOnline && (
+              {!isStageLoading && dbState === 'offline' && (
                 <button type="button" className="btn-primary" onClick={onOpenConfig}>
-                  <Database size={14} /> 前往系统设置
+                  <Database size={14} /> {isConfigured ? '检查数据库设置' : '前往系统设置'}
                 </button>
               )}
             </div>

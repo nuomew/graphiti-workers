@@ -8,11 +8,13 @@ import {
   Database,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   EyeOff,
   FileCode2,
   GitBranch,
   GitMerge,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   Lock,
@@ -35,6 +37,7 @@ import {
   api,
   clearStoredPasscodeSession,
   type CreatedScopedTokenDTO,
+  type GeneratedImageDTO,
   type GraphSnapshotDTO,
   type JobDTO,
   type OntologyConfigDTO,
@@ -91,6 +94,41 @@ const WORKERS_AI_EMBEDDING_PRESETS: Array<{ model: string; dim: number; label: s
   { model: '@cf/baai/bge-base-en-v1.5', dim: 768, label: '@cf/baai/bge-base-en-v1.5（768 维 · 轻量英文）' },
   { model: '@cf/baai/bge-small-en-v1.5', dim: 384, label: '@cf/baai/bge-small-en-v1.5（384 维 · 极速省空间）' },
 ];
+
+const SOPHNET_IMAGE_MODEL_PRESETS: Array<{
+  model: string;
+  label: string;
+  supportsT2I: boolean;
+  supportsI2I: boolean;
+}> = [
+  { model: 'Qwen-Image-Plus', label: 'Qwen-Image-Plus（聚合异步 · 推荐文生图 T2I）', supportsT2I: true, supportsI2I: false },
+  { model: 'Qwen-Image', label: 'Qwen-Image（聚合异步 · 通义千问开源文生图 T2I）', supportsT2I: true, supportsI2I: false },
+  { model: 'Z-Image-Turbo', label: 'Z-Image-Turbo（聚合异步 · 极速文生图 T2I）', supportsT2I: true, supportsI2I: false },
+  { model: 'Wan2.6-T2I', label: 'Wan2.6-T2I（聚合异步 · 万相 2.6 文生图 T2I）', supportsT2I: true, supportsI2I: false },
+  { model: 'Qwen-Image-Edit-2509', label: 'Qwen-Image-Edit-2509（聚合异步 · 参考图编辑 I2I）', supportsT2I: false, supportsI2I: true },
+  { model: 'doubao-seedream-5-0-260128', label: 'doubao-seedream-5-0-260128（透传同步 · 豆包 5.0 文生图/图生图）', supportsT2I: true, supportsI2I: true },
+  { model: 'qwen-image-2.0-pro', label: 'qwen-image-2.0-pro（透传同步 · 千问 2.0 Pro 文生图/图生图）', supportsT2I: true, supportsI2I: true },
+  { model: 'wan2.7-image-pro', label: 'wan2.7-image-pro（透传同步 · 万相 2.7 Pro 文生图/图生图）', supportsT2I: true, supportsI2I: true },
+];
+
+const T2I_ONLY_MODEL_NAMES = new Set(['qwen-image', 'qwen-image-plus', 'z-image-turbo', 'wan2.6-t2i']);
+const I2I_ONLY_MODEL_NAMES = new Set(['qwen-image-edit-2509']);
+
+const SOPHNET_IMAGE_SIZE_PRESETS = [
+  '1024*1024',
+  '1328*1328',
+  '1664*928',
+  '928*1664',
+  '1280*1280',
+  '2K',
+] as const;
+
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 type NotifyFn = (kind: 'ok' | 'error', text: string, payload?: unknown) => void;
 
@@ -1335,7 +1373,7 @@ export const IngestView: React.FC<IngestViewProps> = ({
                     style={{ minHeight: 160 }}
                     value={epBody}
                     onChange={(e) => setEpBody(e.target.value)}
-                    placeholder="写下想让小樱牢记在云端图谱中的事实、决策或排障要点..."
+                    placeholder="写下想让 Astra 牢记在云端图谱中的事实、决策或排障要点..."
                     required
                   />
                   {!epAutoChunk && epBody.trim().length > 420 && (
@@ -1725,7 +1763,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onLockConsole,
   onNotify,
 }) => {
-  const [section, setSection] = useState<'db' | 'llm' | 'passcode' | 'mcp' | 'backup' | 'ontology'>('db');
+  const [section, setSection] = useState<'db' | 'llm' | 'image' | 'passcode' | 'mcp' | 'backup' | 'ontology'>('db');
   const [busy, setBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<
     | null
@@ -1737,6 +1775,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     | 'save-llm'
     | 'clear-key'
     | 'reindex'
+    | 'test-image'
+    | 'save-image'
+    | 'clear-image-key'
+    | 'gen-image'
+    | 'delete-image'
     | 'save-passcode'
     | 'clear-passcode'
     | 'clear-group'
@@ -1768,6 +1811,87 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [embeddingApiKey, setEmbeddingApiKey] = useState('');
   const [embeddingModel, setEmbeddingModel] = useState('text-embedding-3-small');
   const [embeddingDim, setEmbeddingDim] = useState('1536');
+
+  // SophNet image generation & R2 storage state
+  const [imageApiBaseUrl, setImageApiBaseUrl] = useState(
+    'https://www.sophnet.com/api/open-apis/projects/easyllms',
+  );
+  const [imageApiKey, setImageApiKey] = useState('');
+  const [imageModel, setImageModel] = useState('Qwen-Image-Plus');
+  const [imageR2PublicBaseUrl, setImageR2PublicBaseUrl] = useState('');
+  const [imageCfgFeedback, setImageCfgFeedback] = useState<{
+    kind: 'loading' | 'ok' | 'error';
+    lines: string[];
+  } | null>(null);
+  const [imageGenMode, setImageGenMode] = useState<'text_to_image' | 'image_to_image'>('text_to_image');
+  const [imagePrompt, setImagePrompt] = useState('');
+  const [imageNegativePrompt, setImageNegativePrompt] = useState('');
+  const [imagePromptInvalid, setImagePromptInvalid] = useState(false);
+  const [imageSize, setImageSize] = useState('1024*1024');
+  const [imageCount, setImageCount] = useState<number>(1);
+  const [imageRefUrls, setImageRefUrls] = useState<string[]>([]);
+  const [imageRefUrlDraft, setImageRefUrlDraft] = useState('');
+  const [uploadingRefImage, setUploadingRefImage] = useState(false);
+  const [imageGenFeedback, setImageGenFeedback] = useState<{
+    kind: 'loading' | 'ok' | 'error';
+    lines: string[];
+  } | null>(null);
+  const [pendingImageTask, setPendingImageTask] = useState<{
+    taskId: string;
+    groupId: string;
+    model: string;
+    prompt: string;
+    size: string;
+    generationMode: 'text_to_image' | 'image_to_image';
+    archivedCount: number;
+    totalCount: number;
+    pollAttempts: number;
+  } | null>(null);
+  const [autoPollingTask, setAutoPollingTask] = useState(false);
+  const [pollingImageStep, setPollingImageStep] = useState(false);
+  const [galleryScope, setGalleryScope] = useState<'all' | 'active'>('all');
+  const [r2Images, setR2Images] = useState<GeneratedImageDTO[]>([]);
+  const [r2NextCursor, setR2NextCursor] = useState<string | null>(null);
+  const [r2GalleryLoading, setR2GalleryLoading] = useState(false);
+  const [r2LoadingMore, setR2LoadingMore] = useState(false);
+  const [r2GalleryError, setR2GalleryError] = useState<string | null>(null);
+  const [confirmDeleteImageKey, setConfirmDeleteImageKey] = useState<string | null>(null);
+  const [confirmClearImageKey, setConfirmClearImageKey] = useState(false);
+  const galleryReqIdRef = useRef(0);
+  const pollRunIdRef = useRef(0);
+  const pollTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const imagePromptRef = useRef<HTMLTextAreaElement | null>(null);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const t2iModeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const i2iModeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const latestImageViewRef = useRef({ section, activeGroup, galleryScope });
+  latestImageViewRef.current = { section, activeGroup, galleryScope };
+
+  const stopAutoPoll = () => {
+    pollRunIdRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (mountedRef.current) {
+      setAutoPollingTask(false);
+      setPollingImageStep(false);
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      galleryReqIdRef.current += 1;
+      pollRunIdRef.current += 1;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [passcodeInput, setPasscodeInput] = useState('');
   const [passcodeConfirm, setPasscodeConfirm] = useState('');
@@ -1806,6 +1930,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [serverAuthTokenInput, setServerAuthTokenInput] = useState('');
   const [authToken, setAuthToken] = useState(loadStoredToken());
   const [ontologyText, setOntologyText] = useState('');
+  const [ontologyLoading, setOntologyLoading] = useState(false);
 
   // Scoped API tokens & destructive MCP soft-lock state
   const [scopedLabel, setScopedLabel] = useState('');
@@ -1839,6 +1964,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setCreatedScopedToken(null);
     setConfirmRevokeTokenId(null);
     setConfirmImportBackup(false);
+    setConfirmClearImageKey(false);
+    setConfirmDeleteImageKey(null);
+    if (section !== 'image') {
+      setImageApiKey('');
+    }
   }, [activeGroup, section]);
 
   const applyRuntimeConfig = (cfg: RuntimeConfigDTO) => {
@@ -1855,16 +1985,104 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setEmbeddingBaseUrl(cfg.embedding_base_url || '');
     setEmbeddingModel(cfg.embedding_model || 'text-embedding-3-small');
     setEmbeddingDim(String(cfg.embedding_dim || 1536));
+    setImageApiBaseUrl(
+      cfg.image_api_base_url || 'https://www.sophnet.com/api/open-apis/projects/easyllms',
+    );
+    setImageModel(cfg.image_model || 'Qwen-Image-Plus');
+    setImageR2PublicBaseUrl(cfg.image_r2_public_base_url || '');
     if (typeof cfg.console_passcode_remember_days === 'number') {
       setRememberDays(cfg.console_passcode_remember_days);
     }
   };
 
+  const refreshR2Images = async (
+    scope: 'all' | 'active' = galleryScope,
+    appendCursor?: string | null,
+  ) => {
+    const reqId = ++galleryReqIdRef.current;
+    const isAppend = Boolean(appendCursor);
+    if (isAppend) {
+      setR2LoadingMore(true);
+    } else {
+      setR2GalleryLoading(true);
+      setR2GalleryError(null);
+    }
+    try {
+      const res = await api.listImages(
+        scope === 'active' ? activeGroup : '__all__',
+        24,
+        appendCursor || undefined,
+      );
+      if (!mountedRef.current || galleryReqIdRef.current !== reqId) return;
+      if (!res.r2_bound) {
+        setR2Images([]);
+        setR2NextCursor(null);
+        setR2GalleryError(res.message || '尚未挂载 R2 桶绑定 (IMAGE_BUCKET)');
+        return;
+      }
+      setR2GalleryError(null);
+      setR2Images((prev) => {
+        if (!isAppend) return res.images;
+        const seen = new Set(prev.map((item) => item.r2_key));
+        return [...prev, ...res.images.filter((item) => !seen.has(item.r2_key))];
+      });
+      setR2NextCursor(res.truncated ? res.cursor : null);
+    } catch (err) {
+      if (!mountedRef.current || galleryReqIdRef.current !== reqId) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isAppend) {
+        setR2Images([]);
+        setR2NextCursor(null);
+      }
+      setR2GalleryError(msg);
+    } finally {
+      if (mountedRef.current && galleryReqIdRef.current === reqId) {
+        setR2GalleryLoading(false);
+        setR2LoadingMore(false);
+      }
+    }
+  };
+
+  const refreshR2ImagesRef = useRef(refreshR2Images);
+  refreshR2ImagesRef.current = refreshR2Images;
+
+  useEffect(() => {
+    if (section !== 'image') {
+      galleryReqIdRef.current += 1;
+      return;
+    }
+    setConfirmDeleteImageKey(null);
+    void refreshR2Images(galleryScope);
+    return () => {
+      galleryReqIdRef.current += 1;
+    };
+  }, [section, galleryScope, activeGroup]);
+
   useEffect(() => {
     let cancelled = false;
-    void api.getConfig().then((cfg) => {
-      if (!cancelled) applyRuntimeConfig(cfg);
-    }).catch(() => {});
+    void api
+      .getConfig()
+      .then((cfg) => {
+        if (!cancelled) applyRuntimeConfig(cfg);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onNotify('error', `读取运行时配置失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (section !== 'ontology') {
+      setOntologyLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setOntologyLoading(true);
+    setOntologyText('');
     void api
       .getOntology(activeGroup)
       .then((cfg) => {
@@ -1887,11 +2105,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           JSON.stringify({ entity_types: [], edge_types: [], edge_type_map: [] }, null, 2),
         );
         onNotify('error', err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setOntologyLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeGroup]);
+  }, [section, activeGroup]);
 
   const handleParseMysqlUri = () => {
     const raw = mysqlUriInput.trim();
@@ -1965,6 +2186,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           };
       const res = await api.saveConfig(payload);
       applyRuntimeConfig(res.config);
+      onPasscodeChanged({
+        ...passcodeStatus,
+        database_configured: res.config.database_configured,
+        ...(res.config.config_store_backend !== undefined
+          ? { config_store_backend: res.config.config_store_backend }
+          : {}),
+      });
       setMysqlPassword('');
       setMysqlUriInput('');
       setDbFeedback({ kind: 'ok', lines: ['✔ 数据库配置已持久化到云端并生效'] });
@@ -2099,6 +2327,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         remember_days: res.remember_days,
         expires_at: res.expires_at,
         updated_at: res.config.console_passcode_updated_at ?? null,
+        database_configured: res.config.database_configured,
+        ...(res.config.config_store_backend !== undefined
+          ? { config_store_backend: res.config.config_store_backend }
+          : {}),
       });
       setPasscodeInput('');
       setPasscodeConfirm('');
@@ -2142,6 +2374,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         remember_days: res.remember_days,
         expires_at: null,
         updated_at: res.config.console_passcode_updated_at ?? null,
+        database_configured: res.config.database_configured,
+        ...(res.config.config_store_backend !== undefined
+          ? { config_store_backend: res.config.config_store_backend }
+          : {}),
       });
       setPasscodeInput('');
       setPasscodeConfirm('');
@@ -2164,8 +2400,446 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ? `${window.location.origin}/mcp`
       : 'https://your-worker.workers.dev/mcp';
 
+  const handleTestImageConfig = async () => {
+    setBusy(true);
+    setPendingAction('test-image');
+    setImageCfgFeedback({ kind: 'loading', lines: ['正在探测 R2 桶绑定与 SophNet 生图配置...'] });
+    try {
+      const res = await api.testImageConfig({
+        image_api_base_url: imageApiBaseUrl.trim() || undefined,
+        image_api_key: imageApiKey.trim() || undefined,
+        image_model: imageModel.trim() || undefined,
+        image_r2_public_base_url: imageR2PublicBaseUrl.trim(),
+      });
+      const lines = [
+        res.r2.ok
+          ? `✔ R2 存储桶 [IMAGE_BUCKET] 可访问（${res.r2.latency_ms} ms）`
+          : `✘ R2 存储桶异常：${res.r2.error ?? '未知错误'}`,
+        res.sophnet.ok
+          ? `✔ SophNet 生图配置 [${res.sophnet.model}] 就绪（出图模式：${
+              res.public_url_mode === 'r2_public_domain' ? 'R2 自定义公开域' : 'Worker 永久直链 (/media/r2/*)'
+            }）`
+          : `✘ SophNet 生图配置未就绪：${res.sophnet.error ?? '未知错误'}`,
+      ];
+      setImageCfgFeedback({ kind: res.ok ? 'ok' : 'error', lines });
+      onNotify(res.ok ? 'ok' : 'error', res.message, res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setImageCfgFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      setBusy(false);
+      setPendingAction(null);
+    }
+  };
+
+  const handleSaveImageConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setPendingAction('save-image');
+    setImageCfgFeedback({ kind: 'loading', lines: ['正在保存 SophNet 生图与 R2 配置到云端 D1...'] });
+    try {
+      const res = await api.saveConfig({
+        image_api_base_url: imageApiBaseUrl.trim(),
+        ...(imageApiKey.trim() ? { image_api_key: imageApiKey.trim() } : {}),
+        image_model: imageModel.trim(),
+        image_r2_public_base_url: imageR2PublicBaseUrl.trim(),
+      });
+      applyRuntimeConfig(res.config);
+      setImageApiKey('');
+      setImageCfgFeedback({ kind: 'ok', lines: ['✔ SophNet 生图与 R2 配置已保存并立即生效'] });
+      onNotify('ok', '生图与 R2 配置已保存', res);
+      await onMutated();
+      await refreshR2Images(galleryScope);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setImageCfgFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      setBusy(false);
+      setPendingAction(null);
+    }
+  };
+
+  const configuredStudioModel = imageModel.trim() || 'Qwen-Image-Plus';
+  const effectiveStudioModel = useMemo(() => {
+    const lowerConfigured = configuredStudioModel.toLowerCase();
+    if (imageGenMode === 'image_to_image' && T2I_ONLY_MODEL_NAMES.has(lowerConfigured)) {
+      return 'Qwen-Image-Edit-2509';
+    }
+    if (imageGenMode === 'text_to_image' && I2I_ONLY_MODEL_NAMES.has(lowerConfigured)) {
+      return 'Qwen-Image-Plus';
+    }
+    return configuredStudioModel;
+  }, [configuredStudioModel, imageGenMode]);
+  const isSeedreamStudioModel = effectiveStudioModel.toLowerCase().startsWith('doubao-seedream');
+  const isSyncStudioModel =
+    isSeedreamStudioModel ||
+    /^qwen-image-(?:2|3)\./i.test(effectiveStudioModel) ||
+    /^wan2\.7-image/i.test(effectiveStudioModel);
+
+  const handleUploadReferenceFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const slotsLeft = 3 - imageRefUrls.length;
+    if (slotsLeft <= 0) {
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 最多支持添加 3 张参考图'] });
+      return;
+    }
+    const allFiles = Array.from(files);
+    const truncatedCount = Math.max(0, allFiles.length - slotsLeft);
+    const picked = allFiles.slice(0, slotsLeft);
+    const oversized = picked.find((f) => f.size > 10 * 1024 * 1024);
+    if (oversized) {
+      const msg = `参考图 "${oversized.name}" 超过 10 MiB 限制，请压缩后再试`;
+      setImageGenFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+      onNotify('error', msg);
+      if (refFileInputRef.current) refFileInputRef.current.value = '';
+      return;
+    }
+
+    setUploadingRefImage(true);
+    setImageGenFeedback({
+      kind: 'loading',
+      lines: [
+        `正在逐张上传 ${picked.length} 张参考图至 R2（单请求直传，保护 10ms CPU）...`,
+        ...(truncatedCount > 0 ? [`已超出 3 张上限，自动忽略多余的 ${truncatedCount} 张文件。`] : []),
+      ],
+    });
+    let uploadedCount = 0;
+    try {
+      for (let i = 0; i < picked.length; i++) {
+        const file = picked[i]!;
+        const res = await api.uploadReferenceImage(file, activeGroup);
+        if (!mountedRef.current) return;
+        uploadedCount += 1;
+        // Commit each uploaded URL immediately so partial failure never orphans earlier R2 uploads
+        setImageRefUrls((prev) =>
+          prev.length < 3 && !prev.includes(res.url) ? [...prev, res.url] : prev,
+        );
+      }
+      if (!mountedRef.current) return;
+      setImageGenFeedback({
+        kind: 'ok',
+        lines: [
+          `✔ 已分步上传 ${uploadedCount} 张参考图并取得永久 Worker 直链`,
+          ...(truncatedCount > 0 ? [`已自动忽略超出 3 张上限的 ${truncatedCount} 张文件。`] : []),
+        ],
+      });
+      onNotify('ok', `已上传 ${uploadedCount} 张参考图至 R2`);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const prefix =
+        uploadedCount > 0
+          ? `已保留前 ${uploadedCount} 张成功上传的参考图，第 ${uploadedCount + 1} 张失败：`
+          : '参考图上传失败：';
+      setImageGenFeedback({ kind: 'error', lines: [`✘ ${prefix}${msg}`] });
+      onNotify('error', `${prefix}${msg}`);
+    } finally {
+      if (mountedRef.current) {
+        setUploadingRefImage(false);
+      }
+      if (refFileInputRef.current) {
+        refFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleAddReferenceUrl = () => {
+    const trimmed = imageRefUrlDraft.trim();
+    if (!trimmed) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 参考图链接格式无效，请输入完整 https:// 直链'] });
+      return;
+    }
+    if (parsed.username || parsed.password) {
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 参考图链接不允许包含用户名或密码凭据'] });
+      return;
+    }
+    const isLocalHttpDev =
+      parsed.protocol === 'http:' &&
+      typeof window !== 'undefined' &&
+      parsed.origin === window.location.origin &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isLocalHttpDev) {
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 参考图链接必须使用 https:// 协议（后端出于 SSRF 防护拒绝非 HTTPS 外部地址）'] });
+      return;
+    }
+    if (imageRefUrls.length >= 3) {
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 最多支持 3 张参考图'] });
+      return;
+    }
+    if (imageRefUrls.includes(trimmed)) {
+      setImageRefUrlDraft('');
+      return;
+    }
+    setImageRefUrls((prev) => [...prev, trimmed]);
+    setImageRefUrlDraft('');
+    setImageGenFeedback(null);
+  };
+
+  const handleUseGalleryImageAsRef = (url: string) => {
+    setImageGenMode('image_to_image');
+    if (imageRefUrls.includes(url)) {
+      onNotify('ok', '该图片已在参考图列表中');
+      return;
+    }
+    if (imageRefUrls.length >= 3) {
+      onNotify('error', '参考图已满 3 张，请先移除一张再添加');
+      return;
+    }
+    setImageRefUrls((prev) => [...prev, url]);
+    onNotify('ok', '已加入参考图并切换至「参考图 + 提示词」模式');
+    imagePromptRef.current?.focus();
+  };
+
+  const executeTaskPollStep = async (
+    taskSnapshot: {
+      taskId: string;
+      groupId: string;
+      model: string;
+      prompt: string;
+      size: string;
+      generationMode: 'text_to_image' | 'image_to_image';
+      archivedCount: number;
+      totalCount: number;
+      pollAttempts: number;
+    },
+    runId: number,
+    autoContinue: boolean,
+  ) => {
+    if (!mountedRef.current || runId !== pollRunIdRef.current) return;
+    setPollingImageStep(true);
+    const nextAttempt = taskSnapshot.pollAttempts + 1;
+    try {
+      const res = await api.checkImageTask({
+        task_id: taskSnapshot.taskId,
+        group_id: taskSnapshot.groupId,
+        model: taskSnapshot.model,
+        prompt: taskSnapshot.prompt,
+        size: taskSnapshot.size,
+        generation_mode: taskSnapshot.generationMode,
+      });
+      if (!mountedRef.current || runId !== pollRunIdRef.current) return;
+
+      if (res.status === 'succeeded') {
+        stopAutoPoll();
+        setPendingImageTask(null);
+        setImageGenFeedback({
+          kind: 'ok',
+          lines: [
+            `✔ 任务完成！已分步归档 ${res.images.length} 张图片到 Cloudflare R2（分区 ${taskSnapshot.groupId}，模型 ${res.model}）`,
+            res.primary_url ? `永久直链：${res.primary_url}` : '',
+            ...(res.notes ?? []),
+          ].filter(Boolean),
+        });
+        onNotify('ok', '图片已全部归档至 Cloudflare R2', res);
+        const latestView = latestImageViewRef.current;
+        if (
+          latestView.section === 'image' &&
+          (latestView.galleryScope === 'all' || latestView.activeGroup === taskSnapshot.groupId)
+        ) {
+          await refreshR2ImagesRef.current(latestView.galleryScope);
+        }
+        return;
+      }
+
+      const updatedTask = {
+        ...taskSnapshot,
+        archivedCount: res.archived_count ?? taskSnapshot.archivedCount,
+        totalCount: res.total_count || taskSnapshot.totalCount,
+        pollAttempts: nextAttempt,
+      };
+      setPendingImageTask(updatedTask);
+
+      const progressLabel =
+        res.task_status === 'ARCHIVING'
+          ? `正在分步逐张归档 R2（已归档 ${updatedTask.archivedCount}/${updatedTask.totalCount} 张，每请求仅落盘 1 张以保 10ms 免费版预算）`
+          : `任务 ${updatedTask.taskId} 当前状态：${res.task_status}（已分步查询第 ${nextAttempt} 次）`;
+
+      const MAX_AUTO_POLLS = 36;
+      if (autoContinue && nextAttempt < MAX_AUTO_POLLS) {
+        const delayMs = res.task_status === 'ARCHIVING' ? 600 : 3500;
+        setAutoPollingTask(true);
+        setImageGenFeedback({
+          kind: 'loading',
+          lines: [
+            `⏳ ${progressLabel}`,
+            res.task_status === 'ARCHIVING'
+              ? '正在自动发起下一次独立请求归档下一张图片...'
+              : '3.5 秒后自动发起下一次独立轻量查询（可随时点击「暂停轮询」或「放弃任务」）...',
+          ],
+        });
+        pollTimerRef.current = window.setTimeout(() => {
+          pollTimerRef.current = null;
+          void executeTaskPollStep(updatedTask, runId, true);
+        }, delayMs);
+      } else {
+        setAutoPollingTask(false);
+        setImageGenFeedback({
+          kind: 'loading',
+          lines: [
+            `⏳ ${progressLabel}`,
+            '自动轮询已暂停，可点击下方「立即查一次」按钮继续分步拉取，或点击「放弃任务」。',
+          ],
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || runId !== pollRunIdRef.current) return;
+      stopAutoPoll();
+      const msg = err instanceof Error ? err.message : String(err);
+      // Automatically clear terminal failed/canceled/unknown tasks so dead tasks cannot get stuck
+      if (/\b(?:FAILED|CANCELED|CANCELLED|UNKNOWN|Invalid)\b/i.test(msg)) {
+        setPendingImageTask(null);
+      }
+      setImageGenFeedback({ kind: 'error', lines: [`✘ 查询失败：${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      if (mountedRef.current && runId === pollRunIdRef.current) {
+        setPollingImageStep(false);
+      }
+    }
+  };
+
+  const handleRunTestImageGen = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const promptText = imagePrompt.trim();
+    if (!promptText) {
+      setImagePromptInvalid(true);
+      setImageGenFeedback({ kind: 'error', lines: ['✘ 请先输入正向生图提示词'] });
+      imagePromptRef.current?.focus();
+      return;
+    }
+    if (imageGenMode === 'image_to_image' && imageRefUrls.length === 0) {
+      setImageGenFeedback({
+        kind: 'error',
+        lines: ['✘ 「参考图 + 提示词」模式至少需要 1 张参考图（可上传本地图片、粘贴链接或从下方图库一键选用）'],
+      });
+      return;
+    }
+    setImagePromptInvalid(false);
+    stopAutoPoll();
+
+    const snapshotGroup = activeGroup;
+    const effectiveModel = effectiveStudioModel;
+    const snapshotSize = imageSize.trim() || '1024*1024';
+    const snapshotMode = imageGenMode;
+    const snapshotCount = isSyncStudioModel ? 1 : Math.min(4, Math.max(1, imageCount));
+
+    setBusy(true);
+    setPendingAction('gen-image');
+    setPendingImageTask(null);
+    setImageGenFeedback({
+      kind: 'loading',
+      lines: [
+        `正在提交 ${snapshotMode === 'image_to_image' ? '参考图+提示词 (I2I)' : '纯文字 (T2I)'} 生图任务（模型 ${effectiveModel}，10ms 免费版分步模式）...`,
+      ],
+    });
+    try {
+      // Always submit with wait=false so async models finish request #1 in <1ms CPU,
+      // then the browser drives separate lightweight poll/archive requests.
+      const res = await api.generateImage({
+        prompt: promptText,
+        mode: snapshotMode,
+        model: effectiveModel,
+        ...(imageNegativePrompt.trim() ? { negative_prompt: imageNegativePrompt.trim() } : {}),
+        ...(snapshotMode === 'image_to_image' ? { reference_images: imageRefUrls } : {}),
+        size: snapshotSize,
+        ...(snapshotCount > 1 ? { n: snapshotCount } : {}),
+        group_id: snapshotGroup,
+        watermark: false,
+        wait: false,
+      });
+      if (!mountedRef.current) return;
+
+      if (res.status === 'pending' && res.task_id) {
+        const taskSnapshot = {
+          taskId: res.task_id,
+          groupId: snapshotGroup,
+          model: res.model,
+          prompt: promptText,
+          size: snapshotSize,
+          generationMode: res.generation_mode ?? snapshotMode,
+          archivedCount: res.archived_count ?? 0,
+          totalCount: res.total_count || snapshotCount,
+          pollAttempts: 0,
+        };
+        setPendingImageTask(taskSnapshot);
+        const runId = ++pollRunIdRef.current;
+        setAutoPollingTask(true);
+        const delayMs = res.task_status === 'ARCHIVING' ? 600 : 3000;
+        setImageGenFeedback({
+          kind: 'loading',
+          lines: [
+            `⏳ 任务 ${res.task_id} 已提交（模式：${taskSnapshot.generationMode === 'image_to_image' ? '参考图+提示词' : '文字生图'} · 模型：${res.model} · 状态：${res.task_status}）`,
+            '已启用分步多请求自动拉取（每次独立请求仅查询或落盘 1 张图，确保低于 Workers 免费版 10ms CPU 限制）...',
+            ...(res.notes ?? []),
+          ],
+        });
+        onNotify('ok', `已提交异步生图任务 ${res.task_id}，正在分步拉取入库`, res);
+        pollTimerRef.current = window.setTimeout(() => {
+          pollTimerRef.current = null;
+          void executeTaskPollStep(taskSnapshot, runId, true);
+        }, delayMs);
+      } else {
+        setImageGenFeedback({
+          kind: 'ok',
+          lines: [
+            `✔ 已生成 ${res.images.length} 张图片并持久化至 Cloudflare R2（模型 ${res.model}）`,
+            res.primary_url ? `永久直链：${res.primary_url}` : '',
+            ...(res.notes ?? []),
+          ].filter(Boolean),
+        });
+        onNotify('ok', '图片已生成并存入 Cloudflare R2', res);
+        const latestView = latestImageViewRef.current;
+        if (
+          latestView.section === 'image' &&
+          (latestView.galleryScope === 'all' || latestView.activeGroup === snapshotGroup)
+        ) {
+          await refreshR2ImagesRef.current(latestView.galleryScope);
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setImageGenFeedback({ kind: 'error', lines: [`✘ 生图失败：${msg}`] });
+      onNotify('error', msg);
+    } finally {
+      if (mountedRef.current) {
+        setBusy(false);
+        setPendingAction(null);
+      }
+    }
+  };
+
+  const handlePollPendingImageTask = () => {
+    if (!pendingImageTask || pollingImageStep) return;
+    stopAutoPoll();
+    const runId = ++pollRunIdRef.current;
+    // Reset pollAttempts so manually resuming after hitting the 36-poll cap starts a fresh cycle
+    const resumedTask = { ...pendingImageTask, pollAttempts: 0 };
+    setPendingImageTask(resumedTask);
+    void executeTaskPollStep(resumedTask, runId, true);
+  };
+
+  const handlePausePendingImagePoll = () => {
+    stopAutoPoll();
+    if (pendingImageTask) {
+      setImageGenFeedback({
+        kind: 'loading',
+        lines: [
+          `⏳ 任务 ${pendingImageTask.taskId} 自动轮询已暂停（已归档 ${pendingImageTask.archivedCount}/${pendingImageTask.totalCount} 张）。`,
+          '可随时点击下方「立即查一次」继续分步拉取，或点击「放弃任务」。',
+        ],
+      });
+    }
+  };
+
   const navMenus: Array<{
-    id: 'db' | 'llm' | 'passcode' | 'mcp' | 'backup' | 'ontology';
+    id: 'db' | 'llm' | 'image' | 'passcode' | 'mcp' | 'backup' | 'ontology';
     label: string;
     sub: string;
     badge?: string;
@@ -2175,7 +2849,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       id: 'db',
       label: 'MySQL 5.7 数据库',
       sub: '记忆库与 16 张表',
-      badge: runtimeCfg?.database_configured ? '已连' : '待配',
+      badge: !runtimeCfg
+        ? passcodeStatus.database_configured
+          ? '已配'
+          : undefined
+        : runtimeCfg.database_configured
+          ? '已配'
+          : '待配',
       icon: Database,
     },
     {
@@ -2186,6 +2866,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       icon: Cpu,
     },
     {
+      id: 'image',
+      label: 'AI 生图与 R2 存储',
+      sub: 'SophNet 视觉模型',
+      badge: !runtimeCfg
+        ? undefined
+        : runtimeCfg.has_image_api_key && runtimeCfg.r2_bucket_bound
+          ? '就绪'
+          : !runtimeCfg.r2_bucket_bound
+            ? '缺R2'
+            : '待配',
+      icon: ImageIcon,
+    },
+    {
       id: 'passcode',
       label: '访问口令门禁',
       sub: '1–30 天本机免验',
@@ -2194,7 +2887,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'mcp',
-      label: 'MCP 26 工具接入',
+      label: 'MCP 29 工具接入',
       sub: '令牌、软锁与子权限',
       badge: runtimeCfg?.mcp_block_destructive ? '护锁' : undefined,
       icon: PlugZap,
@@ -2391,7 +3084,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="card-title">MySQL 5.7 数据库连接</div>
                     <div className="card-sub">连接配置持久化在 Cloudflare D1，绝不回传明文密码</div>
                   </div>
-                  <span className={`chip ${runtimeCfg?.database_configured ? 'mint' : 'rose'}`}>
+                  <span className={`chip ${!runtimeCfg ? 'sky' : runtimeCfg.database_configured ? 'mint' : 'rose'}`}>
                     {runtimeCfg ? DB_SOURCE_LABEL[runtimeCfg.database_source] : '读取中'}
                   </span>
                 </div>
@@ -2562,6 +3255,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             try {
                               const res = await api.saveConfig({ clear_mysql_config: true });
                               applyRuntimeConfig(res.config);
+                              onPasscodeChanged({
+                                ...passcodeStatus,
+                                database_configured: res.config.database_configured,
+                                ...(res.config.config_store_backend !== undefined
+                                  ? { config_store_backend: res.config.config_store_backend }
+                                  : {}),
+                              });
                               setMysqlPassword('');
                               setMysqlUriInput('');
                               setConfirmClearDb(false);
@@ -2610,8 +3310,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="card-title">大模型与向量引擎</div>
                     <div className="card-sub">支持任意 OpenAI 兼容接口 + Cloudflare Workers AI 每日免费向量</div>
                   </div>
-                  <span className={`chip ${runtimeCfg?.has_openai_api_key ? 'mint' : 'amber'}`}>
-                    {runtimeCfg?.has_openai_api_key ? '密钥就绪' : '未填 Key'}
+                  <span className={`chip ${!runtimeCfg ? 'sky' : runtimeCfg.has_openai_api_key ? 'mint' : 'amber'}`}>
+                    {!runtimeCfg ? '读取中' : runtimeCfg.has_openai_api_key ? '密钥就绪' : '未填 Key'}
                   </span>
                 </div>
 
@@ -2914,6 +3614,716 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </form>
             )}
 
+            {section === 'image' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <form
+                  className="moe-subcard"
+                  method="post"
+                  aria-labelledby={`${settingsExtraId}-img-cfg-title`}
+                  onSubmit={handleSaveImageConfig}
+                >
+                  <div className="moe-subcard-head">
+                    <div>
+                      <div id={`${settingsExtraId}-img-cfg-title`} className="card-title">
+                        SophNet 视觉生图 API 与 Cloudflare R2 存储
+                      </div>
+                      <div className="card-sub">
+                        为 MCP 启用 generate_image / check_image_task / list_generated_images，生成图片自动下载并持久存入 R2
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <span
+                        className={`chip ${
+                          !runtimeCfg ? '' : runtimeCfg.r2_bucket_bound ? 'mint' : 'rose'
+                        }`}
+                      >
+                        {!runtimeCfg ? '读取中' : runtimeCfg.r2_bucket_bound ? 'R2 已绑定' : '未绑定 R2'}
+                      </span>
+                      <span
+                        className={`chip ${
+                          !runtimeCfg ? '' : runtimeCfg.has_image_api_key ? 'mint' : 'amber'
+                        }`}
+                      >
+                        {!runtimeCfg ? '检查中' : runtimeCfg.has_image_api_key ? 'Key 就绪' : '未填 Key'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid-2">
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-base`}>
+                        SophNet 视觉 API Base URL
+                      </label>
+                      <input
+                        id={`${settingsExtraId}-img-base`}
+                        name="image_api_base_url"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="input mono"
+                        value={imageApiBaseUrl}
+                        onChange={(e) => setImageApiBaseUrl(e.target.value)}
+                        placeholder="https://www.sophnet.com/api/open-apis/projects/easyllms"
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-key`}>
+                        SophNet API Key
+                        {runtimeCfg?.image_api_key_hint ? ` (${runtimeCfg.image_api_key_hint})` : ''}
+                      </label>
+                      <div className="input-row">
+                        <input
+                          id={`${settingsExtraId}-img-key`}
+                          name="image_api_key"
+                          autoComplete="new-password"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          className="input"
+                          type="password"
+                          value={imageApiKey}
+                          onChange={(e) => setImageApiKey(e.target.value)}
+                          placeholder={runtimeCfg?.has_image_api_key ? '留空保持已保存密钥不变' : '填入 SophNet API Key'}
+                        />
+                        {runtimeCfg?.image_api_key_source === 'console' && (
+                          <div className="input-row-actions">
+                            {!confirmClearImageKey ? (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                disabled={busy}
+                                aria-label="清除控制台保存的 SophNet API Key"
+                                onClick={() => setConfirmClearImageKey(true)}
+                              >
+                                清除
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    setPendingAction('clear-image-key');
+                                    try {
+                                      const res = await api.saveConfig({ clear_image_api_key: true });
+                                      applyRuntimeConfig(res.config);
+                                      setImageApiKey('');
+                                      setConfirmClearImageKey(false);
+                                      setImageCfgFeedback({
+                                        kind: 'ok',
+                                        lines: ['✔ 已清除控制台保存的 SophNet API Key'],
+                                      });
+                                      onNotify('ok', '已清除 SophNet API Key', res);
+                                      await onMutated();
+                                    } catch (err) {
+                                      const msg = err instanceof Error ? err.message : String(err);
+                                      setImageCfgFeedback({ kind: 'error', lines: [`✘ ${msg}`] });
+                                      onNotify('error', msg);
+                                    } finally {
+                                      setBusy(false);
+                                      setPendingAction(null);
+                                    }
+                                  }}
+                                >
+                                  {pendingAction === 'clear-image-key' ? '清除中...' : '确认清除'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  disabled={busy}
+                                  onClick={() => setConfirmClearImageKey(false)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid-2">
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-preset`}>
+                        推荐生图模型快捷预设
+                      </label>
+                      <select
+                        id={`${settingsExtraId}-img-preset`}
+                        name="image_model_preset"
+                        className="select"
+                        value={
+                          SOPHNET_IMAGE_MODEL_PRESETS.some((p) => p.model === imageModel)
+                            ? imageModel
+                            : '__custom__'
+                        }
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') {
+                            setImageModel(e.target.value);
+                          }
+                        }}
+                      >
+                        {SOPHNET_IMAGE_MODEL_PRESETS.map((p) => (
+                          <option key={p.model} value={p.model}>
+                            {p.label}
+                          </option>
+                        ))}
+                        <option value="__custom__">自定义 SophNet 模型名</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-model`}>
+                        默认生图模型 ID
+                      </label>
+                      <input
+                        id={`${settingsExtraId}-img-model`}
+                        name="image_model"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="input mono"
+                        value={imageModel}
+                        onChange={(e) => setImageModel(e.target.value)}
+                        placeholder="Qwen-Image-Plus"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label className="field-label" htmlFor={`${settingsExtraId}-r2-public`}>
+                      R2 公开访问域名（可选）
+                    </label>
+                    <input
+                      id={`${settingsExtraId}-r2-public`}
+                      name="image_r2_public_base_url"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      className="input mono"
+                      aria-describedby={`${settingsExtraId}-r2-public-hint`}
+                      value={imageR2PublicBaseUrl}
+                      onChange={(e) => setImageR2PublicBaseUrl(e.target.value)}
+                      placeholder="https://img.example.com 或 https://pub-xxxx.r2.dev（留空默认直接使用当前 Worker 永久直链）"
+                    />
+                    <span id={`${settingsExtraId}-r2-public-hint`} className="muted" style={{ fontSize: 11.5 }}>
+                      默认留空即直接使用本 Worker 永久直链（/media/r2/generated/...，免签名永不过期，依靠随机 UUID 隔离访问）；如已为 R2 桶绑定自定义域名或 r2.dev，也可填入此处备用。
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={busy}
+                      onClick={() => void handleTestImageConfig()}
+                    >
+                      <CheckCircle2 size={14} aria-hidden="true" />{' '}
+                      {pendingAction === 'test-image' ? '探测中...' : '探测 R2 与配置'}
+                    </button>
+                    <button type="submit" className="btn-primary" disabled={busy}>
+                      <Save size={14} aria-hidden="true" />{' '}
+                      {pendingAction === 'save-image' ? '保存中...' : '保存生图配置'}
+                    </button>
+                  </div>
+
+                  {imageCfgFeedback && (
+                    <div className={`feedback-box ${imageCfgFeedback.kind}`} role="status" aria-live="polite">
+                      {imageCfgFeedback.lines.map((l, i) => (
+                        <div key={i}>{l}</div>
+                      ))}
+                    </div>
+                  )}
+                </form>
+
+                <div className="moe-subcard">
+                  <div className="moe-subcard-head">
+                    <div>
+                      <div id={`${settingsExtraId}-img-studio-title`} className="card-title">
+                        在线试跑生图与 Cloudflare R2 图库
+                      </div>
+                      <div className="card-sub">
+                        可直接在网页验证 SophNet 出图并自动归档至 R2（当前写入分区：{activeGroup}）
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <div
+                        role="group"
+                        aria-label="图库分区筛选"
+                        style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={galleryScope === 'all'}
+                          className={`btn-sm ${galleryScope === 'all' ? 'btn-primary' : 'btn-ghost'}`}
+                          onClick={() => setGalleryScope('all')}
+                        >
+                          全部分区
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={galleryScope === 'active'}
+                          className={`btn-sm r2-scope-btn ${galleryScope === 'active' ? 'btn-primary' : 'btn-ghost'}`}
+                          title={`仅显示分区 ${activeGroup}`}
+                          onClick={() => setGalleryScope('active')}
+                        >
+                          <span className="btn-truncate">仅 {activeGroup}</span>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        disabled={r2GalleryLoading || r2LoadingMore}
+                        onClick={() => void refreshR2Images(galleryScope)}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" />{' '}
+                        {r2GalleryLoading ? '刷新中...' : '刷新图库'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <form
+                    method="post"
+                    noValidate
+                    aria-labelledby={`${settingsExtraId}-img-studio-title`}
+                    style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+                    onSubmit={handleRunTestImageGen}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <div
+                        className="r2-mode-tabs"
+                        role="radiogroup"
+                        aria-label="生图模式选择"
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            const nextMode = imageGenMode === 'text_to_image' ? 'image_to_image' : 'text_to_image';
+                            setImageGenMode(nextMode);
+                            if (nextMode === 'image_to_image') {
+                              i2iModeBtnRef.current?.focus();
+                            } else {
+                              t2iModeBtnRef.current?.focus();
+                            }
+                          }
+                        }}
+                      >
+                        <button
+                          ref={t2iModeBtnRef}
+                          type="button"
+                          role="radio"
+                          tabIndex={imageGenMode === 'text_to_image' ? 0 : -1}
+                          aria-checked={imageGenMode === 'text_to_image'}
+                          className={`btn-sm ${imageGenMode === 'text_to_image' ? 'btn-primary' : 'btn-ghost'}`}
+                          onClick={() => setImageGenMode('text_to_image')}
+                        >
+                          <PenLine size={12} aria-hidden="true" /> 文字提示词生图 (T2I)
+                        </button>
+                        <button
+                          ref={i2iModeBtnRef}
+                          type="button"
+                          role="radio"
+                          tabIndex={imageGenMode === 'image_to_image' ? 0 : -1}
+                          aria-checked={imageGenMode === 'image_to_image'}
+                          className={`btn-sm ${imageGenMode === 'image_to_image' ? 'btn-primary' : 'btn-ghost'}`}
+                          onClick={() => setImageGenMode('image_to_image')}
+                        >
+                          <ImageIcon size={12} aria-hidden="true" /> 参考图 + 提示词 (I2I)
+                        </button>
+                      </div>
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        当前生效模型：<code className="mono">{effectiveStudioModel}</code>
+                        {effectiveStudioModel !== configuredStudioModel
+                          ? `（由 ${configuredStudioModel} 自动适配）`
+                          : ''}
+                        {isSyncStudioModel
+                          ? ' · 同步透传限单张'
+                          : ' · 免费版 10ms 分步异步'}
+                        {isSeedreamStudioModel ? ' · 推荐 2K 尺寸' : ''}
+                      </span>
+                    </div>
+
+                    {imageGenMode === 'image_to_image' && (
+                      <div className="r2-ref-panel">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="field-label" style={{ margin: 0 }}>
+                            参考图片（1–3 张 · 已选 {imageRefUrls.length}/3）
+                          </span>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <input
+                              ref={refFileInputRef}
+                              id={`${settingsExtraId}-ref-file`}
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/gif"
+                              multiple
+                              style={{ display: 'none' }}
+                              onChange={(e) => void handleUploadReferenceFiles(e.target.files)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              disabled={uploadingRefImage || imageRefUrls.length >= 3}
+                              onClick={() => refFileInputRef.current?.click()}
+                            >
+                              <Upload size={12} aria-hidden="true" />{' '}
+                              {uploadingRefImage ? '逐张上传中...' : '上传本地参考图'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="input-row">
+                          <input
+                            id={`${settingsExtraId}-ref-url`}
+                            name="reference_image_url"
+                            aria-label="粘贴参考图 HTTPS 链接"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            className="input mono"
+                            value={imageRefUrlDraft}
+                            onChange={(e) => setImageRefUrlDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleAddReferenceUrl();
+                              }
+                            }}
+                            placeholder="粘贴 https:// 参考图直链，或点上方上传本地图 / 下方图库「作参考图」"
+                          />
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={imageRefUrls.length >= 3 || !imageRefUrlDraft.trim()}
+                            onClick={handleAddReferenceUrl}
+                          >
+                            添加链接
+                          </button>
+                        </div>
+
+                        {imageRefUrls.length > 0 && (
+                          <div className="r2-ref-list">
+                            {imageRefUrls.map((refUrl, idx) => (
+                              <div key={refUrl} className="r2-ref-chip">
+                                <img src={refUrl} alt={`参考图 ${idx + 1}`} className="r2-ref-thumb" loading="lazy" />
+                                <span className="mono muted r2-ref-url" title={refUrl}>
+                                  #{idx + 1} {refUrl}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  aria-label={`移除参考图 ${idx + 1}`}
+                                  onClick={() => setImageRefUrls((prev) => prev.filter((u) => u !== refUrl))}
+                                >
+                                  <X size={12} aria-hidden="true" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <span className="muted" style={{ fontSize: 11.5 }}>
+                          本地图片将先逐张直传 R2 换取永久直链（零 Base64 JSON CPU 消耗）；若当前默认模型为纯文生图（如 Qwen-Image-Plus），提交时将自动切用 Qwen-Image-Edit-2509（也支持 doubao-seedream-5-0-260128 / qwen-image-2.0-pro / wan2.7-image-pro）。
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-prompt`}>
+                        {imageGenMode === 'image_to_image' ? '修图 / 参考生图提示词 *' : '正向生图提示词 *'}
+                      </label>
+                      <textarea
+                        ref={imagePromptRef}
+                        id={`${settingsExtraId}-img-prompt`}
+                        name="image_prompt"
+                        className={`textarea ${imagePromptInvalid ? 'input-invalid' : ''}`}
+                        style={{ minHeight: 74 }}
+                        required
+                        aria-invalid={imagePromptInvalid ? 'true' : 'false'}
+                        value={imagePrompt}
+                        onChange={(e) => {
+                          setImagePrompt(e.target.value);
+                          if (imagePromptInvalid && e.target.value.trim()) {
+                            setImagePromptInvalid(false);
+                          }
+                        }}
+                        placeholder={
+                          imageGenMode === 'image_to_image'
+                            ? '例：保持主体姿势不变，将画面风格改为清透日系水彩插画，背景改为樱花玻璃花房'
+                            : '例：一幅精致的二次元水彩插画，阳光透过玻璃花房洒在桌上的蓝白茶杯旁'
+                        }
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label className="field-label" htmlFor={`${settingsExtraId}-img-neg-prompt`}>
+                        负向提示词（可选）
+                      </label>
+                      <input
+                        id={`${settingsExtraId}-img-neg-prompt`}
+                        name="image_negative_prompt"
+                        className="input"
+                        value={imageNegativePrompt}
+                        onChange={(e) => setImageNegativePrompt(e.target.value)}
+                        placeholder="例：模糊、低质量、畸形手指、多余水印（留空省略）"
+                      />
+                    </div>
+
+                    <div className="grid-2" style={{ alignItems: 'end' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr minmax(120px, 145px)', gap: 10 }}>
+                        <div className="field">
+                          <label className="field-label" htmlFor={`${settingsExtraId}-img-size`}>
+                            生成尺寸
+                          </label>
+                          <select
+                            id={`${settingsExtraId}-img-size`}
+                            name="image_size"
+                            className="select mono"
+                            value={imageSize}
+                            onChange={(e) => setImageSize(e.target.value)}
+                          >
+                            {SOPHNET_IMAGE_SIZE_PRESETS.map((sz) => (
+                              <option key={sz} value={sz}>
+                                {sz}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label className="field-label" htmlFor={`${settingsExtraId}-img-count`}>
+                            {isSyncStudioModel ? '张数（限 1 张）' : '张数'}
+                          </label>
+                          <select
+                            id={`${settingsExtraId}-img-count`}
+                            name="image_count"
+                            className="select mono"
+                            disabled={isSyncStudioModel}
+                            value={isSyncStudioModel ? '1' : String(imageCount)}
+                            onChange={(e) => setImageCount(Number.parseInt(e.target.value, 10) || 1)}
+                          >
+                            <option value="1">1 张</option>
+                            <option value="2">2 张</option>
+                            <option value="3">3 张</option>
+                            <option value="4">4 张</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="r2-studio-actions">
+                        <button type="submit" className="btn-primary" disabled={busy || uploadingRefImage}>
+                          <Sparkles size={14} aria-hidden="true" />{' '}
+                          {pendingAction === 'gen-image'
+                            ? '提交任务中...'
+                            : imageGenMode === 'image_to_image'
+                              ? '参考图生图并存 R2'
+                              : '文字生图并存 R2'}
+                        </button>
+                        {pendingImageTask && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-candy-sky"
+                              disabled={pollingImageStep || pendingAction === 'gen-image'}
+                              onClick={handlePollPendingImageTask}
+                            >
+                              <RefreshCw size={14} aria-hidden="true" />{' '}
+                              {pollingImageStep ? '拉取中...' : '立即查一次'}
+                            </button>
+                            {autoPollingTask && (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                onClick={handlePausePendingImagePoll}
+                              >
+                                暂停轮询
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => {
+                                stopAutoPoll();
+                                setPendingImageTask(null);
+                                setImageGenFeedback(null);
+                              }}
+                            >
+                              放弃任务
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </form>
+
+                  {imageGenFeedback && (
+                    <div className={`feedback-box ${imageGenFeedback.kind}`} role="status" aria-live="polite">
+                      {imageGenFeedback.lines.map((l, i) => (
+                        <div key={i}>{l}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {r2GalleryLoading ? (
+                    <div className="muted" style={{ fontSize: 12.5, padding: '8px 0' }} role="status" aria-live="polite">
+                      正在加载 Cloudflare R2 图片列表...
+                    </div>
+                  ) : r2GalleryError ? (
+                    <div className="feedback-box error" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <span>✘ {r2GalleryError}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() => void refreshR2Images(galleryScope)}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" /> 重试加载
+                      </button>
+                    </div>
+                  ) : r2Images.length === 0 ? (
+                    <div className="empty-box" style={{ padding: '20px 14px' }}>
+                      <div className="card-title" style={{ fontSize: 14 }}>R2 图库暂无图片</div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        AI 调用 MCP 工具 generate_image 或在上方试跑生图后，图片将自动下载并永久保存在 Cloudflare R2 中。
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="r2-gallery-grid">
+                        {r2Images.map((img) => {
+                          const imgLabel = (img.prompt || img.r2_key).slice(0, 24);
+                          return (
+                            <article key={img.r2_key} className="r2-image-card">
+                              <a
+                                href={img.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="r2-image-thumb-wrap"
+                                title="在新标签页查看原图"
+                                aria-label={`在新标签页查看原图：${imgLabel}`}
+                              >
+                                <img
+                                  src={img.url}
+                                  alt={img.prompt || img.r2_key}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="r2-image-thumb"
+                                />
+                              </a>
+                              <div className="r2-image-meta">
+                                <div className="r2-image-meta-top">
+                                  <span className="chip sky r2-image-chip" title={img.model || 'SophNet'}>
+                                    {img.model || 'SophNet'}
+                                  </span>
+                                  <span
+                                    className="mono muted r2-image-group"
+                                    title={`${img.group_id} · ${formatBytesCompact(img.size_bytes)}`}
+                                  >
+                                    {img.group_id} · {formatBytesCompact(img.size_bytes)}
+                                  </span>
+                                </div>
+                                <div className="r2-image-prompt" title={img.prompt || ''}>
+                                  {img.prompt || '(无提示词元数据)'}
+                                </div>
+                                <div className="r2-image-actions">
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-sm"
+                                    aria-label={`将此图设为参考图：${imgLabel}`}
+                                    onClick={() => handleUseGalleryImageAsRef(img.url)}
+                                  >
+                                    <ImageIcon size={12} aria-hidden="true" /> 作参考图
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-sm"
+                                    aria-label={`复制图片链接：${imgLabel}`}
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        .writeText(img.url)
+                                        .then(() => onNotify('ok', '已复制 R2 图片链接'))
+                                        .catch(() => onNotify('error', '浏览器拒绝写入剪贴板'));
+                                    }}
+                                  >
+                                    <Copy size={12} aria-hidden="true" /> 复制链接
+                                  </button>
+                                  <a
+                                    href={img.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="btn-ghost btn-sm"
+                                    aria-label={`打开原图：${imgLabel}`}
+                                    style={{ textDecoration: 'none' }}
+                                  >
+                                    <ExternalLink size={12} aria-hidden="true" /> 原图
+                                  </a>
+                                  {confirmDeleteImageKey !== img.r2_key ? (
+                                    <button
+                                      type="button"
+                                      className="btn-danger btn-sm"
+                                      aria-label={`删除图片：${imgLabel}`}
+                                      disabled={busy}
+                                      onClick={() => setConfirmDeleteImageKey(img.r2_key)}
+                                    >
+                                      <Trash2 size={12} aria-hidden="true" /> 删除
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn-danger btn-sm"
+                                        aria-label={`确认删除图片：${imgLabel}`}
+                                        disabled={busy}
+                                        onClick={async () => {
+                                          setBusy(true);
+                                          setPendingAction('delete-image');
+                                          try {
+                                            await api.deleteImage(img.r2_key);
+                                            setConfirmDeleteImageKey(null);
+                                            setImageRefUrls((prev) => prev.filter((u) => u !== img.url));
+                                            onNotify('ok', '已从 Cloudflare R2 删除图片');
+                                            await refreshR2Images(galleryScope);
+                                          } catch (err) {
+                                            onNotify('error', err instanceof Error ? err.message : String(err));
+                                          } finally {
+                                            setBusy(false);
+                                            setPendingAction(null);
+                                          }
+                                        }}
+                                      >
+                                        {pendingAction === 'delete-image' ? '删除中...' : '确认删除'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn-ghost btn-sm"
+                                        disabled={busy}
+                                        onClick={() => setConfirmDeleteImageKey(null)}
+                                      >
+                                        取消
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
+                      {r2NextCursor && (
+                        <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 4 }}>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            disabled={r2LoadingMore}
+                            onClick={() => void refreshR2Images(galleryScope, r2NextCursor)}
+                          >
+                            <RefreshCw size={12} aria-hidden="true" />{' '}
+                            {r2LoadingMore ? '加载更多中...' : '加载更多 R2 图片'}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
             {section === 'passcode' && (
               <form className="moe-subcard" method="post" onSubmit={handleSavePasscode} noValidate>
                 <div className="moe-subcard-head">
@@ -3137,9 +4547,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="moe-subcard-head">
                   <div>
                     <div className="card-title">MCP Streamable HTTP 接入与鉴权</div>
-                    <div className="card-sub">13 个图谱工具 + 8 个学习闭环 + 5 个运维/复利工具 & 2 个原生模板</div>
+                    <div className="card-sub">13 个图谱工具 + 8 个学习闭环 + 5 个运维/复利 + 3 个 SophNet/R2 生图工具 & 2 个原生模板</div>
                   </div>
-                  <span className="chip mint">26 TOOLS</span>
+                  <span className="chip mint">29 TOOLS</span>
                 </div>
 
                 <div className="field">
@@ -3767,7 +5177,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       className="btn-primary btn-sm"
-                      disabled={busy}
+                      disabled={busy || ontologyLoading || !ontologyText.trim()}
                       onClick={async () => {
                         setBusy(true);
                         try {
@@ -3781,7 +5191,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         }
                       }}
                     >
-                      <Save size={13} /> 保存本体
+                      <Save size={13} /> {ontologyLoading ? '加载中...' : '保存本体'}
                     </button>
                   </div>
                   <textarea
@@ -3791,6 +5201,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="textarea mono"
                     style={{ minHeight: 300 }}
                     value={ontologyText}
+                    placeholder={ontologyLoading ? `正在加载分区「${activeGroup}」的自定义本体 Schema...` : ''}
+                    disabled={ontologyLoading}
                     onChange={(e) => setOntologyText(e.target.value)}
                     spellCheck={false}
                   />

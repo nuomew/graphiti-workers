@@ -1,8 +1,9 @@
 /**
  * Core Hono HTTP application assembling:
  * - GET  /health           (unauthenticated probe)
- * - ALL  /mcp, /mcp/*      (stateless Streamable HTTP MCP server, all 26 tools + 2 prompts)
- * - ALL  /api/*            (REST management, runtime config & graph explorer API)
+ * - GET  /media/r2/*       (permanent direct Worker R2 raster image delivery)
+ * - ALL  /mcp, /mcp/*      (stateless Streamable HTTP MCP server, all 29 tools + 2 prompts)
+ * - ALL  /api/*            (REST management, runtime config, image studio & graph explorer API)
  * - Fallback               (Workers Static Assets SPA for Web Console at `/` and `/admin`)
  */
 
@@ -10,6 +11,7 @@ import { type Handler, Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { ZodError } from 'zod';
 import { createApiRouter } from './api/routes.js';
+import { isSafeMediaImageKey } from './core/image-gen.js';
 import { hasDatabaseConfig } from './driver/index.js';
 import { handleMcpHttpRequest } from './mcp/server.js';
 import {
@@ -32,6 +34,7 @@ import {
   verifyPasscodeSessionToken,
 } from './runtime/passcode.js';
 import {
+  createDbLessRequestService,
   createRequestService,
   type RequestServiceContext,
   type ServiceOverrides,
@@ -108,7 +111,7 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
     c.set('auth', auth);
     let svc: RequestServiceContext | null = null;
     if (overrides?.driver || hasDatabaseConfig(resolved.env)) {
-      svc = createRequestService(resolved.env, overrides, auth);
+      svc = createRequestService(resolved.env, overrides, auth, resolved.stored);
     }
     c.set('service', svc);
     try {
@@ -245,17 +248,14 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
   app.use('/mcp/*', mcpAuthMiddleware);
 
   // Streamable HTTP MCP endpoints (`/mcp` and `/mcp/`)
+  // Always honor stateless `GET/DELETE -> 405 Allow: POST` and allow DB-independent tools
+  // (e.g. SophNet/R2 image tools & tools/list) even before MySQL 5.7 is configured.
   const mcpRouteHandler: Handler<AppBindings> = async (c) => {
-    const svc = c.get('service');
-    if (!svc) {
-      return c.json(
-        {
-          error:
-            '尚未配置 MySQL 5.7 数据库连接。请先访问控制台首页「配置」页签填写数据库地址并保存。',
-        },
-        503,
-      );
-    }
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    const svc =
+      c.get('service') ??
+      createDbLessRequestService(resolved.env, overrides, auth, resolved.stored);
     return handleMcpHttpRequest(c.req.raw, svc);
   };
   app.all('/mcp', mcpRouteHandler);
@@ -263,6 +263,59 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
 
   // REST API for Web Management Console (including runtime config endpoints that work before DB setup)
   app.route('/api', createApiRouter(overrides));
+
+  // Direct permanent Worker R2 media delivery (`/media/r2/generated/...` & `/media/r2/references/...`).
+  // Listing, deleting, uploading references, and generating images remain strictly protected behind
+  // `/api/*` & `/mcp`, while individual unguessable UUID keys are served directly with strict MIME/sandbox guards.
+  const SAFE_RASTER_CONTENT_TYPES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+  ]);
+  app.get('/media/r2/*', async (c) => {
+    const pathname = normalizeMatchedPath(c.req.path);
+    const rawKey = pathname.startsWith('/media/r2/') ? pathname.slice('/media/r2/'.length) : '';
+    if (!isSafeMediaImageKey(rawKey)) {
+      return c.json({ error: '非法的图片对象键', code: 'INVALID_IMAGE_KEY' }, 400);
+    }
+
+    if (!c.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+
+    const obj = await c.env.IMAGE_BUCKET.get(rawKey);
+    if (!obj) {
+      return c.json({ error: '图片不存在或已被删除', code: 'IMAGE_NOT_FOUND' }, 404);
+    }
+
+    // Fail-closed: require explicit whitelisted raster MIME on stored R2 object
+    const declaredMime = (obj.httpMetadata?.contentType ?? '').split(';')[0]!.trim().toLowerCase();
+    if (!SAFE_RASTER_CONTENT_TYPES.has(declaredMime)) {
+      await obj.body?.cancel().catch(() => {});
+      return c.json({ error: '对象媒体类型不受允许或缺失', code: 'UNSAFE_MEDIA_TYPE' }, 415);
+    }
+
+    const etag = obj.httpEtag || (obj.etag ? `"${obj.etag}"` : undefined);
+    const ifNoneMatch = c.req.header('if-none-match');
+    const headers = new Headers({
+      'Content-Type': declaredMime,
+      'Content-Length': String(obj.size),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'public, max-age=31536000, immutable',
+    });
+    if (etag) {
+      headers.set('ETag', etag);
+      if (ifNoneMatch && ifNoneMatch === etag) {
+        await obj.body?.cancel().catch(() => {});
+        return new Response(null, { status: 304, headers });
+      }
+    }
+
+    const body = obj.body ?? (await obj.arrayBuffer());
+    return new Response(body, { status: 200, headers });
+  });
 
   // Static Assets SPA fallback (`/` and `/admin`) with hard edge passcode gate
   const PUBLIC_GATE_ASSETS = new Set([

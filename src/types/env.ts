@@ -52,9 +52,66 @@ export interface D1DatabaseLike {
   exec(query: string): Promise<unknown>;
 }
 
+export interface R2HTTPMetadataLike {
+  contentType?: string;
+  contentDisposition?: string;
+  cacheControl?: string;
+}
+
+export interface R2ObjectLike {
+  key: string;
+  size: number;
+  etag?: string;
+  httpEtag?: string;
+  uploaded?: Date;
+  httpMetadata?: R2HTTPMetadataLike;
+  customMetadata?: Record<string, string>;
+}
+
+export interface R2ObjectBodyLike extends R2ObjectLike {
+  body: ReadableStream | null;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface R2ObjectsLike {
+  objects: R2ObjectLike[];
+  truncated: boolean;
+  cursor?: string;
+}
+
+export interface R2PutOptionsLike {
+  httpMetadata?: R2HTTPMetadataLike;
+  customMetadata?: Record<string, string>;
+}
+
+export interface R2ListOptionsLike {
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+  startAfter?: string;
+  include?: Array<'httpMetadata' | 'customMetadata'>;
+}
+
+export interface R2BucketLike {
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | ReadableStream | string,
+    options?: R2PutOptionsLike,
+  ): Promise<R2ObjectLike | null>;
+  get(key: string): Promise<R2ObjectBodyLike | null>;
+  head?(key: string): Promise<R2ObjectLike | null>;
+  delete(keys: string | string[]): Promise<void>;
+  list(options?: R2ListOptionsLike): Promise<R2ObjectsLike>;
+}
+
+// Compile-time guard ensuring real Cloudflare Workers R2Bucket remains assignable to R2BucketLike
+type _AssertR2Compat = R2Bucket extends R2BucketLike ? true : never;
+export const _R2_BUCKET_TYPE_COMPAT: _AssertR2Compat = true;
+
 export interface Env {
   ASSETS?: Fetcher;
   CONFIG_DB?: D1DatabaseLike;
+  IMAGE_BUCKET?: R2BucketLike;
   HYPERDRIVE?: Hyperdrive;
   GROUP_QUEUE_DO?: DurableObjectNamespace;
   EPISODE_WORKFLOW?: WorkflowBinding<EpisodeIngestionJobParams>;
@@ -89,6 +146,26 @@ export interface Env {
 
   // MySQL 5.7 connection string secret (used directly when HYPERDRIVE binding is not attached)
   MYSQL_URI?: string;
+
+  // SophNet Vision Image Generation API + R2 public URL settings
+  IMAGE_API_BASE_URL?: string;
+  IMAGE_API_KEY?: string;
+  IMAGE_MODEL?: string;
+  IMAGE_R2_PUBLIC_BASE_URL?: string;
+}
+
+export const DEFAULT_SOPHNET_IMAGE_BASE_URL =
+  'https://www.sophnet.com/api/open-apis/projects/easyllms';
+export const DEFAULT_SOPHNET_IMAGE_MODEL = 'Qwen-Image-Plus';
+
+export function getImageApiBaseUrl(env: Env): string {
+  const value = env.IMAGE_API_BASE_URL?.trim();
+  return (value && value.length > 0 ? value : DEFAULT_SOPHNET_IMAGE_BASE_URL).replace(/\/+$/, '');
+}
+
+export function getImageModel(env: Env): string {
+  const value = env.IMAGE_MODEL?.trim();
+  return value && value.length > 0 ? value : DEFAULT_SOPHNET_IMAGE_MODEL;
 }
 
 export function getDefaultGroupId(env: Env): string {

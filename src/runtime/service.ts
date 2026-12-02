@@ -17,14 +17,22 @@ import type { Env, EpisodeIngestionJobParams } from '../types/env.js';
 import { getDefaultGroupId } from '../types/env.js';
 import type { IngestionJobRecord } from '../types/graph.js';
 import { type AuthCheckResult, DEFAULT_ADMIN_AUTH } from './auth.js';
-import { redactErrorSecrets, type RuntimeConfigStore } from './config-store.js';
+import {
+  redactErrorSecrets,
+  type RuntimeConfigStore,
+  type StoredRuntimeConfig,
+} from './config-store.js';
 
 export interface RequestServiceContext {
   env: Env;
+  storedConfig?: StoredRuntimeConfig;
   driver: GraphStorageDriver;
   engine: GraphitiEngine;
   defaultGroupId: string;
   auth: AuthCheckResult;
+  imageFetch?: typeof fetch;
+  imageSleep?: (ms: number) => Promise<void>;
+  allowInsecureImageUrl?: boolean;
   enqueueEpisodeJob(params: Omit<EpisodeIngestionJobParams, 'jobId'>): Promise<{
     jobId: string;
     mode: 'workflow-do' | 'direct-sync';
@@ -39,6 +47,9 @@ export interface ServiceOverrides {
   embedder?: EmbedderClient | null;
   crossEncoder?: CrossEncoderClient | null;
   configStore?: RuntimeConfigStore;
+  imageFetch?: typeof fetch;
+  imageSleep?: (ms: number) => Promise<void>;
+  allowInsecureImageUrl?: boolean;
   enqueueOverride?: (params: EpisodeIngestionJobParams) => Promise<{
     mode: 'workflow-do' | 'direct-sync';
     workflowInstanceId: string | null;
@@ -49,6 +60,7 @@ export function createRequestService(
   env: Env,
   overrides?: ServiceOverrides,
   auth: AuthCheckResult = DEFAULT_ADMIN_AUTH,
+  storedConfig?: StoredRuntimeConfig,
 ): RequestServiceContext {
   const driver = overrides?.driver ?? createDriverFromEnv(env);
 
@@ -78,10 +90,14 @@ export function createRequestService(
 
   return {
     env,
+    storedConfig,
     driver,
     engine,
     defaultGroupId,
     auth,
+    imageFetch: overrides?.imageFetch,
+    imageSleep: overrides?.imageSleep,
+    allowInsecureImageUrl: overrides?.allowInsecureImageUrl,
     async enqueueEpisodeJob(input) {
       if (input.uuid) {
         const existingEp = await driver.getEpisodicNodeByUuid(input.uuid, null);
@@ -209,6 +225,63 @@ export function createRequestService(
       if (!overrides?.driver) {
         await driver.close();
       }
+    },
+  };
+}
+
+const DB_NOT_CONFIGURED_MSG =
+  'MySQL 5.7 database is not configured. Please configure MySQL in Web Console -> Settings before invoking memory graph tools (image generation & R2 tools remain available).';
+
+/**
+ * Lightweight RequestServiceContext used when MySQL 5.7 is not yet configured so stateless
+ * `/mcp` (`GET/DELETE -> 405`, `tools/list`, and DB-independent SophNet/R2 image tools)
+ * stays operational while DB-backed memory tools return a clear actionable error.
+ */
+export function createDbLessRequestService(
+  env: Env,
+  overrides?: ServiceOverrides,
+  auth: AuthCheckResult = DEFAULT_ADMIN_AUTH,
+  storedConfig?: StoredRuntimeConfig,
+): RequestServiceContext {
+  const throwNotConfigured = () => {
+    throw new Error(DB_NOT_CONFIGURED_MSG);
+  };
+  const driverProxy = new Proxy({} as GraphStorageDriver, {
+    get(_target, prop) {
+      if (prop === 'then' || prop === Symbol.toStringTag) return undefined;
+      if (prop === 'providerName') return 'mysql-5.7 (unconfigured)';
+      return throwNotConfigured;
+    },
+  });
+
+  // Expose GraphitiEngine non-method fields accurately so tools that probe
+  // `svc.engine.embedder` / `svc.engine.llmClient` (e.g. recall_guardrails, search_skills)
+  // fall through cleanly to the DB call and report DB_NOT_CONFIGURED_MSG instead of TypeError.
+  const engineProxy = new Proxy({} as GraphitiEngine, {
+    get(_target, prop) {
+      if (prop === 'then' || prop === Symbol.toStringTag) return undefined;
+      if (prop === 'llmClient' || prop === 'embedder' || prop === 'crossEncoder') return null;
+      if (prop === 'driver') return driverProxy;
+      if (prop === 'storeRawEpisodeContent') return false;
+      return throwNotConfigured;
+    },
+  });
+
+  return {
+    env,
+    storedConfig,
+    driver: driverProxy,
+    engine: engineProxy,
+    defaultGroupId: getDefaultGroupId(env),
+    auth,
+    imageFetch: overrides?.imageFetch,
+    imageSleep: overrides?.imageSleep,
+    allowInsecureImageUrl: overrides?.allowInsecureImageUrl,
+    async enqueueEpisodeJob() {
+      throw new Error(DB_NOT_CONFIGURED_MSG);
+    },
+    async dispose() {
+      // Nothing to close when MySQL driver is not initialized
     },
   };
 }

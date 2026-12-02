@@ -30,3 +30,10 @@ DEFAULT_GROUP_ID=main
 
 # MySQL 5.7 pure vector scan safety cap per query
 MAX_VECTOR_SCAN_ROWS=5000
+
+# SophNet Vision Image Generation API + Cloudflare R2 storage
+IMAGE_API_BASE_URL=https://www.sophnet.com/api/open-apis/projects/easyllms
+IMAGE_API_KEY=
+IMAGE_MODEL=Qwen-Image-Plus
+# Optional public base URL for R2 custom domain or r2.dev (leave blank to serve via Worker /media/r2/*)
+IMAGE_R2_PUBLIC_BASE_URL=

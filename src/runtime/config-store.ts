@@ -8,7 +8,12 @@
  */
 
 import { z } from 'zod';
-import type { D1DatabaseLike, Env } from '../types/env.js';
+import {
+  type D1DatabaseLike,
+  DEFAULT_SOPHNET_IMAGE_BASE_URL,
+  DEFAULT_SOPHNET_IMAGE_MODEL,
+  type Env,
+} from '../types/env.js';
 import { validateGroupIds } from '../types/graph.js';
 import type { CfSqlStorageLike } from './group-queue.js';
 import {
@@ -78,6 +83,11 @@ export interface StoredRuntimeConfig {
   default_group_id?: string;
   max_vector_scan_rows?: number;
 
+  image_api_base_url?: string;
+  image_api_key?: string;
+  image_model?: string;
+  image_r2_public_base_url?: string;
+
   api_auth_token?: string;
   mcp_block_destructive?: boolean;
   scoped_api_tokens?: ScopedApiTokenEntry[];
@@ -116,6 +126,23 @@ export const AddScopedTokenInputSchema = z.object({
     .optional(),
 });
 
+const OptionalHttpUrlSchema = z
+  .string()
+  .max(512)
+  .refine(
+    (raw) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return true;
+      try {
+        const u = new URL(trimmed);
+        return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password;
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL 仅支持不含内联凭据的 http(s):// 地址' },
+  );
+
 export const RuntimeConfigPatchSchema = z.object({
   // Optional shorthand URI; if provided, parsed into host/port/user/password/database/ssl
   mysql_uri: z.string().max(2048).optional(),
@@ -146,6 +173,12 @@ export const RuntimeConfigPatchSchema = z.object({
   default_group_id: z.string().max(128).optional(),
   max_vector_scan_rows: z.coerce.number().int().min(100).max(100000).optional(),
 
+  image_api_base_url: OptionalHttpUrlSchema.optional(),
+  image_api_key: z.string().max(512).optional(),
+  clear_image_api_key: z.boolean().optional(),
+  image_model: z.string().max(128).optional(),
+  image_r2_public_base_url: OptionalHttpUrlSchema.optional(),
+
   api_auth_token: z.string().max(512).optional(),
   clear_api_auth_token: z.boolean().optional(),
   mcp_block_destructive: z.boolean().optional(),
@@ -175,6 +208,10 @@ export const StoredRuntimeConfigSnapshotSchema = z.object({
   reranker_model: z.string().max(128).optional(),
   default_group_id: z.string().max(128).optional(),
   max_vector_scan_rows: z.number().int().min(100).max(100000).optional(),
+  image_api_base_url: z.string().max(512).optional(),
+  image_api_key: z.string().max(512).optional(),
+  image_model: z.string().max(128).optional(),
+  image_r2_public_base_url: z.string().max(512).optional(),
   api_auth_token: z.string().max(512).optional(),
   mcp_block_destructive: z.boolean().optional(),
   scoped_api_tokens: z.array(ScopedApiTokenEntrySchema).max(MAX_SCOPED_API_TOKENS).optional(),
@@ -324,6 +361,24 @@ export function maskSecretHint(secret: string | undefined): string | null {
   return `••••${secret.slice(-4)}`;
 }
 
+function normalizeOptionalHttpUrl(raw: string, fieldLabel: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${fieldLabel} 格式无效，请填写有效的 http(s):// 地址`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`${fieldLabel} 仅支持 https:// 或 http:// 协议`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${fieldLabel} 不得包含内联用户名或密码`);
+  }
+  return trimmed;
+}
+
 export function mergeStoredConfig(
   current: StoredRuntimeConfig,
   patch: RuntimeConfigPatch,
@@ -432,6 +487,27 @@ export function mergeStoredConfig(
   }
   if (patch.max_vector_scan_rows !== undefined) {
     next.max_vector_scan_rows = patch.max_vector_scan_rows;
+  }
+
+  if (patch.image_api_base_url !== undefined) {
+    const v = normalizeOptionalHttpUrl(patch.image_api_base_url, '生图 API Base URL');
+    if (v) next.image_api_base_url = v;
+    else delete next.image_api_base_url;
+  }
+  if (patch.clear_image_api_key) {
+    delete next.image_api_key;
+  } else if (patch.image_api_key !== undefined && patch.image_api_key.trim().length > 0) {
+    next.image_api_key = patch.image_api_key.trim();
+  }
+  if (patch.image_model !== undefined) {
+    const v = patch.image_model.trim();
+    if (v) next.image_model = v;
+    else delete next.image_model;
+  }
+  if (patch.image_r2_public_base_url !== undefined) {
+    const v = normalizeOptionalHttpUrl(patch.image_r2_public_base_url, 'R2 公开访问域名');
+    if (v) next.image_r2_public_base_url = v;
+    else delete next.image_r2_public_base_url;
   }
 
   if (patch.clear_api_auth_token) {
@@ -1129,6 +1205,7 @@ export interface EffectiveEnvResolution {
   databaseSource: 'hyperdrive' | 'console' | 'env' | 'none';
   openaiApiKeySource: 'env' | 'console' | 'none';
   embeddingApiKeySource: 'env' | 'console' | 'none';
+  imageApiKeySource: 'env' | 'console' | 'none';
   apiAuthTokenSource: 'env' | 'console' | 'none';
   configStoreBackend: 'd1' | 'durable_object' | 'memory' | 'none';
   persistentStoreAvailable: boolean;
@@ -1148,12 +1225,40 @@ async function ensureD1ConfigTable(db: D1DatabaseLike): Promise<void> {
   d1Initialized.add(db);
 }
 
+function isD1MissingTableError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 3 && cur; depth++) {
+    const msg =
+      cur instanceof Error
+        ? cur.message
+        : typeof cur === 'object' && cur !== null && typeof (cur as { message?: unknown }).message === 'string'
+          ? String((cur as { message: string }).message)
+          : String(cur);
+    if (/no such table/i.test(msg)) return true;
+    cur = typeof cur === 'object' && cur !== null ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
 async function readD1RuntimeConfig(db: D1DatabaseLike): Promise<StoredRuntimeConfig | null> {
-  await ensureD1ConfigTable(db);
-  const row = await db
-    .prepare(`SELECT value_json FROM runtime_config WHERE config_key = ?`)
-    .bind(SINGLETON_ROW_KEY)
-    .first<{ value_json?: string }>();
+  const runSelect = () =>
+    db
+      .prepare(`SELECT value_json FROM runtime_config WHERE config_key = ?`)
+      .bind(SINGLETON_ROW_KEY)
+      .first<{ value_json?: string }>();
+
+  let row: { value_json?: string } | null;
+  try {
+    // Query directly first to avoid paying a cold-start DDL write RTT on every fresh Worker isolate
+    row = await runSelect();
+    d1Initialized.add(db);
+  } catch (err) {
+    if (!isD1MissingTableError(err)) throw err;
+    // Evict stale WeakSet entry so the same isolate still self-heals if the D1 table was dropped/recreated
+    d1Initialized.delete(db);
+    await ensureD1ConfigTable(db);
+    row = await runSelect();
+  }
   if (!row || typeof row.value_json !== 'string') return null;
   try {
     return JSON.parse(row.value_json) as StoredRuntimeConfig;
@@ -1395,6 +1500,18 @@ export function mergeRuntimeConfigWithEnv(
     effective.MAX_VECTOR_SCAN_ROWS = String(stored.max_vector_scan_rows);
   }
 
+  if (stored.image_api_base_url) effective.IMAGE_API_BASE_URL = stored.image_api_base_url;
+  const imageApiKeySource: EffectiveEnvResolution['imageApiKeySource'] = stored.image_api_key?.trim()
+    ? 'console'
+    : baseEnv.IMAGE_API_KEY?.trim()
+      ? 'env'
+      : 'none';
+  if (stored.image_api_key) effective.IMAGE_API_KEY = stored.image_api_key;
+  if (stored.image_model) effective.IMAGE_MODEL = stored.image_model;
+  if (stored.image_r2_public_base_url) {
+    effective.IMAGE_R2_PUBLIC_BASE_URL = stored.image_r2_public_base_url;
+  }
+
   // Env API_AUTH_TOKEN stays authoritative if set; console token takes effect otherwise
   let apiAuthTokenSource: EffectiveEnvResolution['apiAuthTokenSource'] = 'none';
   if (baseEnv.API_AUTH_TOKEN?.trim()) {
@@ -1410,6 +1527,7 @@ export function mergeRuntimeConfigWithEnv(
     databaseSource,
     openaiApiKeySource,
     embeddingApiKeySource,
+    imageApiKeySource,
     apiAuthTokenSource,
     configStoreBackend,
     persistentStoreAvailable,
@@ -1459,6 +1577,14 @@ export interface PublicRuntimeConfigDTO {
   reranker_model: string;
   default_group_id: string;
   max_vector_scan_rows: number;
+
+  image_api_base_url: string;
+  has_image_api_key: boolean;
+  image_api_key_source: 'env' | 'console' | 'none';
+  image_api_key_hint: string | null;
+  image_model: string;
+  image_r2_public_base_url: string;
+  r2_bucket_bound: boolean;
 
   has_api_auth_token: boolean;
   api_auth_token_source: 'env' | 'console' | 'none';
@@ -1527,6 +1653,14 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
     reranker_model: res.env.RERANKER_MODEL ?? '',
     default_group_id: res.env.DEFAULT_GROUP_ID ?? 'main',
     max_vector_scan_rows: Number.parseInt(res.env.MAX_VECTOR_SCAN_ROWS ?? '5000', 10) || 5000,
+
+    image_api_base_url: res.env.IMAGE_API_BASE_URL ?? DEFAULT_SOPHNET_IMAGE_BASE_URL,
+    has_image_api_key: Boolean(res.env.IMAGE_API_KEY?.trim()),
+    image_api_key_source: res.imageApiKeySource,
+    image_api_key_hint: maskSecretHint(res.env.IMAGE_API_KEY?.trim()),
+    image_model: res.env.IMAGE_MODEL ?? DEFAULT_SOPHNET_IMAGE_MODEL,
+    image_r2_public_base_url: res.env.IMAGE_R2_PUBLIC_BASE_URL ?? '',
+    r2_bucket_bound: Boolean(res.env.IMAGE_BUCKET),
 
     has_api_auth_token: Boolean(res.env.API_AUTH_TOKEN?.trim()),
     api_auth_token_source: res.apiAuthTokenSource,

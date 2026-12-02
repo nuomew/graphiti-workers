@@ -100,7 +100,9 @@ export function resolveLearningGroupIds(
 }
 
 /** Determine whether a skill needs revision based on practical execution feedback. */
-export function skillNeedsAttention(skill: AgentSkill): boolean {
+export function skillNeedsAttention(
+  skill: Pick<AgentSkill, 'status' | 'use_count' | 'success_count' | 'failure_count'>,
+): boolean {
   if (skill.status !== 'active') return false;
   if (skill.failure_count >= 2) return true;
   const rate = computeSkillSuccessRate(skill);

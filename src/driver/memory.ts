@@ -1446,45 +1446,90 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     return Array.from(groups).sort();
   }
 
-  async getGraphSnapshot(groupIds: string[] | null, limit = 200): Promise<GraphSnapshot> {
-    const resolvedGroups = groupIds && groupIds.length > 0 ? groupIds : await this.listGroupIds();
-    const groupSet = new Set(resolvedGroups);
-    const initialNodes = await this.getEntityNodesByGroupIds(resolvedGroups, limit);
-    const edges = await this.getEntityEdgesByGroupIds(resolvedGroups, limit * 2);
-    const episodes = await this.getEpisodicNodesByGroupIds(resolvedGroups, limit);
-    const communities = await this.getCommunityNodesByGroupIds(resolvedGroups, limit);
-    const sagas = await this.getSagasByGroupIds(resolvedGroups);
+  async getGraphSnapshot(
+    groupIds: string[] | null,
+    limit = 200,
+    options?: { episodeLimit?: number; resolvedGroupIds?: string[] },
+  ): Promise<GraphSnapshot> {
+    const hasExplicitFilter = Boolean(groupIds && groupIds.length > 0);
+    const resolvedGroups = hasExplicitFilter
+      ? [...groupIds!]
+      : (options?.resolvedGroupIds ?? (await this.listGroupIds()));
+    if (resolvedGroups.length === 0) {
+      return {
+        group_ids: [],
+        nodes: [],
+        edges: [],
+        episodes: [],
+        communities: [],
+        community_edges: [],
+        sagas: [],
+        counts: {
+          entities: 0,
+          edges: 0,
+          episodes: 0,
+          communities: 0,
+          sagas: 0,
+          invalidated_edges: 0,
+        },
+      };
+    }
+
+    const safeLimit = Math.max(1, Math.floor(limit || 200));
+    const episodeLimit =
+      options?.episodeLimit !== undefined ? Math.max(0, Math.floor(options.episodeLimit)) : safeLimit;
+    const allKnownGroups = hasExplicitFilter
+      ? resolvedGroups
+      : Array.from(
+          new Set([
+            ...resolvedGroups,
+            ...Array.from(this.entityNodes.values()).map((e) => e.node.group_id),
+            ...Array.from(this.entityEdges.values()).map((e) => e.edge.group_id),
+            ...Array.from(this.episodicNodes.values()).map((e) => e.group_id),
+            ...Array.from(this.communityNodes.values()).map((e) => e.node.group_id),
+            ...Array.from(this.sagaNodes.values()).map((e) => e.group_id),
+          ]),
+        );
+    const groupSet = hasExplicitFilter ? new Set(resolvedGroups) : null;
+    const inGroup = (gid: string) => !groupSet || groupSet.has(gid);
+
+    const initialNodes = await this.getEntityNodesByGroupIds(allKnownGroups, safeLimit);
+    const edges = await this.getEntityEdgesByGroupIds(allKnownGroups, safeLimit * 2);
+    const episodes =
+      episodeLimit > 0 ? await this.getEpisodicNodesByGroupIds(allKnownGroups, episodeLimit) : [];
+    const communities = await this.getCommunityNodesByGroupIds(allKnownGroups, safeLimit);
+    const sagas = await this.getSagasByGroupIds(allKnownGroups);
     const community_edges = Array.from(this.communityEdges.values())
-      .filter((ce) => groupSet.has(ce.group_id))
-      .slice(0, limit * 4);
+      .filter((ce) => inGroup(ce.group_id))
+      .slice(0, safeLimit * 4);
 
     const nodeMap = new Map(initialNodes.map((n) => [n.uuid, n]));
     for (const edge of edges) {
       if (!nodeMap.has(edge.source_node_uuid)) {
         const src = this.entityNodes.get(edge.source_node_uuid);
-        if (src && groupSet.has(src.node.group_id)) {
+        if (src && inGroup(src.node.group_id)) {
           nodeMap.set(src.node.uuid, this.materializeEntity(src, false));
         }
       }
       if (!nodeMap.has(edge.target_node_uuid)) {
         const dst = this.entityNodes.get(edge.target_node_uuid);
-        if (dst && groupSet.has(dst.node.group_id)) {
+        if (dst && inGroup(dst.node.group_id)) {
           nodeMap.set(dst.node.uuid, this.materializeEntity(dst, false));
         }
       }
     }
 
     const totalEntities = Array.from(this.entityNodes.values()).filter((n) =>
-      groupSet.has(n.node.group_id),
+      inGroup(n.node.group_id),
     ).length;
     const allEdgesInGroups = Array.from(this.entityEdges.values()).filter((e) =>
-      groupSet.has(e.edge.group_id),
+      inGroup(e.edge.group_id),
     );
     const totalEpisodes = Array.from(this.episodicNodes.values()).filter((ep) =>
-      groupSet.has(ep.group_id),
+      inGroup(ep.group_id),
     ).length;
     const totalCommunities = Array.from(this.communityNodes.values()).filter((c) =>
-      groupSet.has(c.node.group_id),
+      inGroup(c.node.group_id),
     ).length;
 
     return {
@@ -1757,6 +1802,7 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     status: SkillStatus | 'all' = 'active',
     limit = 100,
     offset = 0,
+    includeHistory = true,
   ): Promise<AgentSkill[]> {
     const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
     const safeLimit = Math.max(0, Math.floor(limit));
@@ -1769,7 +1815,11 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
           b.skill.uuid.localeCompare(a.skill.uuid),
       )
       .slice(safeOffset, safeOffset + safeLimit)
-      .map((e) => this.cloneSkill(e));
+      .map((e) => {
+        const cloned = this.cloneSkill(e);
+        if (!includeHistory) cloned.history = [];
+        return cloned;
+      });
   }
 
   async countSkills(
@@ -2768,7 +2818,10 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
     return { uuid: matches[0]!.uuid, group_id: matches[0]!.group_id };
   }
 
-  async getLearningStats(groupIds?: string[] | null): Promise<LearningStats> {
+  async getLearningStats(
+    groupIds?: string[] | null,
+    _options?: { autoCreateTables?: boolean },
+  ): Promise<LearningStats> {
     const groupSet = groupIds && groupIds.length > 0 ? new Set(groupIds) : null;
     const inGroup = (gid: string) => !groupSet || groupSet.has(gid);
 
@@ -2793,16 +2846,24 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       active_pitfalls: activePitfalls.length,
       critical_pitfalls: activePitfalls.filter((p) => p.severity === 'critical').length,
       active_blueprints: activeBlueprints.length,
-      skills_needing_attention: activeSkills.filter(skillNeedsAttention).map((s) => ({
-        uuid: s.uuid,
-        group_id: s.group_id,
-        slug: s.slug,
-        name: s.name,
-        version: s.version,
-        use_count: s.use_count,
-        failure_count: s.failure_count,
-        success_rate: computeSkillSuccessRate(s) ?? 0,
-      })),
+      skills_needing_attention: activeSkills
+        .filter(skillNeedsAttention)
+        .sort(
+          (a, b) =>
+            b.failure_count - a.failure_count ||
+            (b.updated_at?.getTime() ?? 0) - (a.updated_at?.getTime() ?? 0),
+        )
+        .slice(0, 200)
+        .map((s) => ({
+          uuid: s.uuid,
+          group_id: s.group_id,
+          slug: s.slug,
+          name: s.name,
+          version: s.version,
+          use_count: s.use_count,
+          failure_count: s.failure_count,
+          success_rate: computeSkillSuccessRate(s) ?? 0,
+        })),
     };
   }
 

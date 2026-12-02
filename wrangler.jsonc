@@ -24,6 +24,13 @@
       "database_name": "graphiti-console-config"
     }
   ],
+  // Cloudflare R2 bucket storing AI-generated images from SophNet vision API
+  "r2_buckets": [
+    {
+      "binding": "IMAGE_BUCKET",
+      "bucket_name": "graphiti-generated-images"
+    }
+  ],
   "vars": {
     "DEFAULT_GROUP_ID": "main",
     "OPENAI_BASE_URL": "https://api.openai.com/v1",
@@ -33,7 +40,9 @@
     "EMBEDDER_PROVIDER": "openai",
     "EMBEDDING_MODEL": "text-embedding-3-small",
     "EMBEDDING_DIM": "1536",
-    "MAX_VECTOR_SCAN_ROWS": "5000"
+    "MAX_VECTOR_SCAN_ROWS": "5000",
+    "IMAGE_API_BASE_URL": "https://www.sophnet.com/api/open-apis/projects/easyllms",
+    "IMAGE_MODEL": "Qwen-Image-Plus"
   },
   // Optional: attach a Cloudflare Hyperdrive config for edge connection pooling
   // (When omitted, the Worker connects directly using the MYSQL_URI secret.)

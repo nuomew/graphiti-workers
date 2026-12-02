@@ -294,6 +294,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
   // Monotonic request sequence refs preventing stale cross-group / cross-skill race overwrites
   const overviewReqRef = useRef(0);
+  const loadMoreReqRef = useRef(0);
   const healthReqRef = useRef(0);
   const skillDetailReqRef = useRef(0);
   const extractReqRef = useRef(0);
@@ -357,11 +358,14 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
 
   const loadOverview = async () => {
     const reqId = ++overviewReqRef.current;
+    loadMoreReqRef.current += 1;
+    setLoadingMoreSkills(false);
     setLoading(true);
     try {
       const data = await api.getLearningOverview(selectedGroup, {
         skills_limit: 200,
         skills_offset: 0,
+        include_history: false,
       });
       if (reqId !== overviewReqRef.current) return;
       setOverview(data);
@@ -381,14 +385,16 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
     const currentOffset = overview.skills.length;
     const total = overview.skills_total ?? currentOffset;
     if (currentOffset >= total) return;
-    const reqId = overviewReqRef.current;
+    const overviewReqId = overviewReqRef.current;
+    const moreReqId = ++loadMoreReqRef.current;
     setLoadingMoreSkills(true);
     try {
       const nextChunk = await api.getLearningOverview(selectedGroup, {
         skills_limit: 200,
         skills_offset: currentOffset,
+        include_history: false,
       });
-      if (reqId !== overviewReqRef.current) return;
+      if (overviewReqId !== overviewReqRef.current || moreReqId !== loadMoreReqRef.current) return;
       setOverview((prev) => {
         if (!prev) return nextChunk;
         const seen = new Set(prev.skills.map((s) => s.uuid));
@@ -406,10 +412,10 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
         };
       });
     } catch (err) {
-      if (reqId !== overviewReqRef.current) return;
+      if (overviewReqId !== overviewReqRef.current || moreReqId !== loadMoreReqRef.current) return;
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
-      if (reqId === overviewReqRef.current) {
+      if (moreReqId === loadMoreReqRef.current) {
         setLoadingMoreSkills(false);
       }
     }
@@ -562,8 +568,16 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (modal !== 'skill-read') {
+      skillDetailReqRef.current += 1;
+      setSkillDetailLoading(false);
+    }
+  }, [modal]);
+
   const openReadSkillModal = async (skill: SkillDTO) => {
     const reqId = ++skillDetailReqRef.current;
+    setSkillDetailLoading(false);
     setReadingSkill(skill);
     setDiffVersion(null);
     setConfirmRollbackVer(null);
@@ -2019,7 +2033,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           </div>
         )}
 
-        {/* Tab 4: Master Bond Profile Dossier */}
+        {/* Tab 4: User Preference Profile Dossier */}
         {tab === 'profile' && (
           <div
             id={`${idPrefix}-panel-profile`}

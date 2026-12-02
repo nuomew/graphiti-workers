@@ -3,13 +3,21 @@
  * & Engineering Compounding over stateless Web Standard Streamable HTTP (`/mcp` and `/mcp/`)
  * for Cloudflare Workers and Cloudflare Zero Trust MCP Portals.
  *
- * Implements all 26 MCP tools (13 upstream Graphiti + 8 learning loop + 3 compounding
- * + 2 operational tools) and 2 native workflow prompts.
+ * Implements all 29 MCP tools (13 upstream Graphiti + 8 learning loop + 3 compounding
+ * + 2 operational + 3 SophNet/R2 image generation tools) and 2 native workflow prompts.
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
+import {
+  CANONICAL_R2_GROUP_RE,
+  checkSophNetImageTask,
+  generateImageToR2,
+  listGeneratedImagesInR2,
+  MAX_REFERENCE_DATA_URI_CHARS,
+  sanitizeSecretError,
+} from '../core/image-gen.js';
 import {
   buildBlueprintSearchDocument,
   buildFeedbackNudge,
@@ -24,6 +32,7 @@ import {
 import { cloneRecipe } from '../core/search.js';
 import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../core/temporal.js';
 import { isGroupAllowed, resolveScopedGroupFilter } from '../runtime/auth.js';
+import { isMysqlMissingTableError } from '../driver/mysql57.js';
 import { redactErrorSecrets } from '../runtime/config-store.js';
 import type { RequestServiceContext } from '../runtime/service.js';
 import type {
@@ -61,7 +70,7 @@ const PROFILE_CATEGORY_VALUES = [
 
 export const GRAPHITI_MCP_INSTRUCTIONS = `Graphiti is a memory, engineering-compounding, and self-improving learning service for AI agents built on a temporally-aware knowledge graph backed by MySQL 5.7 on Cloudflare Workers.
 
-Graphiti organizes knowledge across three complementary layers partitioned by group_id (with 'main' as global cross-project memory):
+Graphiti organizes knowledge across four complementary layers partitioned by group_id (with 'main' as global cross-project memory):
 1. Temporal Knowledge Graph: episodes, entities, and bi-temporal facts (valid_at / invalid_at / expired_at).
 2. Closed Learning Loop (Hermes-style):
    - Cloud Self-Improving Skills (search_skills, get_skill, upsert_skill, record_skill_feedback): capture reusable playbooks, track outcomes, and evolve versions when steps drift.
@@ -72,6 +81,10 @@ Graphiti organizes knowledge across three complementary layers partitioned by gr
    - Architecture Design Blueprints / ADRs (record_design_blueprint): persist architecture choices, options compared, tradeoffs, guardrails, and superseded history.
    - Pre-flight Guardrails Recall (recall_guardrails): single call before coding or designing to retrieve matching pitfalls, active blueprints, reusable skills, and user constraints.
    - Built-in MCP Prompts: 'compound_pitfall_review' and 'architecture_blueprint_design'.
+4. AI Image Generation & Cloudflare R2 Archiving (SophNet Vision API — Workers Free 10ms Stepped Mode):
+   - generate_image: supports BOTH text_to_image (T2I: prompt only) and image_to_image (I2I: 1-3 reference_images + prompt, auto-switching T2I-only defaults to Qwen-Image-Edit-2509). To stay strictly within Cloudflare Workers Free 10ms CPU limits, async models default to wait=false (submit returns task_id immediately; follow up with check_image_task). Prefer HTTPS/R2 URLs for reference_images.
+   - check_image_task: poll an async SophNet task_id and stream at most 1 unarchived image into Cloudflare R2 per call (for multi-image tasks n=2..4, repeat until status="succeeded" / remaining_count=0).
+   - list_generated_images: list generated images archived in Cloudflare R2 with permanent Worker direct URLs (filtered by group_id).
 
 Recommended agent workflow:
 - Start of task or design: call recall_guardrails (plus search_memory_facts for entity details).
@@ -92,7 +105,10 @@ function jsonTextResult(payload: unknown, isError = false) {
   };
 }
 
-export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
+export function createGraphitiMcpServer(
+  svc: RequestServiceContext,
+  options?: { requestOrigin?: string },
+): McpServer {
   const server = new McpServer(
     {
       name: 'Graphiti Agent Memory',
@@ -896,16 +912,26 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
     },
     async () => {
       try {
-        const ok = await svc.driver.ping();
-        if (!ok) {
-          return jsonTextResult({
-            status: 'error',
-            message: `Graphiti MCP server is running but ${svc.driver.providerName} ping failed`,
+        // Run lightweight 2-RTT read-only learning stats directly (autoCreateTables: false prevents
+        // read-only probes from creating partial tables on uninitialized DBs or failing for read-only DB users)
+        let learningLoop: Awaited<ReturnType<typeof svc.driver.getLearningStats>> | null = null;
+        try {
+          learningLoop = await svc.driver.getLearningStats(svc.auth?.allowedGroups ?? null, {
+            autoCreateTables: false,
           });
+        } catch (statsErr) {
+          if (!isMysqlMissingTableError(statsErr)) {
+            throw statsErr;
+          }
+          // Fresh MySQL database before 16-table schema initialization: prove connectivity via ping
+          const ok = await svc.driver.ping();
+          if (!ok) {
+            return jsonTextResult({
+              status: 'error',
+              message: `Graphiti MCP server is running but ${svc.driver.providerName} ping failed`,
+            });
+          }
         }
-        const learningLoop = await svc.driver
-          .getLearningStats(svc.auth?.allowedGroups ?? null)
-          .catch(() => null);
         return jsonTextResult({
           status: 'ok',
           message: `Graphiti MCP server is running and connected to ${svc.driver.providerName} database`,
@@ -917,14 +943,16 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
           ...(learningLoop ? { learning_loop: learningLoop } : {}),
         });
       } catch (err) {
-        return jsonTextResult({
-          status: 'error',
-          message: redactErrorSecrets(
-            `Graphiti MCP server is running but database connection failed: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          ),
-        });
+        return jsonTextResult(
+          {
+            status: 'error',
+            message: redactErrorSecrets(
+              `Graphiti MCP server is running but database connection failed: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            ),
+          },
+        );
       }
     },
   );
@@ -1903,6 +1931,355 @@ export function createGraphitiMcpServer(svc: RequestServiceContext): McpServer {
   );
 
   // -------------------------------------------------------------------------
+  // SophNet Vision Image Generation & Cloudflare R2 Storage Tools (27 - 29)
+  // -------------------------------------------------------------------------
+
+  const formatImageOutcomeResponse = (
+    outcome: Awaited<ReturnType<typeof generateImageToR2>>,
+  ) => {
+    const firstInline = outcome.images.find((img) => Boolean(img.inline_base64));
+    const cleanPayload = {
+      ...outcome,
+      images: outcome.images.map(({ inline_base64: _omitted, ...rest }) => rest),
+    };
+    const content: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mimeType: string }
+    > = [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(cleanPayload, null, 2),
+      },
+    ];
+    if (firstInline?.inline_base64) {
+      content.push({
+        type: 'image' as const,
+        data: firstInline.inline_base64,
+        mimeType: firstInline.content_type,
+      });
+    }
+    return {
+      isError: false,
+      content,
+    };
+  };
+
+  // 27. generate_image
+  server.registerTool(
+    'generate_image',
+    {
+      description:
+        'Generate image(s) via SophNet Vision API and archive into Cloudflare R2 with permanent Worker direct URLs. Supports TWO explicit modes: (1) text_to_image (T2I: prompt only, e.g. Qwen-Image-Plus, Qwen-Image, Z-Image-Turbo, Wan2.6-T2I, doubao-seedream-5-0-260128, qwen-image-2.0-pro) and (2) image_to_image (I2I: 1-3 reference_images + prompt, auto-switching to Qwen-Image-Edit-2509 if default model is T2I-only, or using doubao-seedream-*/qwen-image-2.0-pro/wan2.7-image-pro). Workers Free 10ms CPU protection: async models default to wait=false (submit returns task_id immediately in <1ms CPU; call check_image_task in separate requests to poll and archive 1 image per call).',
+      inputSchema: {
+        prompt: z
+          .string()
+          .trim()
+          .min(1)
+          .max(4000)
+          .describe('Positive text prompt describing the image to generate or how to edit the reference image(s)'),
+        mode: z
+          .enum(['auto', 'text_to_image', 'image_to_image'])
+          .optional()
+          .default('auto')
+          .describe(
+            'Generation mode: auto (image_to_image when reference_images provided, else text_to_image), text_to_image (text prompt only), or image_to_image (1-3 reference_images + prompt)',
+          ),
+        model: z
+          .string()
+          .trim()
+          .max(128)
+          .optional()
+          .describe(
+            'SophNet image model name (defaults to configured IMAGE_MODEL, auto-switching to Qwen-Image-Edit-2509 for image_to_image if default is T2I-only; e.g. Qwen-Image-Plus, Qwen-Image-Edit-2509, Z-Image-Turbo, Wan2.6-T2I, doubao-seedream-5-0-260128, qwen-image-2.0-pro, wan2.7-image-pro)',
+          ),
+        negative_prompt: z
+          .string()
+          .trim()
+          .max(2000)
+          .optional()
+          .describe('Optional negative prompt describing unwanted visual elements'),
+        reference_images: z
+          .array(z.string().min(1).max(MAX_REFERENCE_DATA_URI_CHARS))
+          .max(3)
+          .optional()
+          .describe(
+            'Optional 1-3 reference images for image_to_image mode. Prefer HTTPS URLs (such as R2 /media/r2/* links uploaded via POST /api/images/reference) to stay under Workers Free 10ms CPU; inline base64 data URIs are strictly capped at 700 KB chars (1 MB combined).',
+          ),
+        size: z
+          .string()
+          .trim()
+          .max(32)
+          .optional()
+          .describe(
+            'Target image size (e.g. "1024*1024", "1328*1328", "1664*928", "1280*1280", or "2K" for doubao-seedream)',
+          ),
+        n: z
+          .number()
+          .int()
+          .min(1)
+          .max(4)
+          .optional()
+          .describe(
+            'Number of images to generate (1-4 for async models, archived 1 per check_image_task call to stay within Workers Free 10ms CPU; sync models clamp to 1 per call)',
+          ),
+        seed: z
+          .number()
+          .int()
+          .min(0)
+          .max(2_147_483_647)
+          .optional()
+          .describe('Optional integer seed for reproducible generation'),
+        prompt_extend: z
+          .boolean()
+          .optional()
+          .describe('Enable SophNet intelligent prompt rewriting (default true for Qwen-Image series)'),
+        watermark: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Whether to add a corner watermark (default false)'),
+        save_to_jpeg: z
+          .boolean()
+          .optional()
+          .describe('Request JPEG output for aggregated async models (default false)'),
+        output_format: z
+          .enum(['png', 'jpeg', 'webp'])
+          .optional()
+          .describe('Output format for Volces Seedream 5.0 (automatically omitted for 4.5/4.0)'),
+        api_mode: z
+          .enum(['auto', 'async_task', 'volces_sync', 'bailian_sync'])
+          .optional()
+          .default('auto')
+          .describe(
+            'Endpoint mode: auto (route by model name), async_task (/imagegenerator/task), volces_sync (/imagegenerator), or bailian_sync (/image-edit)',
+          ),
+        group_id: z
+          .string()
+          .trim()
+          .regex(
+            CANONICAL_R2_GROUP_RE,
+            'group_id may only contain lowercase letters, digits, underscores, and hyphens (1-64 chars)',
+          )
+          .optional()
+          .describe('Namespace partition used to organize the R2 key path (defaults to configured group_id)'),
+        wait: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            'Workers Free 10ms CPU safe default is false: submit async task and return task_id immediately for check_image_task. Setting true performs at most 2 short inline polls (~5s) before handing off to check_image_task.',
+          ),
+        include_image_content: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            'Include an inline MCP base64 image block for the first archived image when <= 512 KiB (default false to save CPU and context tokens)',
+          ),
+      },
+    },
+    async (args) => {
+      const denied = checkWriteAllowed('generate_image');
+      if (denied) return denied;
+      const targetGroup =
+        args.group_id?.trim() ||
+        (svc.auth?.allowedGroups?.length === 1 ? svc.auth.allowedGroups[0]! : svc.defaultGroupId);
+      const groupDenied = checkGroupWrite(targetGroup);
+      if (groupDenied) return groupDenied;
+
+      try {
+        const outcome = await generateImageToR2(
+          {
+            prompt: args.prompt,
+            mode: args.mode,
+            model: args.model,
+            negative_prompt: args.negative_prompt,
+            reference_images: args.reference_images,
+            size: args.size,
+            n: args.n,
+            seed: args.seed,
+            prompt_extend: args.prompt_extend,
+            watermark: args.watermark,
+            save_to_jpeg: args.save_to_jpeg,
+            output_format: args.output_format,
+            api_mode: args.api_mode,
+            group_id: targetGroup,
+            wait: args.wait,
+            include_image_content: args.include_image_content,
+          },
+          {
+            env: svc.env,
+            requestOrigin: options?.requestOrigin,
+            fetchImpl: svc.imageFetch,
+            sleepImpl: svc.imageSleep,
+            allowInsecureDownloadUrl: svc.allowInsecureImageUrl,
+          },
+        );
+        return formatImageOutcomeResponse(outcome);
+      } catch (err) {
+        return jsonTextResult(
+          { error: `Error generating image: ${sanitizeSecretError(err, svc.env.IMAGE_API_KEY)}` },
+          true,
+        );
+      }
+    },
+  );
+
+  // 28. check_image_task
+  server.registerTool(
+    'check_image_task',
+    {
+      description:
+        'Check an async SophNet image task_id and stream at most 1 unarchived image into Cloudflare R2 per call (Workers Free 10ms CPU stepped archiving). For multi-image tasks (n=2..4), repeat until status is "succeeded" (remaining_count === 0).',
+      inputSchema: {
+        task_id: z
+          .string()
+          .trim()
+          .min(1)
+          .max(128)
+          .describe('SophNet async image task ID returned by generate_image'),
+        group_id: z
+          .string()
+          .trim()
+          .regex(
+            CANONICAL_R2_GROUP_RE,
+            'group_id may only contain lowercase letters, digits, underscores, and hyphens (1-64 chars)',
+          )
+          .optional()
+          .describe('Namespace partition for R2 archiving (defaults to configured group_id)'),
+        model: z
+          .string()
+          .trim()
+          .max(128)
+          .optional()
+          .describe('Optional model name to record in R2 custom metadata'),
+        prompt: z
+          .string()
+          .trim()
+          .max(4000)
+          .optional()
+          .describe('Optional original prompt to record in R2 custom metadata'),
+        size: z
+          .string()
+          .trim()
+          .max(32)
+          .optional()
+          .describe('Optional image size metadata to record in R2 custom metadata'),
+        generation_mode: z
+          .enum(['text_to_image', 'image_to_image'])
+          .optional()
+          .describe('Optional generation mode metadata to record in R2'),
+        include_image_content: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Include inline MCP base64 image block for the first archived image when <= 512 KiB'),
+      },
+    },
+    async (args) => {
+      const denied = checkWriteAllowed('check_image_task');
+      if (denied) return denied;
+      const targetGroup =
+        args.group_id?.trim() ||
+        (svc.auth?.allowedGroups?.length === 1 ? svc.auth.allowedGroups[0]! : svc.defaultGroupId);
+      const groupDenied = checkGroupWrite(targetGroup);
+      if (groupDenied) return groupDenied;
+
+      try {
+        const outcome = await checkSophNetImageTask(
+          {
+            task_id: args.task_id,
+            group_id: targetGroup,
+            model: args.model,
+            prompt: args.prompt,
+            size: args.size,
+            generation_mode: args.generation_mode,
+            include_image_content: args.include_image_content,
+          },
+          {
+            env: svc.env,
+            requestOrigin: options?.requestOrigin,
+            fetchImpl: svc.imageFetch,
+            sleepImpl: svc.imageSleep,
+            allowInsecureDownloadUrl: svc.allowInsecureImageUrl,
+          },
+        );
+        return formatImageOutcomeResponse(outcome);
+      } catch (err) {
+        return jsonTextResult(
+          { error: `Error checking image task: ${sanitizeSecretError(err, svc.env.IMAGE_API_KEY)}` },
+          true,
+        );
+      }
+    },
+  );
+
+  // 29. list_generated_images
+  server.registerTool(
+    'list_generated_images',
+    {
+      description:
+        'List generated images stored in Cloudflare R2, returning durable URLs, R2 object keys, models, prompts, sizes, and timestamps.',
+      inputSchema: {
+        group_id: z
+          .string()
+          .trim()
+          .regex(
+            CANONICAL_R2_GROUP_RE,
+            'group_id may only contain lowercase letters, digits, underscores, and hyphens (1-64 chars)',
+          )
+          .optional()
+          .describe('Optional partition filter (omit to list across all allowed partitions)'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .default(20)
+          .describe('Maximum number of images to return (1-100, default 20)'),
+        cursor: z
+          .string()
+          .max(512)
+          .optional()
+          .describe('Pagination cursor returned from a previous list_generated_images call'),
+      },
+    },
+    async (args) => {
+      const requestedGroup = args.group_id?.trim() || null;
+      if (requestedGroup) {
+        const scoped = resolveScopedGraphGroups([requestedGroup], null);
+        if ('error' in scoped) return scoped.error;
+      }
+
+      try {
+        const result = await listGeneratedImagesInR2({
+          groupId: requestedGroup,
+          allowedGroups: svc.auth?.allowedGroups ?? null,
+          limit: args.limit,
+          cursor: args.cursor,
+          options: {
+            env: svc.env,
+            requestOrigin: options?.requestOrigin,
+          },
+        });
+        return jsonTextResult({
+          message: `Found ${result.images.length} generated image(s) in R2`,
+          count: result.images.length,
+          truncated: result.truncated,
+          cursor: result.cursor,
+          images: result.images,
+        });
+      } catch (err) {
+        return jsonTextResult(
+          { error: `Error listing generated images: ${sanitizeSecretError(err, svc.env.IMAGE_API_KEY)}` },
+          true,
+        );
+      }
+    },
+  );
+
+  // -------------------------------------------------------------------------
   // Native MCP Workflow Prompts (Compound Pitfall Review & Architecture Blueprint)
   // -------------------------------------------------------------------------
 
@@ -2022,7 +2399,14 @@ export async function handleMcpHttpRequest(
     );
   }
 
-  const server = createGraphitiMcpServer(svc);
+  let requestOrigin: string | undefined;
+  try {
+    requestOrigin = new URL(request.url).origin;
+  } catch {
+    requestOrigin = undefined;
+  }
+
+  const server = createGraphitiMcpServer(svc, { requestOrigin });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

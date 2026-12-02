@@ -284,7 +284,16 @@ export interface GraphStorageDriver {
     allowedGroups?: string[] | null,
   ): Promise<{ deletedCount: number; forbiddenGroup: boolean }>;
   listGroupIds(): Promise<string[]>;
-  getGraphSnapshot(groupIds: string[] | null, limit?: number): Promise<GraphSnapshot>;
+  /**
+   * Fetch a graph snapshot. Pass explicit `groupIds` for tenant/group isolation;
+   * `options.resolvedGroupIds` is strictly a pre-fetched full-partition cache used only when
+   * `groupIds === null` to avoid a redundant `listGroupIds()` roundtrip (never for auth scoping).
+   */
+  getGraphSnapshot(
+    groupIds: string[] | null,
+    limit?: number,
+    options?: { episodeLimit?: number; resolvedGroupIds?: string[] },
+  ): Promise<GraphSnapshot>;
   scanVectorsNeedingRefresh(
     expectedDim: number,
     groupIds?: string[] | null,
@@ -336,6 +345,7 @@ export interface GraphStorageDriver {
     status?: SkillStatus | 'all',
     limit?: number,
     offset?: number,
+    includeHistory?: boolean,
   ): Promise<AgentSkill[]>;
   countSkills(
     groupIds?: string[] | null,
@@ -485,7 +495,10 @@ export interface GraphStorageDriver {
     },
   ): Promise<{ uuid: string; group_id: string } | null>;
 
-  getLearningStats(groupIds?: string[] | null): Promise<LearningStats>;
+  getLearningStats(
+    groupIds?: string[] | null,
+    options?: { autoCreateTables?: boolean },
+  ): Promise<LearningStats>;
   getMemoryHealthReport(
     groupIds?: string[] | null,
     staleDays?: number,

@@ -81,6 +81,12 @@ export const PasscodeGate: React.FC<PasscodeGateProps> = ({
         remember_days: res.remember_days,
         expires_at: res.expires_at,
         updated_at: null,
+        ...(res.config_store_backend !== undefined
+          ? { config_store_backend: res.config_store_backend }
+          : {}),
+        ...(res.database_configured !== undefined
+          ? { database_configured: res.database_configured }
+          : {}),
       });
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : '验证失败，请核对后重试。');

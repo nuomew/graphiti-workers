@@ -256,16 +256,34 @@ describe('MySQL57GraphDriver SQL, Concurrency Lock, Recovery & Parity', () => {
           },
         ];
       }
+      if (sql.includes('AS entities') && sql.includes('AS invalidated_edges')) {
+        return [
+          {
+            entities: 999,
+            edges: 999,
+            invalidated_edges: 0,
+            episodes: 10,
+            communities: 0,
+            sagas: 0,
+          },
+        ];
+      }
+      if (sql.includes('AS total_skills') && sql.includes('AS active_blueprints')) {
+        return [
+          {
+            total_skills: 350,
+            active_skills: 300,
+            profile_traits: 12,
+            session_digests: 45,
+            active_pitfalls: 22,
+            critical_pitfalls: 4,
+            active_blueprints: 18,
+          },
+        ];
+      }
       if (sql.includes('SELECT COUNT(*) AS cnt FROM')) {
         return [{ cnt: 999 }];
       }
-      if (sql.includes('FROM agent_skills') && sql.includes('SUM(')) {
-        return [{ total_skills: 350, active_skills: 300 }];
-      }
-      if (sql.includes('FROM user_profiles')) return [{ cnt: 12 }];
-      if (sql.includes('FROM session_digests')) return [{ cnt: 45 }];
-      if (sql.includes('FROM pitfall_records')) return [{ active_pitfalls: 22, critical_pitfalls: 4 }];
-      if (sql.includes('FROM design_blueprints')) return [{ active_blueprints: 18 }];
       return [];
     };
 
@@ -416,6 +434,9 @@ describe('MySQL57GraphDriver SQL, Concurrency Lock, Recovery & Parity', () => {
             created_at: nowStr,
           },
         ];
+      }
+      if (sql.includes('AS entities') && sql.includes('AS invalidated_edges')) {
+        return [{ entities: 2, edges: 2, invalidated_edges: 0, episodes: 1, communities: 0, sagas: 0 }];
       }
       if (sql.includes('SELECT COUNT(*) AS cnt FROM')) {
         return [{ cnt: 2 }];
@@ -1243,5 +1264,280 @@ describe('MySQL57GraphDriver SQL, Concurrency Lock, Recovery & Parity', () => {
     const countAfter = await driver.countEpisodicNodes(['g1']);
     expect(countAfter).toBe(0);
     expect(mockState.createCalls).toBe(3);
+  });
+
+  it('minimizes single-connection RTTs and skips heavy TEXT/BLOB columns on startup & search queries', async () => {
+    const nowStr = '2026-12-02 10:00:00.000';
+    mockState.nextHandler = (sql) => {
+      if (sql.includes('UNION') && sql.includes('FROM agent_skills')) {
+        return [{ group_id: 'main' }, { group_id: 'proj-fast' }];
+      }
+      if (sql.includes('AS entities') && sql.includes('AS invalidated_edges')) {
+        // Empty graph snapshot -> should short-circuit with 0 table reads
+        return [
+          {
+            entities: 0,
+            edges: 0,
+            invalidated_edges: 0,
+            episodes: 0,
+            communities: 0,
+            sagas: 0,
+          },
+        ];
+      }
+      if (sql.includes('AS total_skills') && sql.includes('AS active_blueprints')) {
+        return [
+          {
+            total_skills: 61,
+            active_skills: 60,
+            profile_traits: 17,
+            session_digests: 27,
+            active_pitfalls: 90,
+            critical_pitfalls: 44,
+            active_blueprints: 33,
+          },
+        ];
+      }
+      if (
+        sql.includes('SELECT uuid, group_id, slug, name, version, use_count, success_count, failure_count') &&
+        sql.includes('FROM agent_skills')
+      ) {
+        return [
+          {
+            uuid: 'sk-low',
+            group_id: 'main',
+            slug: 'flaky-skill',
+            name: 'Flaky Skill',
+            version: 2,
+            use_count: 5,
+            success_count: 1,
+            failure_count: 3,
+          },
+        ];
+      }
+      if (sql.includes('FROM agent_skills') && sql.includes('ORDER BY updated_at DESC')) {
+        return [
+          {
+            uuid: 'sk-lite',
+            group_id: 'main',
+            slug: 'lite-skill',
+            name: 'Lite Skill',
+            description: 'Fast listing',
+            content: 'Body',
+            triggers_json: '[]',
+            tags_json: '[]',
+            version: 3,
+            changelog: 'v3',
+            status: 'active',
+            use_count: 1,
+            success_count: 1,
+            failure_count: 0,
+            last_used_at: null,
+            created_at: nowStr,
+            updated_at: nowStr,
+          },
+        ];
+      }
+      return [];
+    };
+
+    const driver = new MySQL57GraphDriver({ connectionString: 'mysql://u:p@localhost:3306/db' });
+
+    // 1. listGroupIds() uses 1 combined 9-table UNION query (not 2 separate RTTs)
+    const groups = await driver.listGroupIds();
+    expect(groups).toEqual(['main', 'proj-fast']);
+    const conn = mockState.connections[0]!;
+    expect(conn.queries).toHaveLength(1);
+    for (const tbl of [
+      'entity_nodes',
+      'episodic_nodes',
+      'community_nodes',
+      'saga_nodes',
+      'agent_skills',
+      'user_profiles',
+      'session_digests',
+      'pitfall_records',
+      'design_blueprints',
+    ]) {
+      expect(conn.queries[0]!.sql).toContain(`FROM ${tbl}`);
+    }
+
+    // 2. getGraphSnapshot() reuses resolvedGroupIds and short-circuits all 0-count tables in 1 RTT
+    const beforeSnap = conn.queries.length;
+    const emptySnap = await driver.getGraphSnapshot(null, 250, {
+      episodeLimit: 30,
+      resolvedGroupIds: groups,
+    });
+    expect(emptySnap.group_ids).toEqual(['main', 'proj-fast']);
+    expect(emptySnap.nodes).toEqual([]);
+    expect(conn.queries.length - beforeSnap).toBe(1);
+
+    // 2b. getGraphSnapshot(null, ...) partial non-empty short-circuit, unfiltered global SQL, and episodeLimit pushdown
+    const prevHandler = conn.handler;
+    conn.handler = (sql) => {
+      if (sql.includes('AS entities') && sql.includes('AS invalidated_edges')) {
+        return [{ entities: 1, edges: 0, invalidated_edges: 0, episodes: 3, communities: 0, sagas: 0 }];
+      }
+      if (sql.includes('FROM entity_nodes')) {
+        return [
+          {
+            uuid: 'ent-global-1',
+            group_id: 'main',
+            name: 'GlobalNode',
+            labels_json: '["Entity"]',
+            summary: '',
+            attributes_json: '{}',
+            created_at: nowStr,
+          },
+        ];
+      }
+      if (sql.includes('FROM episodic_nodes')) {
+        return [
+          {
+            uuid: 'ep-global-1',
+            group_id: 'main',
+            name: 'GlobalEp',
+            labels_json: '["Episodic"]',
+            source: 'text',
+            source_description: '',
+            content: 'body',
+            valid_at: nowStr,
+            created_at: nowStr,
+            entity_edges_json: '[]',
+            episode_metadata_json: '{}',
+          },
+        ];
+      }
+      return [];
+    };
+    const beforePartial = conn.queries.length;
+    const partialSnap = await driver.getGraphSnapshot(null, 50, {
+      episodeLimit: 10,
+      resolvedGroupIds: ['main'],
+    });
+    const partialQueries = conn.queries.slice(beforePartial);
+    expect(partialSnap.nodes).toHaveLength(1);
+    expect(partialSnap.episodes).toHaveLength(1);
+    expect(partialQueries).toHaveLength(3);
+    expect(partialQueries.some((q) => q.sql.includes('FROM entity_edges ORDER'))).toBe(false);
+    expect(partialQueries.some((q) => q.sql.includes('FROM community_nodes ORDER'))).toBe(false);
+    expect(partialQueries.some((q) => q.sql.includes('FROM community_edges'))).toBe(false);
+    expect(partialQueries.some((q) => q.sql.includes('FROM saga_nodes ORDER'))).toBe(false);
+    const epSql = partialQueries.find((q) => q.sql.includes('FROM episodic_nodes ORDER BY'))!;
+    expect(epSql.sql).not.toContain('WHERE group_id IN');
+    expect(epSql.params).toEqual([10]);
+
+    const beforeZeroEp = conn.queries.length;
+    const zeroEpSnap = await driver.getGraphSnapshot(null, 50, {
+      episodeLimit: 0,
+      resolvedGroupIds: ['main'],
+    });
+    expect(zeroEpSnap.episodes).toEqual([]);
+    expect(conn.queries.slice(beforeZeroEp)).toHaveLength(2);
+    conn.handler = prevHandler;
+
+    // 3. getLearningStats() issues 2 lightweight queries and NEVER selects *, content, history_json, or embedding
+    const beforeStats = conn.queries.length;
+    const stats = await driver.getLearningStats(['main', 'proj-fast']);
+    expect(stats.total_skills).toBe(61);
+    expect(stats.active_pitfalls).toBe(90);
+    expect(stats.skills_needing_attention).toHaveLength(1);
+    expect(stats.skills_needing_attention[0]!.slug).toBe('flaky-skill');
+    const statsQueries = conn.queries.slice(beforeStats);
+    expect(statsQueries).toHaveLength(2);
+    expect(statsQueries[0]!.params).toHaveLength(14); // 7 scalar subqueries * 2 groups
+    for (const q of statsQueries) {
+      expect(q.sql).not.toContain('SELECT *');
+      expect(q.sql).not.toContain('content');
+      expect(q.sql).not.toContain('history_json');
+      expect(q.sql).not.toContain('embedding');
+    }
+
+    // 4. listSkills includeHistory=false omits history_json while includeHistory=true retains it
+    const beforeSkills = conn.queries.length;
+    const liteSkills = await driver.listSkills(null, 'all', 20, 0, false);
+    expect(liteSkills).toHaveLength(1);
+    expect(liteSkills[0]!.history).toEqual([]);
+    expect(conn.queries[beforeSkills]!.sql).not.toContain('history_json');
+
+    const beforeFullSkills = conn.queries.length;
+    await driver.listSkills(null, 'all', 20, 0, true);
+    expect(conn.queries[beforeFullSkills]!.sql).toContain('history_json');
+
+    // 5. searchPitfalls & searchDesignBlueprints omit embedding BLOB when lexical-only and include it with queryVector
+    const beforeSearch = conn.queries.length;
+    await driver.searchPitfalls('mysql', { groupIds: ['main'], limit: 10 });
+    await driver.searchDesignBlueprints('workers', { groupIds: ['main'], limit: 10 });
+    const searchQueries = conn.queries.slice(beforeSearch);
+    expect(searchQueries).toHaveLength(2);
+    for (const q of searchQueries) {
+      expect(q.sql).not.toContain('SELECT *');
+      expect(q.sql).not.toContain('embedding');
+    }
+
+    const beforeVecSearch = conn.queries.length;
+    await driver.searchPitfalls('mysql', { groupIds: ['main'], queryVector: [1, 0, 0, 0], limit: 10 });
+    await driver.searchDesignBlueprints('workers', { groupIds: ['main'], queryVector: [1, 0, 0, 0], limit: 10 });
+    const vecSearchQueries = conn.queries.slice(beforeVecSearch);
+    expect(vecSearchQueries).toHaveLength(2);
+    for (const q of vecSearchQueries) {
+      expect(q.sql).toContain('embedding');
+    }
+
+    // 6. Read-only probe safety: listGroupIds & getLearningStats({ autoCreateTables: false }) NEVER emit CREATE TABLE DDL
+    // 6a. Missing learning table on older 11-table DB -> read-only fallback to 4 core tables (0 DDL)
+    conn.handler = (sql) => {
+      if (sql.includes('FROM agent_skills')) {
+        const err = new Error("Table 'db.agent_skills' doesn't exist") as Error & { code?: string; errno?: number };
+        err.code = 'ER_NO_SUCH_TABLE';
+        err.errno = 1146;
+        throw err;
+      }
+      if (sql.includes('FROM entity_nodes') && sql.includes('FROM saga_nodes')) {
+        return [{ group_id: 'legacy-core' }];
+      }
+      return [];
+    };
+    const beforeLegacyGroups = conn.queries.length;
+    const legacyGroups = await driver.listGroupIds();
+    expect(legacyGroups).toEqual(['legacy-core']);
+    const legacyGroupQueries = conn.queries.slice(beforeLegacyGroups);
+    expect(legacyGroupQueries).toHaveLength(2);
+    expect(legacyGroupQueries.some((q) => q.sql.includes('CREATE TABLE'))).toBe(false);
+
+    // 6b. Missing core table on blank uninitialized DB -> rethrows immediately in 1 RTT (0 DDL, 0 fallback)
+    conn.handler = () => {
+      const err = new Error("Table 'db.entity_nodes' doesn't exist") as Error & { code?: string; errno?: number };
+      err.code = 'ER_NO_SUCH_TABLE';
+      err.errno = 1146;
+      throw err;
+    };
+    const beforeBlankGroups = conn.queries.length;
+    await expect(driver.listGroupIds()).rejects.toThrow(/entity_nodes/);
+    const blankGroupQueries = conn.queries.slice(beforeBlankGroups);
+    expect(blankGroupQueries).toHaveLength(1);
+    expect(blankGroupQueries.some((q) => q.sql.includes('CREATE TABLE'))).toBe(false);
+
+    // 6c. Non-missing-table error -> rethrows immediately in 1 RTT
+    conn.handler = () => {
+      throw new Error('Access denied for user');
+    };
+    const beforeErrGroups = conn.queries.length;
+    await expect(driver.listGroupIds()).rejects.toThrow(/Access denied/);
+    expect(conn.queries.slice(beforeErrGroups)).toHaveLength(1);
+
+    // 6d. getLearningStats(..., { autoCreateTables: false }) on missing table throws directly with 0 CREATE TABLE
+    conn.handler = () => {
+      const err = new Error("Table 'db.agent_skills' doesn't exist") as Error & { code?: string; errno?: number };
+      err.code = 'ER_NO_SUCH_TABLE';
+      err.errno = 1146;
+      throw err;
+    };
+    const beforeRoStats = conn.queries.length;
+    await expect(driver.getLearningStats(null, { autoCreateTables: false })).rejects.toThrow(
+      /agent_skills/,
+    );
+    const roStatsQueries = conn.queries.slice(beforeRoStats);
+    expect(roStatsQueries.some((q) => q.sql.includes('CREATE TABLE'))).toBe(false);
   });
 });

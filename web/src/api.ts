@@ -32,6 +32,10 @@ export interface StatusPayload {
   llm_model: string | null;
   embedder_configured: boolean;
   embedder_model: string | null;
+  image_gen_configured?: boolean;
+  image_model?: string | null;
+  image_api_base_url?: string;
+  r2_bound?: boolean;
   workers_ai_quota?: WorkersAiQuotaDTO;
   workflows_enabled: boolean;
   auth_enabled: boolean;
@@ -93,6 +97,14 @@ export interface RuntimeConfigDTO {
   default_group_id: string;
   max_vector_scan_rows: number;
 
+  image_api_base_url?: string;
+  has_image_api_key?: boolean;
+  image_api_key_source?: 'env' | 'console' | 'none';
+  image_api_key_hint?: string | null;
+  image_model?: string;
+  image_r2_public_base_url?: string;
+  r2_bucket_bound?: boolean;
+
   has_api_auth_token: boolean;
   api_auth_token_source: 'env' | 'console' | 'none';
   mcp_block_destructive?: boolean;
@@ -114,6 +126,7 @@ export interface PasscodeStatusDTO {
   expires_at: string | null;
   updated_at: string | null;
   config_store_backend?: 'd1' | 'durable_object' | 'memory' | 'none';
+  database_configured?: boolean;
 }
 
 export interface PasscodeVerifyResponseDTO {
@@ -123,6 +136,8 @@ export interface PasscodeVerifyResponseDTO {
   remember_days: number;
   session_token: string | null;
   expires_at: string | null;
+  config_store_backend?: 'd1' | 'durable_object' | 'memory' | 'none';
+  database_configured?: boolean;
   message?: string;
 }
 
@@ -170,6 +185,105 @@ export interface TestLlmResponseDTO {
     error?: string;
   };
   message: string;
+}
+
+export interface TestImageConfigResponseDTO {
+  ok: boolean;
+  r2: {
+    bound: boolean;
+    ok: boolean;
+    latency_ms: number;
+    error?: string;
+  };
+  sophnet: {
+    ok: boolean;
+    base_url: string;
+    model: string;
+    has_api_key: boolean;
+    error?: string;
+  };
+  public_url_mode: 'r2_public_domain' | 'worker_direct';
+  message: string;
+}
+
+export interface UploadedReferenceImageDTO {
+  status: string;
+  r2_key: string;
+  url: string;
+  storage_backend: 'r2';
+  url_mode: 'r2_public_domain' | 'worker_direct';
+  content_type: string;
+  size_bytes: number;
+  group_id: string;
+  created_at: string;
+}
+
+export interface GeneratedImageDTO {
+  r2_key: string;
+  url: string;
+  content_type: string;
+  size_bytes: number;
+  size?: string | null;
+  group_id: string;
+  model: string | null;
+  prompt: string | null;
+  orig_prompt?: string | null;
+  task_id: string | null;
+  image_index?: number;
+  created_at: string | null;
+  storage_backend?: 'r2';
+  url_mode?: 'r2_public_domain' | 'worker_direct';
+}
+
+export interface GenerateImageRequestDTO {
+  prompt: string;
+  mode?: 'text_to_image' | 'image_to_image';
+  model?: string;
+  negative_prompt?: string;
+  reference_images?: string[];
+  size?: string;
+  n?: number;
+  seed?: number;
+  watermark?: boolean;
+  prompt_extend?: boolean;
+  group_id?: string;
+  wait?: boolean;
+}
+
+export interface CheckImageTaskRequestDTO {
+  task_id: string;
+  group_id?: string;
+  model?: string;
+  prompt?: string;
+  size?: string;
+  generation_mode?: 'text_to_image' | 'image_to_image';
+}
+
+export interface GenerateImageResponseDTO {
+  status: 'succeeded' | 'pending';
+  provider: 'sophnet';
+  api_mode: 'async_task' | 'volces_sync' | 'bailian_sync';
+  generation_mode: 'text_to_image' | 'image_to_image';
+  model: string;
+  group_id: string;
+  task_id: string | null;
+  task_status: string;
+  primary_url: string | null;
+  primary_r2_key: string | null;
+  images: GeneratedImageDTO[];
+  archived_count: number;
+  total_count: number;
+  remaining_count: number;
+  notes?: string[];
+  message: string;
+}
+
+export interface ListImagesResponseDTO {
+  r2_bound: boolean;
+  images: GeneratedImageDTO[];
+  truncated: boolean;
+  cursor: string | null;
+  message?: string;
 }
 
 export interface GraphNodeDTO {
@@ -391,33 +505,41 @@ export interface DesignBlueprintDTO {
   score?: number;
 }
 
+export interface LearningStatsDTO {
+  total_skills: number;
+  active_skills: number;
+  profile_traits: number;
+  session_digests: number;
+  active_pitfalls: number;
+  critical_pitfalls: number;
+  active_blueprints: number;
+  skills_needing_attention: Array<{
+    uuid: string;
+    group_id: string;
+    slug: string;
+    name: string;
+    version: number;
+    use_count: number;
+    failure_count: number;
+    success_rate: number;
+  }>;
+}
+
 export interface LearningOverviewDTO {
   group_ids: string[];
-  stats: {
-    total_skills: number;
-    active_skills: number;
-    profile_traits: number;
-    session_digests: number;
-    active_pitfalls: number;
-    critical_pitfalls: number;
-    active_blueprints: number;
-    skills_needing_attention: Array<{
-      uuid: string;
-      group_id: string;
-      slug: string;
-      name: string;
-      version: number;
-      use_count: number;
-      failure_count: number;
-      success_rate: number;
-    }>;
-  };
+  stats: LearningStatsDTO;
   skills_total?: number;
   skills: SkillDTO[];
   profile: UserProfileTraitDTO[];
   sessions: SessionDigestDTO[];
   pitfalls: PitfallDTO[];
   blueprints: DesignBlueprintDTO[];
+}
+
+export interface ConsoleBootstrapDTO {
+  status: StatusPayload;
+  snapshot: GraphSnapshotDTO;
+  learning_stats: LearningStatsDTO;
 }
 
 export interface EntityMergeResultDTO {
@@ -597,7 +719,11 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
     headers.set(PASSCODE_SESSION_HEADER, passcodeSession.token);
   }
   const res = await fetch(path, { credentials: 'same-origin', ...init, headers });
-  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+    details?: Array<{ path?: string; message?: string }>;
+  } & T;
   if (!res.ok) {
     if (res.status === 401 && data.code === 'PASSCODE_REQUIRED') {
       clearStoredPasscodeSession();
@@ -605,7 +731,13 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
     } else if (res.status === 401 && data.code === 'API_TOKEN_REQUIRED') {
       onPasscodeRequiredCallback?.('api_token');
     }
-    throw new ApiError(data.error || `HTTP ${res.status} ${res.statusText}`, res.status, data.code);
+    const detailMsg = data.details?.[0]?.message;
+    const baseMsg = data.error || `HTTP ${res.status} ${res.statusText}`;
+    throw new ApiError(
+      detailMsg && !baseMsg.includes(detailMsg) ? `${baseMsg}：${detailMsg}` : baseMsg,
+      res.status,
+      data.code,
+    );
   }
   return data;
 }
@@ -634,6 +766,16 @@ export const api = {
       token,
     ),
   getStatus: (token?: string) => apiFetch<StatusPayload>('/api/status', {}, token),
+  getBootstrap: (
+    groupId: string,
+    options?: { limit?: number; episode_limit?: number; include_global?: boolean; token?: string },
+  ) => {
+    const qs = new URLSearchParams({ group_id: groupId });
+    if (options?.limit !== undefined) qs.set('limit', String(options.limit));
+    if (options?.episode_limit !== undefined) qs.set('episode_limit', String(options.episode_limit));
+    if (options?.include_global === false) qs.set('include_global', 'false');
+    return apiFetch<ConsoleBootstrapDTO>(`/api/bootstrap?${qs.toString()}`, {}, options?.token);
+  },
   getConfig: (token?: string) => apiFetch<RuntimeConfigDTO>('/api/config', {}, token),
   saveConfig: (payload: Record<string, unknown>, token?: string) =>
     apiFetch<{
@@ -656,6 +798,49 @@ export const api = {
     apiFetch<TestLlmResponseDTO>(
       '/api/config/test-llm',
       { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
+  testImageConfig: (payload: Record<string, unknown>, token?: string) =>
+    apiFetch<TestImageConfigResponseDTO>(
+      '/api/config/test-image',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
+  listImages: (groupId?: string, limit = 24, cursor?: string, token?: string) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (groupId && groupId !== '__all__') qs.set('group_id', groupId);
+    if (cursor) qs.set('cursor', cursor);
+    return apiFetch<ListImagesResponseDTO>(`/api/images?${qs.toString()}`, {}, token);
+  },
+  uploadReferenceImage: (file: File | Blob, groupId?: string, token?: string) => {
+    const qs = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    const contentType = file.type && file.type.startsWith('image/') ? file.type : 'application/octet-stream';
+    return apiFetch<UploadedReferenceImageDTO>(
+      `/api/images/reference${qs}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': contentType },
+        body: file,
+      },
+      token,
+    );
+  },
+  generateImage: (payload: GenerateImageRequestDTO, token?: string) =>
+    apiFetch<GenerateImageResponseDTO>(
+      '/api/images/generate',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
+  checkImageTask: (payload: CheckImageTaskRequestDTO, token?: string) =>
+    apiFetch<GenerateImageResponseDTO>(
+      '/api/images/task',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
+  deleteImage: (key: string, token?: string) =>
+    apiFetch<{ status: string; deleted: boolean; key: string; group_id: string; message: string }>(
+      `/api/images?key=${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
       token,
     ),
   initSchema: (token?: string) =>
@@ -794,7 +979,9 @@ export const api = {
     ),
   getLearningOverview: (
     groupId: string,
-    tokenOrOpts?: string | { skills_limit?: number; skills_offset?: number; token?: string },
+    tokenOrOpts?:
+      | string
+      | { skills_limit?: number; skills_offset?: number; include_history?: boolean; token?: string },
   ) => {
     const qs = new URLSearchParams({ group_id: groupId });
     let token: string | undefined;
@@ -803,6 +990,7 @@ export const api = {
     } else if (tokenOrOpts) {
       if (tokenOrOpts.skills_limit) qs.set('skills_limit', String(tokenOrOpts.skills_limit));
       if (tokenOrOpts.skills_offset) qs.set('skills_offset', String(tokenOrOpts.skills_offset));
+      if (tokenOrOpts.include_history === false) qs.set('include_history', 'false');
       token = tokenOrOpts.token;
     }
     return apiFetch<LearningOverviewDTO>(`/api/learning/overview?${qs.toString()}`, {}, token);
