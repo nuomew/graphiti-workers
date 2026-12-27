@@ -620,7 +620,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
   it('runs the full Hermes-style Learning Loop via MCP tools and REST API (skill evolution, nudges, profile, session search)', async () => {
     const driver = new InMemoryMySQL57Driver();
     const app = createApp({ driver, llmClient: new MockLLM(), embedder: new MockEmbedder() });
-    const env: Env = { DEFAULT_GROUP_ID: 'demo-app' };
+    const env: Env = { DEFAULT_GROUP_ID: 'graphiti-mcp' };
 
     const invokeTool = async (name: string, args: Record<string, unknown> = {}) => {
       const res = await callMcpJsonRpc(app, env, {
@@ -635,7 +635,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     };
 
     // 1. Empty user profile returns a nudge
-    const emptyProfile = await invokeTool('get_user_profile', { group_ids: 'demo-app' });
+    const emptyProfile = await invokeTool('get_user_profile', { group_ids: 'graphiti-mcp' });
     expect((emptyProfile.traits as unknown[]).length).toBe(0);
     expect(String(emptyProfile.nudge)).toContain('upsert_user_profile');
 
@@ -668,14 +668,14 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
         },
       ],
     });
-    const profRes = await invokeTool('get_user_profile', { group_ids: 'demo-app' });
+    const profRes = await invokeTool('get_user_profile', { group_ids: 'graphiti-mcp' });
     const traits = profRes.traits as Array<{ trait_key: string; evidence_count: number }>;
     expect(traits.length).toBe(2);
     expect(traits.find((t) => t.trait_key === 'language')?.evidence_count).toBe(2);
 
     // 3. Create skill v1 -> record failures -> receive nudge -> evolve to v2 (resets failure count & preserves history)
     const createdSkill = await invokeTool('upsert_skill', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'CF Workers MySQL57 Deploy',
       name: 'Cloudflare Workers MySQL 5.7 Deploy',
       description: 'Deploy Graphiti Workers safely with MySQL 5.7 schema',
@@ -707,14 +707,14 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     // Search skills surfaces attention nudge before evolution
     const searchBefore = await invokeTool('search_skills', {
       query: 'Cloudflare MySQL deploy',
-      group_ids: 'demo-app',
+      group_ids: 'graphiti-mcp',
     });
     expect((searchBefore.skills as unknown[]).length).toBe(1);
     expect((searchBefore.nudges as string[]).length).toBe(1);
 
     // Evolve skill to v2 with updated content -> history keeps v1, failure_count resets to 0
     const evolved = await invokeTool('upsert_skill', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'cf-workers-mysql57-deploy',
       name: 'Cloudflare Workers MySQL 5.7 Deploy',
       description: 'Deploy Graphiti Workers safely with MySQL 5.7 schema',
@@ -737,7 +737,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     // 4. Save session digest & search sessions (CJK + English)
     const savedSess = await invokeTool('save_session_digest', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       session_id: 'sess-2026-11-28',
       title: '内置学习闭环集成',
       summary: '新增云端技能库、用户画像与跨会话全文检索，适配 MySQL 5.7 与 Workers Free',
@@ -749,7 +749,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     const sessSearch = await invokeTool('search_sessions', {
       query: '学习闭环 MySQL',
-      group_ids: 'demo-app',
+      group_ids: 'graphiti-mcp',
     });
     expect((sessSearch.sessions as Array<{ session_id: string }>)[0]?.session_id).toBe(
       'sess-2026-11-28',
@@ -757,7 +757,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     // 5. Verify REST Console Learning API overview & mutations
     const overviewRes = await app.fetch(
-      new Request('http://localhost/api/learning/overview?group_id=demo-app'),
+      new Request('http://localhost/api/learning/overview?group_id=graphiti-mcp'),
       env,
     );
     expect(overviewRes.status).toBe(200);
@@ -777,7 +777,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     // 7. Engineering Compounding: record_pitfall (create + reinforce hit_count), record_design_blueprint (v1 -> v2), recall_guardrails & native MCP Prompts
     const pf1 = await invokeTool('record_pitfall', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'mysql57-utf8mb4-index-limit',
       title: 'MySQL 5.7 utf8mb4 767-byte InnoDB index limit',
       severity: 'critical',
@@ -792,7 +792,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect((pf1.pitfall as { hit_count: number }).hit_count).toBe(1);
 
     const pf2 = await invokeTool('record_pitfall', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'mysql57-utf8mb4-index-limit',
       title: 'MySQL 5.7 utf8mb4 767-byte InnoDB index limit',
       severity: 'critical',
@@ -806,7 +806,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect((pf2.pitfall as { hit_count: number }).hit_count).toBe(2);
 
     const bp1 = await invokeTool('record_design_blueprint', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'adr-mysql57-vector-blob',
       title: 'Store L2-normalized vectors in MEDIUMBLOB on MySQL 5.7',
       context: 'MySQL 5.7 lacks native VECTOR columns and external vector DBs add ops cost',
@@ -819,7 +819,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect((bp1.blueprint as { version: number }).version).toBe(1);
 
     const bp2 = await invokeTool('record_design_blueprint', {
-      group_id: 'demo-app',
+      group_id: 'graphiti-mcp',
       slug: 'adr-mysql57-vector-blob',
       title: 'Store L2-normalized vectors in MEDIUMBLOB on MySQL 5.7',
       context: 'MySQL 5.7 lacks native VECTOR columns',
@@ -833,7 +833,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     // Pre-flight recall_guardrails returns warnings, pitfalls, blueprints, skills, and profile constraints in one call
     const guardrails = await invokeTool('recall_guardrails', {
       task: 'Add new MySQL 5.7 schema table and vector search',
-      group_ids: 'demo-app',
+      group_ids: 'graphiti-mcp',
     });
     expect((guardrails.pitfalls as Array<{ slug: string }>)[0]?.slug).toBe(
       'mysql57-utf8mb4-index-limit',
@@ -864,7 +864,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       method: 'prompts/get',
       params: {
         name: 'architecture_blueprint_design',
-        arguments: { feature: 'New schema extension', group_id: 'demo-app' },
+        arguments: { feature: 'New schema extension', group_id: 'graphiti-mcp' },
       },
     });
     expect(promptGet.status).toBe(200);
@@ -876,7 +876,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
 
     // REST guardrails & overview include pitfalls + blueprints stats
     const overviewAfter = await app.fetch(
-      new Request('http://localhost/api/learning/overview?group_id=demo-app'),
+      new Request('http://localhost/api/learning/overview?group_id=graphiti-mcp'),
       env,
     );
     expect(overviewAfter.status).toBe(200);
@@ -895,7 +895,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       new Request('http://localhost/api/learning/guardrails/recall', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task: 'MySQL 5.7 schema', group_id: 'demo-app' }),
+        body: JSON.stringify({ task: 'MySQL 5.7 schema', group_id: 'graphiti-mcp' }),
       }),
       env,
     );
@@ -1321,7 +1321,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          group_id: 'custom-learning-group',
+          group_id: 'reverse-engineering',
           slug: 'android-reverse-engineering',
           name: 'Android Reverse Engineering',
           description: 'Decompile APKs and extract APIs with JADX',
@@ -1336,12 +1336,12 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     const groupsRes = await app.fetch(new Request('http://localhost/api/groups'), env);
     expect(groupsRes.status).toBe(200);
     const groupsJson = (await groupsRes.json()) as { groups: string[] };
-    expect(groupsJson.groups).toContain('custom-learning-group');
+    expect(groupsJson.groups).toContain('reverse-engineering');
 
     const statusRes = await app.fetch(new Request('http://localhost/api/status'), env);
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as { groups: string[] };
-    expect(statusJson.groups).toContain('custom-learning-group');
+    expect(statusJson.groups).toContain('reverse-engineering');
   });
 
   it('supports get_ingestion_job, delete_learning_record, recall_guardrails tags, and add_memory bounds via MCP', async () => {
@@ -4205,7 +4205,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       new Request('http://localhost/api/passcode', {
         method: 'PUT',
         headers: { ...adminHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: 'ConsolePass2026!', remember_days: 7 }),
+        body: JSON.stringify({ passcode: 'KnightPass2026!', remember_days: 7 }),
       }),
       env,
     );
@@ -4221,7 +4221,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       new Request('http://localhost/api/passcode/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: 'ConsolePass2026!' }),
+        body: JSON.stringify({ passcode: 'KnightPass2026!' }),
       }),
       env,
     );

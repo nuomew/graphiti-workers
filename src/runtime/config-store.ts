@@ -8,6 +8,7 @@
  */
 
 import { z } from 'zod';
+import { WORKERS_EMBEDDINGS, WORKERS_LLM_MODELS } from '../types/ai-models.js';
 import {
   type D1DatabaseLike,
   DEFAULT_SOPHNET_IMAGE_BASE_URL,
@@ -60,6 +61,7 @@ export function generateScopedApiToken(): string {
 }
 
 export interface StoredRuntimeConfig {
+  cf_analytics?: { account_id: string; token: string };
   mysql_host?: string;
   mysql_port?: number;
   mysql_user?: string;
@@ -69,6 +71,8 @@ export interface StoredRuntimeConfig {
 
   openai_base_url?: string;
   openai_api_key?: string;
+  llm_provider?: 'openai' | 'workers_ai';
+  workers_llm_model?: (typeof WORKERS_LLM_MODELS)[number];
   llm_model?: string;
   llm_small_model?: string;
   llm_temperature?: string;
@@ -78,6 +82,7 @@ export interface StoredRuntimeConfig {
   embedding_api_key?: string;
   embedding_model?: string;
   embedding_dim?: number;
+  alternate_embedding?: { model: string; dim: number };
 
   reranker_model?: string;
   default_group_id?: string;
@@ -143,7 +148,13 @@ const OptionalHttpUrlSchema = z
     { message: 'URL 仅支持不含内联凭据的 http(s):// 地址' },
   );
 
+export const analyticsCredentials = z.object({
+  account_id: z.string().trim().regex(/^[a-f0-9]{32}$/i),
+  token: z.string().trim().min(1).max(512).regex(/^\S+$/),
+}).strict();
+
 export const RuntimeConfigPatchSchema = z.object({
+  cf_analytics: analyticsCredentials.nullable().optional(),
   // Optional shorthand URI; if provided, parsed into host/port/user/password/database/ssl
   mysql_uri: z.string().max(2048).optional(),
   mysql_host: z.string().max(255).optional(),
@@ -158,6 +169,8 @@ export const RuntimeConfigPatchSchema = z.object({
   openai_base_url: z.string().max(512).optional(),
   openai_api_key: z.string().max(512).optional(),
   clear_openai_api_key: z.boolean().optional(),
+  llm_provider: z.enum(['openai', 'workers_ai']).optional(),
+  workers_llm_model: z.enum(WORKERS_LLM_MODELS).optional(),
   llm_model: z.string().max(128).optional(),
   llm_small_model: z.string().max(128).optional(),
   llm_temperature: z.string().max(16).optional(),
@@ -189,6 +202,7 @@ export const RuntimeConfigPatchSchema = z.object({
 export type RuntimeConfigPatch = z.infer<typeof RuntimeConfigPatchSchema>;
 
 export const StoredRuntimeConfigSnapshotSchema = z.object({
+  cf_analytics: analyticsCredentials.optional(),
   mysql_host: z.string().max(255).optional(),
   mysql_port: z.number().int().min(1).max(65535).optional(),
   mysql_user: z.string().max(128).optional(),
@@ -197,6 +211,8 @@ export const StoredRuntimeConfigSnapshotSchema = z.object({
   mysql_ssl: z.boolean().optional(),
   openai_base_url: z.string().max(512).optional(),
   openai_api_key: z.string().max(512).optional(),
+  llm_provider: z.enum(['openai', 'workers_ai']).optional(),
+  workers_llm_model: z.enum(WORKERS_LLM_MODELS).optional(),
   llm_model: z.string().max(128).optional(),
   llm_small_model: z.string().max(128).optional(),
   llm_temperature: z.string().max(16).optional(),
@@ -205,6 +221,9 @@ export const StoredRuntimeConfigSnapshotSchema = z.object({
   embedding_api_key: z.string().max(512).optional(),
   embedding_model: z.string().max(128).optional(),
   embedding_dim: z.number().int().min(1).max(8192).optional(),
+  alternate_embedding: z.object({
+    model: z.string().max(128), dim: z.number().int().min(1).max(8192),
+  }).optional(),
   reranker_model: z.string().max(128).optional(),
   default_group_id: z.string().max(128).optional(),
   max_vector_scan_rows: z.number().int().min(100).max(100000).optional(),
@@ -385,6 +404,9 @@ export function mergeStoredConfig(
 ): StoredRuntimeConfig {
   const next: StoredRuntimeConfig = { ...current };
 
+  if (patch.cf_analytics === null) delete next.cf_analytics;
+  else if (patch.cf_analytics) next.cf_analytics = patch.cf_analytics;
+
   const clearingMysqlOnly =
     Boolean(patch.clear_mysql_config) && !patch.mysql_uri?.trim() && !patch.mysql_host?.trim();
   if (patch.clear_mysql_config) {
@@ -441,6 +463,8 @@ export function mergeStoredConfig(
   } else if (patch.openai_api_key !== undefined && patch.openai_api_key.trim().length > 0) {
     next.openai_api_key = patch.openai_api_key.trim();
   }
+  if (patch.llm_provider !== undefined) next.llm_provider = patch.llm_provider;
+  if (patch.workers_llm_model !== undefined) next.workers_llm_model = patch.workers_llm_model;
   if (patch.llm_model !== undefined) {
     const v = patch.llm_model.trim();
     if (v) next.llm_model = v;
@@ -457,6 +481,14 @@ export function mergeStoredConfig(
     else delete next.llm_temperature;
   }
 
+  if (patch.embedder_provider !== undefined && patch.embedder_provider !== (current.embedder_provider ?? 'openai')) {
+    // Swap only the model and dimension. Credentials stay with the OpenAI endpoint.
+    const alternate = current.alternate_embedding;
+    next.alternate_embedding = current.embedding_model && current.embedding_dim
+      ? { model: current.embedding_model, dim: current.embedding_dim } : undefined;
+    next.embedding_model = alternate?.model;
+    next.embedding_dim = alternate?.dim;
+  }
   if (patch.embedder_provider !== undefined) next.embedder_provider = patch.embedder_provider;
   if (patch.embedding_base_url !== undefined) {
     const v = patch.embedding_base_url.trim();
@@ -1451,6 +1483,10 @@ export function mergeRuntimeConfigWithEnv(
     : 'none',
 ): EffectiveEnvResolution {
   const effective: Env = { ...baseEnv };
+  if (stored.cf_analytics) {
+    effective.CF_ACCOUNT_ID = stored.cf_analytics.account_id;
+    effective.CF_ANALYTICS_TOKEN = stored.cf_analytics.token;
+  }
 
   // Console-configured MySQL overrides MYSQL_URI secret, while Hyperdrive binding remains top priority if attached
   const hasConsoleMysql = Boolean(stored.mysql_host?.trim());
@@ -1493,6 +1529,24 @@ export function mergeRuntimeConfigWithEnv(
   if (stored.embedding_api_key) effective.EMBEDDING_API_KEY = stored.embedding_api_key;
   if (stored.embedding_model) effective.EMBEDDING_MODEL = stored.embedding_model;
   if (stored.embedding_dim !== undefined) effective.EMBEDDING_DIM = String(stored.embedding_dim);
+
+  // Shipped Wrangler defaults include OpenAI model names even on an empty install.
+  const freshLlm = effective.AI && !effective.OPENAI_API_KEY?.trim() &&
+    !stored.llm_model && !stored.llm_small_model && !stored.openai_base_url;
+  effective.LLM_PROVIDER = stored.llm_provider ?? baseEnv.LLM_PROVIDER ?? (freshLlm ? 'workers_ai' : 'openai');
+  effective.WORKERS_LLM_MODEL = stored.workers_llm_model ?? baseEnv.WORKERS_LLM_MODEL ?? WORKERS_LLM_MODELS[0];
+  if (effective.AI && !stored.embedder_provider && !stored.embedding_model && !stored.embedding_dim &&
+      !stored.embedding_base_url && !effective.EMBEDDING_API_KEY?.trim() && !effective.OPENAI_API_KEY?.trim() &&
+      (!baseEnv.EMBEDDING_MODEL || baseEnv.EMBEDDING_MODEL === 'text-embedding-3-small')) {
+    effective.EMBEDDER_PROVIDER = 'workers_ai';
+  }
+  if (effective.EMBEDDER_PROVIDER === 'workers_ai') {
+    if (!stored.embedding_model && !effective.EMBEDDING_MODEL?.startsWith('@')) {
+      effective.EMBEDDING_MODEL = WORKERS_EMBEDDINGS[0].model;
+    }
+    const preset = WORKERS_EMBEDDINGS.find((item) => item.model === effective.EMBEDDING_MODEL);
+    if (preset) effective.EMBEDDING_DIM = String(preset.dim);
+  }
 
   if (stored.reranker_model) effective.RERANKER_MODEL = stored.reranker_model;
   if (stored.default_group_id) effective.DEFAULT_GROUP_ID = stored.default_group_id;
@@ -1559,8 +1613,11 @@ export interface PublicRuntimeConfigDTO {
 
   openai_base_url: string;
   has_openai_api_key: boolean;
+  cf_analytics_source: 'console' | 'env' | 'none';
   openai_api_key_source: 'env' | 'console' | 'none';
   openai_api_key_hint: string | null;
+  llm_provider: 'openai' | 'workers_ai';
+  workers_llm_model: string;
   llm_model: string;
   llm_small_model: string;
   llm_temperature: string;
@@ -1573,6 +1630,7 @@ export interface PublicRuntimeConfigDTO {
   embedding_api_key_hint: string | null;
   embedding_model: string;
   embedding_dim: number;
+  alternate_embedding?: { model: string; dim: number };
 
   reranker_model: string;
   default_group_id: string;
@@ -1635,8 +1693,12 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
 
     openai_base_url: res.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
     has_openai_api_key: Boolean(res.env.OPENAI_API_KEY?.trim()),
+    cf_analytics_source: res.stored.cf_analytics ? 'console' :
+      res.env.CF_ACCOUNT_ID && res.env.CF_ANALYTICS_TOKEN ? 'env' : 'none',
     openai_api_key_source: res.openaiApiKeySource,
     openai_api_key_hint: maskSecretHint(res.env.OPENAI_API_KEY?.trim()),
+    llm_provider: res.env.LLM_PROVIDER ?? 'openai',
+    workers_llm_model: res.env.WORKERS_LLM_MODEL ?? WORKERS_LLM_MODELS[0],
     llm_model: res.env.LLM_MODEL ?? 'gpt-4.1-mini',
     llm_small_model: res.env.LLM_SMALL_MODEL ?? 'gpt-4.1-nano',
     llm_temperature: res.env.LLM_TEMPERATURE ?? '0.1',
@@ -1649,6 +1711,7 @@ export function toPublicRuntimeConfig(res: EffectiveEnvResolution): PublicRuntim
     embedding_api_key_hint: maskSecretHint(res.env.EMBEDDING_API_KEY?.trim()),
     embedding_model: res.env.EMBEDDING_MODEL ?? 'text-embedding-3-small',
     embedding_dim: Number.parseInt(res.env.EMBEDDING_DIM ?? '1536', 10) || 1536,
+    alternate_embedding: res.stored.alternate_embedding,
 
     reranker_model: res.env.RERANKER_MODEL ?? '',
     default_group_id: res.env.DEFAULT_GROUP_ID ?? 'main',

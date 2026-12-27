@@ -13,9 +13,10 @@ import {
   type WorkflowStep,
 } from 'cloudflare:workers';
 import { GraphitiEngine } from '../core/graphiti.js';
+import { accountQuota, AccountQuotaStore } from './account-quota.js';
 import { createDriverFromEnv } from '../driver/index.js';
-import { createEmbedderFromEnv } from '../llm/embedder.js';
-import { createLLMClientFromEnv } from '../llm/openai-llm.js';
+import { createEmbedderFromEnv, hasEmbedder } from '../llm/embedder.js';
+import { createLLMClientFromEnv, hasLLM } from '../llm/openai-llm.js';
 import { createRerankerFromEnv } from '../llm/reranker.js';
 import type {
   CommunityBuildJobParams,
@@ -24,6 +25,7 @@ import type {
 } from '../types/env.js';
 import {
   AiUsageDeltaSchema,
+  analyticsCredentials,
   DurableObjectSqlConfigStore,
   getCurrentUtcDate,
   PasscodeConfigPatchSchema,
@@ -47,9 +49,11 @@ import {
 export class GroupSerialQueueDO extends DurableObject<Env> {
   private readonly controller: GroupSerialQueueController;
   private readonly configStore: DurableObjectSqlConfigStore;
+  private readonly quota: AccountQuotaStore;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.quota = new AccountQuotaStore(ctx.storage.kv);
     const sql = ctx.storage.sql as unknown as CfSqlStorageLike;
     const store = new DurableObjectSqlQueueStore(sql);
     this.configStore = new DurableObjectSqlConfigStore(sql);
@@ -85,6 +89,11 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     try {
+      if (request.method === 'POST' && ['/account-quota/sync', '/account-quota/read'].includes(url.pathname)) {
+        const credentials = analyticsCredentials.parse(await request.json());
+        return Response.json(await this.quota.load(credentials, url.pathname.endsWith('/sync')));
+      }
+
       if (request.method === 'GET' && url.pathname === '/runtime-config') {
         return Response.json({ config: this.configStore.getSync() });
       }
@@ -165,11 +174,8 @@ function buildWorkflowDeps(baseEnv: Env): WorkflowRuntimeDeps {
       const resolved = await resolveEffectiveEnv(baseEnv);
       const env = resolved.env;
       const driver = createDriverFromEnv(env);
-      const llmClient = env.OPENAI_API_KEY ? createLLMClientFromEnv(env) : null;
-      const embedder =
-        (env.EMBEDDER_PROVIDER === 'workers_ai' && env.AI) || env.EMBEDDING_API_KEY || env.OPENAI_API_KEY
-          ? createEmbedderFromEnv(env)
-          : null;
+      const llmClient = hasLLM(env) ? createLLMClientFromEnv(env) : null;
+      const embedder = hasEmbedder(env) ? createEmbedderFromEnv(env) : null;
       const crossEncoder = llmClient ? createRerankerFromEnv(env, llmClient) : null;
       const engine = new GraphitiEngine({ driver, llmClient, embedder, crossEncoder });
       return {
@@ -189,6 +195,14 @@ function buildWorkflowDeps(baseEnv: Env): WorkflowRuntimeDeps {
   };
 }
 
+async function syncCompletedUsage(step: WorkflowStep, env: Env) {
+  await step.do('sync-account-usage', { retries: { limit: 0, delay: '1 second' } }, async () => {
+    const resolved = await resolveEffectiveEnv(env);
+    await accountQuota(resolved.env, 'sync');
+    return true;
+  }).catch(() => undefined);
+}
+
 export class EpisodeIngestionWorkflow extends WorkflowEntrypoint<Env, EpisodeIngestionJobParams> {
   override async run(
     event: WorkflowEvent<EpisodeIngestionJobParams>,
@@ -201,7 +215,7 @@ export class EpisodeIngestionWorkflow extends WorkflowEntrypoint<Env, EpisodeIng
           step.do(name, fn as unknown as () => Promise<Rpc.Serializable<T>>) as Promise<T>,
       },
       buildWorkflowDeps(this.env),
-    );
+    ).finally(() => syncCompletedUsage(step, this.env));
   }
 }
 
@@ -217,6 +231,6 @@ export class CommunityBuildWorkflow extends WorkflowEntrypoint<Env, CommunityBui
           step.do(name, fn as unknown as () => Promise<Rpc.Serializable<T>>) as Promise<T>,
       },
       buildWorkflowDeps(this.env),
-    );
+    ).finally(() => syncCompletedUsage(step, this.env));
   }
 }

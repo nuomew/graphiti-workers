@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { WORKERS_EMBEDDINGS, WORKERS_LLM_MODELS } from '../../../src/types/ai-models.js';
 import {
   Activity,
   ArrowRight,
@@ -88,12 +89,8 @@ const DB_SOURCE_LABEL: Record<RuntimeConfigDTO['database_source'], string> = {
   none: '未配置',
 };
 
-const WORKERS_AI_EMBEDDING_PRESETS: Array<{ model: string; dim: number; label: string }> = [
-  { model: '@cf/baai/bge-m3', dim: 1024, label: '@cf/baai/bge-m3（1024 维 · 中英多语言推荐）' },
-  { model: '@cf/baai/bge-large-en-v1.5', dim: 1024, label: '@cf/baai/bge-large-en-v1.5（1024 维 · 英文高精度）' },
-  { model: '@cf/baai/bge-base-en-v1.5', dim: 768, label: '@cf/baai/bge-base-en-v1.5（768 维 · 轻量英文）' },
-  { model: '@cf/baai/bge-small-en-v1.5', dim: 384, label: '@cf/baai/bge-small-en-v1.5（384 维 · 极速省空间）' },
-];
+const EMBEDDING_LABELS = ['BGE-M3 · 多语言推荐', 'BGE Large · 英文高精度', 'BGE Base · 英文均衡', 'BGE Small · 英文轻量'];
+const LLM_LABELS = ['Gemma 4 26B A4B · 推荐省额度', 'Qwen3.8 27B · 中文推理'];
 
 const SOPHNET_IMAGE_MODEL_PRESETS: Array<{
   model: string;
@@ -1373,7 +1370,7 @@ export const IngestView: React.FC<IngestViewProps> = ({
                     style={{ minHeight: 160 }}
                     value={epBody}
                     onChange={(e) => setEpBody(e.target.value)}
-                    placeholder="写下想让 Astra 牢记在云端图谱中的事实、决策或排障要点..."
+                    placeholder="写下想让小樱牢记在云端图谱中的事实、决策或排障要点..."
                     required
                   />
                   {!epAutoChunk && epBody.trim().length > 420 && (
@@ -1804,9 +1801,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState('https://api.openai.com/v1');
   const [openaiApiKey, setOpenaiApiKey] = useState('');
+  const [analyticsId, setAnalyticsId] = useState('');
+  const [analyticsToken, setAnalyticsToken] = useState('');
+  const [disconnectAnalytics, setDisconnectAnalytics] = useState(false);
+  const [llmProvider, setLlmProvider] = useState<'workers_ai' | 'openai'>('workers_ai');
+  const [workersLlm, setWorkersLlm] = useState<string>(WORKERS_LLM_MODELS[0]);
+  const [workersEmbedding, setWorkersEmbedding] = useState<string>(WORKERS_EMBEDDINGS[0].model);
+  const [showMainKey, setShowMainKey] = useState(false);
+  const [showEmbedKey, setShowEmbedKey] = useState(false);
   const [llmModel, setLlmModel] = useState('gpt-4.1-mini');
   const [llmSmallModel, setLlmSmallModel] = useState('gpt-4.1-nano');
-  const [embedderProvider, setEmbedderProvider] = useState<'openai' | 'workers_ai'>('openai');
+  const [embedderProvider, setEmbedderProvider] = useState<'openai' | 'workers_ai'>('workers_ai');
   const [embeddingBaseUrl, setEmbeddingBaseUrl] = useState('');
   const [embeddingApiKey, setEmbeddingApiKey] = useState('');
   const [embeddingModel, setEmbeddingModel] = useState('text-embedding-3-small');
@@ -1979,12 +1984,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setMysqlDatabase(cfg.mysql_database || '');
     setMysqlSsl(Boolean(cfg.mysql_ssl));
     setOpenaiBaseUrl(cfg.openai_base_url || 'https://api.openai.com/v1');
+    setLlmProvider(cfg.llm_provider ?? 'openai');
+    setWorkersLlm(cfg.workers_llm_model || WORKERS_LLM_MODELS[0]);
+    setShowMainKey(false);
+    setShowEmbedKey(false);
     setLlmModel(cfg.llm_model || 'gpt-4.1-mini');
     setLlmSmallModel(cfg.llm_small_model || 'gpt-4.1-nano');
     setEmbedderProvider(cfg.embedder_provider || 'openai');
     setEmbeddingBaseUrl(cfg.embedding_base_url || '');
-    setEmbeddingModel(cfg.embedding_model || 'text-embedding-3-small');
-    setEmbeddingDim(String(cfg.embedding_dim || 1536));
+    if (cfg.embedder_provider === 'workers_ai') {
+      setWorkersEmbedding(cfg.embedding_model || WORKERS_EMBEDDINGS[0].model);
+      if (cfg.alternate_embedding) {
+        setEmbeddingModel(cfg.alternate_embedding.model);
+        setEmbeddingDim(String(cfg.alternate_embedding.dim));
+      }
+    } else {
+      if (cfg.alternate_embedding) setWorkersEmbedding(cfg.alternate_embedding.model);
+      setEmbeddingModel(cfg.embedding_model || 'text-embedding-3-small');
+      setEmbeddingDim(String(cfg.embedding_dim || 1536));
+    }
     setImageApiBaseUrl(
       cfg.image_api_base_url || 'https://www.sophnet.com/api/open-apis/projects/easyllms',
     );
@@ -2208,21 +2226,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const workersChat = llmProvider === 'workers_ai';
+  const workersVectors = embedderProvider === 'workers_ai';
+  const usesWorkers = workersChat || workersVectors;
+  const missingBinding = usesWorkers && runtimeCfg && !runtimeCfg.workers_ai_bound;
+  const modelDisabled = busy || !runtimeCfg || Boolean(missingBinding);
+  const vectorPreset = WORKERS_EMBEDDINGS.find(p => p.model === workersEmbedding);
+  const modelPayload = () => ({
+    llm_provider: llmProvider,
+    ...(workersChat ? { workers_llm_model: workersLlm } : {
+      openai_base_url: openaiBaseUrl.trim(),
+      ...(openaiApiKey.trim() ? { openai_api_key: openaiApiKey.trim() } : {}),
+      llm_model: llmModel.trim(),
+      llm_small_model: llmSmallModel.trim(),
+    }),
+    embedder_provider: embedderProvider,
+    ...(workersVectors ? {
+      embedding_model: workersEmbedding,
+      embedding_dim: vectorPreset?.dim ?? (runtimeCfg?.embedder_provider === 'workers_ai'
+        ? runtimeCfg.embedding_dim : runtimeCfg?.alternate_embedding?.dim),
+    } : {
+      embedding_base_url: embeddingBaseUrl.trim(),
+      ...(embeddingApiKey.trim() ? { embedding_api_key: embeddingApiKey.trim() } : {}),
+      embedding_model: embeddingModel.trim(),
+      embedding_dim: Number.parseInt(embeddingDim, 10) || 1536,
+    }),
+  });
+
   const handleTestLlm = async () => {
+    if (modelDisabled) return;
     setBusy(true);
     setPendingAction('test-llm');
     setLlmFeedback({ kind: 'loading', lines: ['正在探测对话与向量模型连通性...'] });
     try {
-      const res = await api.testLlm({
-        openai_base_url: openaiBaseUrl.trim() || undefined,
-        openai_api_key: openaiApiKey.trim() || undefined,
-        llm_model: llmModel.trim() || undefined,
-        embedder_provider: embedderProvider,
-        embedding_base_url: embeddingBaseUrl.trim() || undefined,
-        embedding_api_key: embeddingApiKey.trim() || undefined,
-        embedding_model: embeddingModel.trim() || undefined,
-        embedding_dim: Number.parseInt(embeddingDim, 10) || 1536,
-      });
+      const res = await api.testLlm(modelPayload());
       const lines = [
         res.llm.ok
           ? `✔ 对话模型 [${res.llm.model}] 正常（${res.llm.latency_ms} ms）`
@@ -2247,25 +2284,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSaveLlm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (modelDisabled) return;
     setBusy(true);
     setPendingAction('save-llm');
     setLlmFeedback({ kind: 'loading', lines: ['正在保存模型与向量引擎配置...'] });
     try {
+      const updateAnalytics = Boolean(analyticsId.trim() || analyticsToken.trim());
+      if (!disconnectAnalytics && updateAnalytics &&
+          (!/^[0-9a-f]{32}$/i.test(analyticsId.trim()) || !analyticsToken.trim())) {
+        throw new Error('请同时填写 32 位 Cloudflare 账户 ID 和只读分析令牌');
+      }
       const res = await api.saveConfig({
-        openai_base_url: openaiBaseUrl.trim(),
-        ...(openaiApiKey.trim() ? { openai_api_key: openaiApiKey.trim() } : {}),
-        llm_model: llmModel.trim(),
-        llm_small_model: llmSmallModel.trim(),
-        embedder_provider: embedderProvider,
-        embedding_base_url: embeddingBaseUrl.trim(),
-        ...(embeddingApiKey.trim() ? { embedding_api_key: embeddingApiKey.trim() } : {}),
-        embedding_model: embeddingModel.trim(),
-        embedding_dim: Number.parseInt(embeddingDim, 10) || 1536,
+        ...modelPayload(),
+        cf_analytics: disconnectAnalytics ? null : updateAnalytics ?
+          { account_id: analyticsId.trim(), token: analyticsToken.trim() } : undefined,
       });
+      setAnalyticsId('');
+      setAnalyticsToken('');
+      setDisconnectAnalytics(false);
       applyRuntimeConfig(res.config);
       setOpenaiApiKey('');
       setEmbeddingApiKey('');
-      setLlmFeedback({ kind: 'ok', lines: ['✔ 模型与向量引擎配置已保存'] });
+      const saved = res.config;
+      setLlmFeedback({ kind: 'ok', lines: [
+        `✔ 已保存推理模型 ${saved.llm_provider === 'workers_ai' ? saved.workers_llm_model : saved.llm_model}`,
+        `✔ 向量模型 ${saved.embedding_model}（${saved.embedding_dim} 维）`,
+      ] });
       onNotify('ok', '模型配置已保存', res);
       await onMutated();
     } catch (err) {
@@ -2861,8 +2905,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     {
       id: 'llm',
       label: '大模型与 Workers AI',
-      sub: '推理与免费向量',
-      badge: runtimeCfg?.has_openai_api_key ? '就绪' : undefined,
+      sub: '推理与向量服务',
+      badge: (runtimeCfg?.llm_provider === 'workers_ai' ? runtimeCfg.workers_ai_bound : runtimeCfg?.has_openai_api_key) ? '就绪' : undefined,
       icon: Cpu,
     },
     {
@@ -3304,17 +3348,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {section === 'llm' && (
-              <form className="moe-subcard" onSubmit={handleSaveLlm}>
+              <form className="moe-subcard model-settings" onSubmit={handleSaveLlm} onChange={() => setLlmFeedback(null)}>
                 <div className="moe-subcard-head">
                   <div>
                     <div className="card-title">大模型与向量引擎</div>
-                    <div className="card-sub">支持任意 OpenAI 兼容接口 + Cloudflare Workers AI 每日免费向量</div>
+                    <div className="card-sub">{usesWorkers
+                      ? 'Workers AI 免填密钥，每日共享 10,000 Neurons 免费额度。付费计划超出后按量计费。'
+                      : '可分别设置推理和向量服务的 OpenAI 兼容接口。'}</div>
                   </div>
-                  <span className={`chip ${!runtimeCfg ? 'sky' : runtimeCfg.has_openai_api_key ? 'mint' : 'amber'}`}>
-                    {!runtimeCfg ? '读取中' : runtimeCfg.has_openai_api_key ? '密钥就绪' : '未填 Key'}
+                  <span className={`chip ${!runtimeCfg ? 'sky' : missingBinding ? 'amber' : 'mint'}`}>
+                    {!runtimeCfg ? '读取中' : usesWorkers ? (missingBinding ? '未绑定 AI' : '已绑定 AI') : 'OpenAI 兼容'}
                   </span>
                 </div>
+                {missingBinding && <div role="alert">请为当前 Worker 添加 AI 绑定，或改选 OpenAI 兼容接口。</div>}
+                <div className="grid-2">
+                  <label className="field">
+                    <span className="field-label">推理服务</span>
+                    <select name="llm_provider" className="select" disabled={busy || !runtimeCfg}
+                      value={llmProvider} onChange={e => {
+                        setLlmProvider(e.target.value === 'workers_ai' ? 'workers_ai' : 'openai');
+                        setShowMainKey(false);
+                      }}>
+                      <option value="workers_ai">Cloudflare Workers AI</option>
+                      <option value="openai">OpenAI 兼容接口</option>
+                    </select>
+                  </label>
+                  {workersChat && <label className="field">
+                    <span className="field-label">推荐推理模型</span>
+                    <select name="workers_llm_model" className="select" disabled={busy || !runtimeCfg}
+                      value={workersLlm} onChange={e => setWorkersLlm(e.target.value)}>
+                      {WORKERS_LLM_MODELS.map((model, i) => <option key={model} value={model}>{LLM_LABELS[i]}</option>)}
+                    </select>
+                  </label>}
+                </div>
 
+                {!workersChat && <details open onToggle={e => { if (!e.currentTarget.open) setShowMainKey(false); }}>
+                <summary className="field-label">OpenAI 推理配置</summary>
                 <div className="grid-2">
                   <div className="field">
                     <label className="field-label" htmlFor={openaiBaseUrlId}>
@@ -3341,11 +3410,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         name="openai_api_key"
                         autoComplete="new-password"
                         className="input"
-                        type="password"
+                        type={showMainKey ? 'text' : 'password'}
                         value={openaiApiKey}
                         onChange={(e) => setOpenaiApiKey(e.target.value)}
                         placeholder={runtimeCfg?.has_openai_api_key ? '留空保持不变' : 'sk-...'}
                       />
+                      <button className="btn-ghost btn-sm" type="button" aria-pressed={showMainKey}
+                        onClick={() => setShowMainKey(v => !v)}>{showMainKey ? '隐藏' : '显示'}</button>
                       {runtimeCfg?.openai_api_key_source === 'console' && (
                         <button
                           type="button"
@@ -3411,6 +3482,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                   </div>
                 </div>
+                </details>}
 
                 <div className="grid-2">
                   <div className="field">
@@ -3422,22 +3494,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       name="embedder_provider"
                       className="select"
                       value={embedderProvider}
+                      disabled={busy || !runtimeCfg}
                       onChange={(e) => {
-                        const next = e.target.value as 'openai' | 'workers_ai';
-                        setEmbedderProvider(next);
-                        if (next === 'workers_ai' && !embeddingModel.startsWith('@cf/')) {
-                          setEmbeddingModel('@cf/baai/bge-m3');
-                          setEmbeddingDim('1024');
-                        } else if (next === 'openai' && embeddingModel.startsWith('@cf/')) {
-                          setEmbeddingModel('text-embedding-3-small');
-                          setEmbeddingDim('1536');
-                        }
+                        setEmbedderProvider(e.target.value === 'workers_ai' ? 'workers_ai' : 'openai');
+                        setShowEmbedKey(false);
                       }}
                     >
+                      <option value="workers_ai">Cloudflare Workers AI</option>
                       <option value="openai">OpenAI 兼容接口</option>
-                      <option value="workers_ai">Cloudflare Workers AI（每日免费额度）</option>
                     </select>
                   </div>
+                  {workersVectors && <div className="field">
+                    <label className="field-label" htmlFor={workersAiPresetId}>推荐向量模型</label>
+                    <select id={workersAiPresetId} name="workers_ai_preset" className="select"
+                      disabled={busy || !runtimeCfg} value={workersEmbedding}
+                      onChange={e => setWorkersEmbedding(e.target.value)}>
+                      {!vectorPreset && <option value={workersEmbedding}>{workersEmbedding} · 当前配置</option>}
+                      {WORKERS_EMBEDDINGS.map((p, i) => (
+                        <option key={p.model} value={p.model}>{EMBEDDING_LABELS[i]} · {p.dim} 维</option>
+                      ))}
+                    </select>
+                  </div>}
+                </div>
+                {!workersVectors && <details open onToggle={e => { if (!e.currentTarget.open) setShowEmbedKey(false); }}>
+                <summary className="field-label">OpenAI 向量配置</summary>
+                <div className="grid-2">
                   <div className="field">
                     <label className="field-label" htmlFor={embedDimId}>
                       向量维度
@@ -3451,39 +3532,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onChange={(e) => setEmbeddingDim(e.target.value)}
                     />
                   </div>
-                </div>
-
-                {embedderProvider === 'workers_ai' && (
-                  <div className="field">
-                    <label className="field-label" htmlFor={workersAiPresetId}>
-                      Workers AI 推荐模型
-                    </label>
-                    <select
-                      id={workersAiPresetId}
-                      name="workers_ai_preset"
-                      className="select"
-                      value={
-                        WORKERS_AI_EMBEDDING_PRESETS.some((p) => p.model === embeddingModel)
-                          ? embeddingModel
-                          : '__custom__'
-                      }
-                      onChange={(e) => {
-                        const p = WORKERS_AI_EMBEDDING_PRESETS.find((x) => x.model === e.target.value);
-                        if (p) {
-                          setEmbeddingModel(p.model);
-                          setEmbeddingDim(String(p.dim));
-                        }
-                      }}
-                    >
-                      {WORKERS_AI_EMBEDDING_PRESETS.map((p) => (
-                        <option key={p.model} value={p.model}>
-                          {p.label}
-                        </option>
-                      ))}
-                      <option value="__custom__">自定义 @cf/... 模型</option>
-                    </select>
-                  </div>
-                )}
 
                 <div className="field">
                   <label className="field-label" htmlFor={embedModelId}>
@@ -3500,8 +3548,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onChange={(e) => setEmbeddingModel(e.target.value)}
                   />
                 </div>
+                </div>
 
-                {embedderProvider === 'openai' && (
                   <div className="grid-2">
                     <div className="field">
                       <label className="field-label" htmlFor={embedBaseUrlId}>
@@ -3529,11 +3577,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           name="embedding_api_key"
                           autoComplete="new-password"
                           className="input"
-                          type="password"
+                          type={showEmbedKey ? 'text' : 'password'}
                           value={embeddingApiKey}
                           onChange={(e) => setEmbeddingApiKey(e.target.value)}
-                          placeholder={runtimeCfg?.has_embedding_api_key ? '留空保持不变' : '默认复用主 API Key'}
+                          placeholder={runtimeCfg?.has_embedding_api_key ? '留空保持不变' :
+                            workersChat && !runtimeCfg?.has_openai_api_key ? '填写向量接口密钥' : '默认复用主 API Key'}
                         />
+                        <button className="btn-ghost btn-sm" type="button" aria-pressed={showEmbedKey}
+                          onClick={() => setShowEmbedKey(v => !v)}>{showEmbedKey ? '隐藏' : '显示'}</button>
                         {runtimeCfg?.embedding_api_key_source === 'console' && (
                           <button
                             type="button"
@@ -3566,13 +3617,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
                   </div>
-                )}
+                </details>}
 
+                <details>
+                  <summary className="field-label">
+                    Workers AI 账户用量 · {runtimeCfg?.cf_analytics_source === 'env' ? '服务端授权' :
+                      runtimeCfg?.cf_analytics_source === 'console' ? '已授权' : '未授权'}
+                  </summary>
+                  <p className="card-sub">保存时验证一次，此后每次 MCP 调用都会在服务端更新余量。留空保留已有授权。</p>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span className="field-label">Cloudflare 账户 ID</span>
+                      <input className="input mono" value={analyticsId} autoComplete="off" spellCheck={false}
+                        disabled={busy || disconnectAnalytics} placeholder="32 位账户 ID"
+                        onChange={e => setAnalyticsId(e.target.value)} />
+                    </label>
+                    <label className="field">
+                      <span className="field-label">只读令牌 · Account Analytics Read</span>
+                      <input className="input" value={analyticsToken} type="password" autoComplete="new-password"
+                        disabled={busy || disconnectAnalytics} placeholder="仅授予此账户的分析读取权限"
+                        onChange={e => setAnalyticsToken(e.target.value)} />
+                    </label>
+                  </div>
+                  {runtimeCfg?.cf_analytics_source === 'console' && <label className="field-label">
+                    <input type="checkbox" checked={disconnectAnalytics} disabled={busy}
+                      onChange={e => setDisconnectAnalytics(e.target.checked)} /> 保存时移除本程序中的账户授权
+                  </label>}
+                </details>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn-ghost" disabled={busy} onClick={() => void handleTestLlm()}>
+                  <button type="button" className="btn-ghost" disabled={modelDisabled} onClick={() => void handleTestLlm()}>
                     <CheckCircle2 size={14} /> {pendingAction === 'test-llm' ? '探测中...' : '测试模型连通性'}
                   </button>
-                  <button type="submit" className="btn-primary" disabled={busy}>
+                  <button type="submit" className="btn-primary" disabled={modelDisabled}>
                     <Sparkles size={14} /> 保存模型配置
                   </button>
                   <button
@@ -4836,7 +4912,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="input"
                         value={scopedLabel}
                         onChange={(e) => setScopedLabel(e.target.value)}
-                        placeholder="如：CI 只读巡检 / 日常聊天专用"
+                        placeholder="如：CI 只读巡检 / 后端服务专用"
                         required
                       />
                     </div>
@@ -4864,7 +4940,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="input mono"
                         value={scopedGroupsCsv}
                         onChange={(e) => setScopedGroupsCsv(e.target.value)}
-                        placeholder="main, my-app"
+                        placeholder="main, graphiti-mcp"
                       />
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

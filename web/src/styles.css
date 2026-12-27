@@ -522,6 +522,9 @@ body,
 
 .quota-row {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   justify-content: space-between;
   color: var(--text-secondary);
 }
@@ -856,6 +859,11 @@ body,
   line-height: 1.15;
 }
 
+.kpi-meta.quota-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .kpi-meta {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -934,6 +942,54 @@ body,
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
 }
+
+.sector-entry {
+  position: relative;
+  min-width: 0;
+}
+
+.sector-entry .schale-sector-card { width: 100%; }
+.sector-entry:has(.sector-remove) .sector-title { padding-right: 58px; }
+
+.sector-remove {
+  position: absolute;
+  right: 10px;
+  bottom: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 7px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.sector-remove:hover, .sector-remove:focus-visible {
+  background: #ffe9ee;
+  color: #a4183b;
+}
+
+.group-removal {
+  width: min(460px, 92vw);
+  max-height: 88vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: auto;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  color: var(--text-strong);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-modal);
+}
+
+.group-removal::backdrop { background: rgba(15, 33, 62, 0.45); }
+.group-removal h2 { font-size: 18px; }
+.group-removal p { margin: 12px 0; font-size: 14px; line-height: 1.6; }
+.group-removal .input-row { justify-content: flex-end; margin-top: 18px; }
 
 .schale-sector-card {
   position: relative;
@@ -2014,6 +2070,24 @@ body,
   resize: vertical;
   min-height: 92px;
   line-height: 1.55;
+}
+
+.model-settings summary {
+  cursor: pointer;
+  padding: 8px 0;
+}
+
+.model-settings details > .grid-2 + .grid-2 {
+  margin-top: 14px;
+}
+
+.model-settings .field,
+.model-settings .select {
+  min-width: 0;
+}
+
+.model-settings .feedback-box {
+  overflow-wrap: anywhere;
 }
 
 .grid-2 {

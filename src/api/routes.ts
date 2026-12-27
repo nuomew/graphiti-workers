@@ -5,6 +5,11 @@
 
 import { type Context, Hono } from 'hono';
 import { z } from 'zod';
+import { accountQuota, queryAccountQuota } from '../runtime/account-quota.js';
+import { RemovalCountsSchema } from '../types/group-removal.js';
+import { createLLMClientFromEnv, hasLLM } from '../llm/openai-llm.js';
+import { hasEmbedder } from '../llm/embedder.js';
+import { WORKERS_LLM_MODELS, WORKERS_EMBEDDINGS } from '../types/ai-models.js';
 import { exportBackupSnapshot, importBackupSnapshot } from '../core/backup.js';
 import {
   assertSafeExternalUrl,
@@ -205,6 +210,8 @@ const TestDbBodySchema = z.object({
 const TestLlmBodySchema = z.object({
   openai_base_url: z.string().max(512).optional(),
   openai_api_key: z.string().max(512).optional(),
+  llm_provider: z.enum(['openai', 'workers_ai']).optional(),
+  workers_llm_model: z.enum(WORKERS_LLM_MODELS).optional(),
   llm_model: z.string().max(128).optional(),
   embedder_provider: z.enum(['openai', 'workers_ai']).optional(),
   embedding_base_url: z.string().max(512).optional(),
@@ -357,6 +364,16 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
   // Runtime configuration endpoints (always available even before DB setup)
   // ---------------------------------------------------------------------------
 
+  api.get('/account-quota', async (c) => {
+    c.header('Cache-Control', 'no-store, private');
+    const auth = c.get('auth');
+    const { env } = c.get('resolvedEnv');
+    if (auth?.role !== 'admin' || (auth.principal !== 'console-passcode' && !env.API_AUTH_TOKEN?.trim())) {
+      return c.json({ error: '请使用管理员身份查看账户用量' }, 403);
+    }
+    return c.json(await accountQuota(env, 'read'));
+  });
+
   // Read sanitized runtime configuration (never returns plaintext secrets)
   api.get('/config', (c) => {
     const adminDenied = requireAdmin(c);
@@ -373,6 +390,19 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     c.header('Cache-Control', 'no-store, private');
     const resolved = c.get('resolvedEnv');
     const patch = RuntimeConfigPatchSchema.parse(await c.req.json());
+    if (patch.cf_analytics !== undefined) {
+      const origin = c.req.header('Origin');
+      if ((origin && origin !== new URL(c.req.url).origin) ||
+          (c.get('auth')?.principal !== 'console-passcode' && !resolved.env.API_AUTH_TOKEN?.trim())) {
+        return c.json({ error: '请使用管理员身份配置账户用量' }, 403);
+      }
+      if (patch.cf_analytics && (await queryAccountQuota(patch.cf_analytics)).state !== 'ready') {
+        return c.json({ error: '账户用量验证失败，请检查账户 ID、账户分析读取权限或稍后重试' }, 400);
+      }
+    }
+    if (!resolved.env.AI && (patch.llm_provider === 'workers_ai' || patch.embedder_provider === 'workers_ai')) {
+      return c.json({ error: '当前 Worker 未绑定 Workers AI' }, 400);
+    }
     let createdScopedToken:
       | {
           id: string;
@@ -856,7 +886,10 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       'https://api.openai.com/v1'
     ).replace(/\/+$/, '');
     const apiKey = body.openai_api_key?.trim() || resolved.env.OPENAI_API_KEY?.trim() || '';
-    const llmModel = body.llm_model?.trim() || resolved.env.LLM_MODEL?.trim() || 'gpt-4.1-mini';
+    const useWorkers = (body.llm_provider ?? (body.llm_model || body.openai_api_key ? 'openai' : resolved.env.LLM_PROVIDER)) === 'workers_ai';
+    const llmModel = useWorkers
+      ? body.workers_llm_model ?? resolved.env.WORKERS_LLM_MODEL ?? WORKERS_LLM_MODELS[0]
+      : body.llm_model?.trim() || resolved.env.LLM_MODEL?.trim() || 'gpt-4.1-mini';
 
     const embedderProvider =
       body.embedder_provider ??
@@ -870,12 +903,13 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       body.embedding_api_key?.trim() ||
       resolved.env.EMBEDDING_API_KEY?.trim() ||
       apiKey;
-    const embeddingModel =
-      body.embedding_model?.trim() ||
-      resolved.env.EMBEDDING_MODEL?.trim() ||
-      'text-embedding-3-small';
+    const sameProvider = embedderProvider === (resolved.env.EMBEDDER_PROVIDER ?? 'openai');
+    const embeddingModel = body.embedding_model?.trim() ||
+      (sameProvider && resolved.env.EMBEDDING_MODEL?.trim()) ||
+      (embedderProvider === 'workers_ai' ? WORKERS_EMBEDDINGS[0].model : 'text-embedding-3-small');
     const configuredDim =
       body.embedding_dim ??
+      (embedderProvider === 'workers_ai' ? WORKERS_EMBEDDINGS.find(p => p.model === embeddingModel)?.dim : undefined) ??
       (Number.parseInt(resolved.env.EMBEDDING_DIM ?? '1536', 10) || 1536);
 
     // 1. Test Chat LLM endpoint
@@ -886,6 +920,22 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       reply?: string;
       error?: string;
     }> => {
+      if (useWorkers) {
+        const start = Date.now();
+        try {
+          const client = createLLMClientFromEnv({
+            AI: resolved.env.AI, LLM_PROVIDER: 'workers_ai', WORKERS_LLM_MODEL: llmModel,
+          }, 0);
+          const reply = await client.generateJson({
+            messages: [{ role: 'user', content: 'Return {"reply":"OK"}' }],
+            schema: z.object({ reply: z.literal('OK') }), schemaName: 'probe', maxTokens: 256,
+          });
+          return { ok: true, model: llmModel, latency_ms: Date.now() - start, reply: reply.reply };
+        } catch (err) {
+          return { ok: false, model: llmModel, latency_ms: Date.now() - start,
+            error: redactErrorSecrets(err instanceof Error ? err.message : String(err)) };
+        }
+      }
       if (!apiKey) {
         return {
           ok: false,
@@ -1590,13 +1640,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const { resolved, svc, dbConnected, dbError, groups, workersAiQuota } = params;
     const defaultGroupId = getDefaultGroupId(resolved.env);
     const configured = Boolean(overrides?.driver || resolved.databaseSource !== 'none');
-    const llmConfigured = Boolean(svc?.engine.llmClient || resolved.env.OPENAI_API_KEY?.trim());
-    const embedderConfigured = Boolean(
-      svc?.engine.embedder ||
-        (resolved.env.EMBEDDER_PROVIDER === 'workers_ai' && resolved.env.AI) ||
-        resolved.env.EMBEDDING_API_KEY?.trim() ||
-        resolved.env.OPENAI_API_KEY?.trim(),
-    );
+    const llmConfigured = Boolean(svc?.engine.llmClient || hasLLM(resolved.env));
+    const embedderConfigured = Boolean(svc?.engine.embedder || hasEmbedder(resolved.env));
     return {
       status: dbConnected ? 'ok' : 'error',
       service: 'graphiti-workers-mysql57',
@@ -1609,7 +1654,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         error: dbError,
       },
       llm_configured: llmConfigured,
-      llm_model: svc?.engine.llmClient?.model ?? resolved.env.LLM_MODEL ?? null,
+      llm_model: svc?.engine.llmClient?.model ??
+        (resolved.env.LLM_PROVIDER === 'workers_ai' ? resolved.env.WORKERS_LLM_MODEL : resolved.env.LLM_MODEL) ?? null,
       embedder_configured: embedderConfigured,
       embedder_model: svc?.engine.embedder?.model ?? resolved.env.EMBEDDING_MODEL ?? null,
       image_gen_configured: Boolean(resolved.env.IMAGE_API_KEY?.trim() && resolved.env.IMAGE_BUCKET),
@@ -1842,6 +1888,44 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
       message: 'MySQL 5.7 全部 16 张图谱与学习闭环表及索引已初始化完成',
       provider: svc.driver.providerName,
     });
+  });
+
+  // Only an authenticated console session may remove an entire partition.
+  const groupTarget = z.string().min(1).max(128).refine(id => id.trim() === id && !/[\x00-\x1f\x7f]/.test(id));
+  const previewGroup = z.object({ group_id: groupTarget }).strict();
+  const confirmGroup = previewGroup.extend({ confirm: groupTarget, counts: RemovalCountsSchema });
+  api.on(['POST', 'DELETE'], '/groups/removal', async (c) => {
+    c.header('Cache-Control', 'no-store, private');
+    const auth = c.get('auth');
+    const origin = c.req.header('Origin');
+    if (auth?.principal !== 'console-passcode' || auth.role !== 'admin' || auth.blockDestructive ||
+        (origin && origin !== new URL(c.req.url).origin)) {
+      return c.json({ error: '仅限已通过网页口令验证的管理员操作' }, 403);
+    }
+    if (c.req.header('Content-Type')?.split(';')[0]?.trim() !== 'application/json') {
+      return c.json({ error: '需要 JSON 请求' }, 415);
+    }
+    const svc = requireService(c);
+    if (!svc) return c.json({ error: '数据库未连接' }, 503);
+    const raw: unknown = await c.req.json().catch(() => null);
+    const removal = c.req.method === 'DELETE' ? confirmGroup.safeParse(raw) : null;
+    const parsed = removal ?? previewGroup.safeParse(raw);
+    if (!parsed.success) return c.json({ error: '分区名或确认信息无效' }, 400);
+    const id = parsed.data.group_id;
+    if (['main', '__all__', svc.defaultGroupId.toLowerCase()].includes(id.toLowerCase())) {
+      return c.json({ error: '全局和默认分区受保护' }, 403);
+    }
+    if (removal?.success) {
+      const body = removal.data;
+      if (id !== body.confirm) return c.json({ error: '确认名称与分区名不一致' }, 400);
+      if (!await svc.driver.removeGroup(id, body.counts)) {
+        return c.json({ error: '分区统计已变化、已不存在或任务尚未结束，请重新核对' }, 409);
+      }
+      return c.json({ group_id: id, deleted: true });
+    }
+    const counts = await svc.driver.inspectGroup(id);
+    if (!Object.values(counts).some(n => n > 0)) return c.json({ error: '该分区已不存在' }, 404);
+    return c.json({ group_id: id, counts });
   });
 
   // List available group partitions

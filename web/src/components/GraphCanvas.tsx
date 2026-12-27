@@ -100,7 +100,12 @@ const GROUP_PALETTE = [
 ];
 
 export function getGroupColor(groupId: string): string {
-  if (groupId === 'main') return '#128afa';
+  const fixed: Record<string, string> = {
+    main: '#128afa',
+    'graphiti-mcp': '#24c2e8',
+    'reverse-engineering': '#6366f1',
+  };
+  if (fixed[groupId]) return fixed[groupId]!;
   let hash = 0;
   for (let i = 0; i < groupId.length; i++) {
     hash = (hash * 31 + groupId.charCodeAt(i)) >>> 0;

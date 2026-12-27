@@ -38,7 +38,11 @@ export interface WorkflowBinding<P> {
 }
 
 export interface WorkersAIBinding {
-  run(model: string, input: Record<string, unknown>): Promise<{ data?: number[][] }>;
+  run(model: string, input: Record<string, unknown>): Promise<{
+    data?: number[][];
+    choices?: Array<{ message?: { content?: unknown } }>;
+    response?: unknown;
+  }>;
 }
 
 export interface D1PreparedStatementLike {
@@ -109,6 +113,8 @@ type _AssertR2Compat = R2Bucket extends R2BucketLike ? true : never;
 export const _R2_BUCKET_TYPE_COMPAT: _AssertR2Compat = true;
 
 export interface Env {
+  CF_ACCOUNT_ID?: string;
+  CF_ANALYTICS_TOKEN?: string;
   ASSETS?: Fetcher;
   CONFIG_DB?: D1DatabaseLike;
   IMAGE_BUCKET?: R2BucketLike;
@@ -127,6 +133,8 @@ export interface Env {
   // OpenAI-compatible LLM settings
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
+  LLM_PROVIDER?: 'openai' | 'workers_ai';
+  WORKERS_LLM_MODEL?: string;
   LLM_MODEL?: string;
   LLM_SMALL_MODEL?: string;
   LLM_TEMPERATURE?: string;

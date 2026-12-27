@@ -2,6 +2,18 @@
  * Typed REST API client for the Graphiti Workers Console.
  */
 
+import type { RemovalCounts } from '../../src/types/group-removal.js';
+import type { AccountQuota as QuotaResponse } from '../../src/types/account-quota.js';
+export type AccountQuota = QuotaResponse | { state: 'forbidden' };
+
+export function quotaLabel(quota?: AccountQuota): string {
+  if (!quota) return '读取中';
+  if (quota.state === 'forbidden') return '无权限';
+  if (quota.state === 'unconfigured') return '未授权';
+  if (quota.state === 'failed') return '同步失败';
+  return quota.remaining_percent.toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
+}
+
 export interface WorkersAiQuotaDTO {
   enabled: boolean;
   ai_bound: boolean;
@@ -80,18 +92,22 @@ export interface RuntimeConfigDTO {
   has_openai_api_key: boolean;
   openai_api_key_hint: string | null;
   openai_api_key_source?: 'env' | 'console' | 'none';
+  llm_provider: 'openai' | 'workers_ai';
+  workers_llm_model: string;
   llm_model: string;
   llm_small_model: string;
   llm_temperature: string;
 
   embedder_provider: 'openai' | 'workers_ai';
   workers_ai_bound?: boolean;
+  cf_analytics_source: 'console' | 'env' | 'none';
   embedding_base_url: string;
   has_embedding_api_key: boolean;
   embedding_api_key_hint: string | null;
   embedding_api_key_source?: 'env' | 'console' | 'none';
   embedding_model: string;
   embedding_dim: number;
+  alternate_embedding?: { model: string; dim: number };
 
   reranker_model: string;
   default_group_id: string;
@@ -743,6 +759,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
 }
 
 export const api = {
+  getAccountQuota: (token?: string) => apiFetch<AccountQuota>('/api/account-quota', {}, token),
   getPasscodeStatus: (token?: string) => apiFetch<PasscodeStatusDTO>('/api/passcode/status', {}, token),
   verifyPasscode: (passcode: string, token?: string) =>
     apiFetch<PasscodeVerifyResponseDTO>(
@@ -971,6 +988,14 @@ export const api = {
       { method: 'PUT', body: JSON.stringify(config) },
       token,
     ),
+  previewGroupRemoval: (group_id: string) =>
+    apiFetch<{ group_id: string; counts: RemovalCounts }>('/api/groups/removal', {
+      method: 'POST', body: JSON.stringify({ group_id }),
+    }),
+  removeGroup: (group_id: string, confirm: string, counts: RemovalCounts) =>
+    apiFetch<{ group_id: string; deleted: true }>('/api/groups/removal', {
+      method: 'DELETE', body: JSON.stringify({ group_id, confirm, counts }),
+    }),
   clearGroup: (groupIds: string[], token?: string) =>
     apiFetch<{ message: string }>(
       '/api/graph/clear',

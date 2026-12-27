@@ -1,7 +1,7 @@
 {
   "name": "graphiti-workers-mysql57",
   "version": "1.0.0",
-  "license": "Apache-2.0",
+  "private": true,
   "type": "module",
   "description": "Full TypeScript port of getzep/graphiti (0.32.1 + MCP 1.1.5) for Cloudflare Workers + MySQL 5.7",
   "scripts": {

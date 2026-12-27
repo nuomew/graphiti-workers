@@ -105,6 +105,29 @@ describe('MySQL57GraphDriver SQL, Concurrency Lock, Recovery & Parity', () => {
     mockState.throwOnEnd = false;
   });
 
+  it('locks exact group counts and rolls back when a learning table fails during removal', async () => {
+    const counts = { graph: 1, skills: 1, jobs: 0, active_jobs: 0, profiles: 0,
+      sessions: 0, pitfalls: 0, blueprints: 0, ontologies: 0 };
+    mockState.nextHandler = sql => {
+      if (sql.includes('COUNT(*)')) return [counts];
+      if (sql.startsWith('DELETE FROM agent_skills')) throw new Error('write failed');
+      return [];
+    };
+    const driver = new MySQL57GraphDriver({ host: 'db.test' });
+    await expect(driver.removeGroup('demo', counts)).rejects.toThrow('write failed');
+    const queries = mockState.connections[0]!.queries;
+    expect(queries.find(q => q.sql.includes('COUNT(*)'))?.sql).toContain('FOR UPDATE');
+    const deletes = queries.filter(q => q.sql.startsWith('DELETE'));
+    expect(deletes.some(q => q.sql.includes('entity_nodes'))).toBe(true);
+    for (const q of deletes) {
+      expect(q.sql).toContain('BINARY group_id = BINARY ?');
+      expect(q.params).toEqual(['demo', 'demo']);
+    }
+    expect(queries.at(-1)?.sql).toBe('ROLLBACK');
+    expect(queries.some(q => q.sql === 'COMMIT')).toBe(false);
+    await driver.close();
+  });
+
   it('deduplicates concurrent getConn() calls with an in-flight connection lock', async () => {
     mockState.nextHandler = () => [{ ok: 1 }];
     const driver = new MySQL57GraphDriver({ connectionString: 'mysql://u:p@localhost:3306/db' });

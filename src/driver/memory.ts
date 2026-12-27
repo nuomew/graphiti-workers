@@ -61,6 +61,7 @@ import type {
   VectorRefreshScanResult,
   VectorTargetKind,
 } from './interface.js';
+import { canRemoveGroup, type RemovalCounts } from '../types/group-removal.js';
 import { lexicalBm25Score, matchesEdgeFilters, matchesNodeFilters } from './sql-filters.js';
 import {
   decodeVectorBlob,
@@ -1267,6 +1268,37 @@ export class InMemoryMySQL57Driver implements GraphStorageDriver {
       }
     }
     return counts;
+  }
+
+  async inspectGroup(groupId: string): Promise<RemovalCounts> {
+    const count = <T>(items: Map<string, T>, matches: (item: T) => boolean) => {
+      let total = 0;
+      for (const item of items.values()) if (matches(item)) total++;
+      return total;
+    };
+    const belongs = (row: { group_id: string }) => row.group_id === groupId;
+    return {
+      graph: count(this.entityNodes, v => belongs(v.node)) + count(this.entityEdges, v => belongs(v.edge)) +
+        count(this.episodicNodes, belongs) + count(this.episodicEdges, belongs) +
+        count(this.communityNodes, v => belongs(v.node)) + count(this.communityEdges, belongs) +
+        count(this.sagaNodes, belongs) + count(this.hasEpisodeEdges, belongs) + count(this.nextEpisodeEdges, belongs),
+      skills: count(this.skills, v => belongs(v.skill)),
+      profiles: count(this.profileTraits, belongs),
+      sessions: count(this.sessionDigests, belongs),
+      pitfalls: count(this.pitfalls, v => belongs(v.pitfall)),
+      blueprints: count(this.blueprints, v => belongs(v.blueprint)),
+      ontologies: Number(this.ontologies.has(groupId)),
+      jobs: count(this.jobs, belongs),
+      active_jobs: count(this.jobs, v => belongs(v) && v.status !== 'completed' && v.status !== 'failed'),
+    };
+  }
+
+  async removeGroup(groupId: string, expected: RemovalCounts): Promise<boolean> {
+    if (!groupId || !canRemoveGroup(await this.inspectGroup(groupId), expected)) return false;
+    await this.clearData([groupId]);
+    await this.clearGroupLearningAndOntology([groupId]);
+    for (const [id, job] of this.jobs) if (job.group_id === groupId) this.jobs.delete(id);
+    return true;
   }
 
   async clearData(groupIds?: string[] | null): Promise<void> {

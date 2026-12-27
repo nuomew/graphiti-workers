@@ -63,13 +63,13 @@ const KNOWLEDGE_DOMAINS: readonly KnowledgeDomain[] = [
     key: 'troubleshoot',
     label: '故障排查',
     tag: '故障排查',
-    matchTerms: ['故障排查', 'troubleshoot', 'debug', 'cpu-limit', 'timeout', 'error', 'crash', 'protocol', 'mcp'],
+    matchTerms: ['故障排查', 'troubleshoot', 'debug', 'cpu-limit', 'netfilter', 'conntrack', 'dnsmasq', 'protocol', 'mcp', 'php', 'zjmofang'],
   },
   {
     key: 'steps',
     label: '步骤记录',
     tag: '步骤记录',
-    matchTerms: ['步骤记录', 'playbook', 'deploy', 'ci-cd', 'release', 'backup', 'deployment', 'workflow'],
+    matchTerms: ['步骤记录', 'playbook', 'deploy', 'ci-cd', 'release', 'profile-sync', 'backup', 'deployment', 'workflow'],
   },
   {
     key: 'architecture',
@@ -81,7 +81,7 @@ const KNOWLEDGE_DOMAINS: readonly KnowledgeDomain[] = [
     key: 'backend',
     label: '后台设计',
     tag: '后台设计',
-    matchTerms: ['后台设计', 'backend', 'api', 'billing', 'security', 'mysql57', 'golang', 'nodejs', 'mcp'],
+    matchTerms: ['后台设计', 'backend', 'api', 'billing', 'security', 'mysql57', 'golang', 'php72', 'zjmofang', 'mcp'],
   },
   {
     key: 'frontend',
@@ -2033,7 +2033,7 @@ export const LearningPanel: React.FC<LearningPanelProps> = ({
           </div>
         )}
 
-        {/* Tab 4: User Preference Profile Dossier */}
+        {/* Tab 4: Master Bond Profile Dossier */}
         {tab === 'profile' && (
           <div
             id={`${idPrefix}-panel-profile`}

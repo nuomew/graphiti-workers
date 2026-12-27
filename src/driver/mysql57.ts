@@ -71,6 +71,7 @@ import type {
   VectorRefreshScanResult,
   VectorTargetKind,
 } from './interface.js';
+import { canRemoveGroup, RemovalCountsSchema, type RemovalCounts } from '../types/group-removal.js';
 import { MYSQL57_SCHEMA_STATEMENTS } from './schema.js';
 import {
   buildEdgeFilterSql,
@@ -362,6 +363,21 @@ export function isMysqlMissingTableError(err: unknown): boolean {
 function isMissingTableError(err: unknown): boolean {
   return isMysqlMissingTableError(err);
 }
+
+const removalTables = {
+  jobs: ['ingestion_jobs'],
+  graph: ['next_episode_edges', 'has_episode_edges', 'community_edges', 'episodic_edges',
+    'entity_edges', 'saga_nodes', 'community_nodes', 'entity_nodes', 'episodic_nodes'],
+  skills: ['agent_skills'],
+  profiles: ['user_profiles'],
+  sessions: ['session_digests'],
+  pitfalls: ['pitfall_records'],
+  blueprints: ['design_blueprints'],
+  ontologies: ['ontology_configs'],
+} as const;
+
+// Retain the indexed predicate and require exact bytes under case-insensitive MySQL collations.
+const exactGroup = 'group_id = ? AND BINARY group_id = BINARY ?';
 
 export class MySQL57GraphDriver implements GraphStorageDriver {
   readonly providerName = 'mysql-5.7';
@@ -2430,6 +2446,35 @@ export class MySQL57GraphDriver implements GraphStorageDriver {
   // ---------------------------------------------------------------------------
   // Maintenance, Admin Snapshot, Jobs & Ontology
   // ---------------------------------------------------------------------------
+
+  async inspectGroup(groupId: string): Promise<RemovalCounts> {
+    const params: string[] = [];
+    const count = (table: string, filter = '') => {
+      params.push(groupId, groupId);
+      const lock = this.inTransaction ? ' FOR UPDATE' : '';
+      return `(SELECT COUNT(*) FROM ${table} WHERE ${exactGroup}${filter}${lock})`;
+    };
+    const fields = Object.entries(removalTables).map(([key, tables]) =>
+      `${tables.map(table => count(table)).join(' + ')} AS \`${key}\``);
+    fields.push(count('ingestion_jobs', " AND status NOT IN ('completed','failed')") + ' AS active_jobs');
+    const [row] = await this.queryRows('SELECT ' + fields.join(', '), params);
+    return RemovalCountsSchema.parse(Object.fromEntries(
+      Object.entries(row ?? {}).map(([key, value]) => [key, Number(value)]),
+    ));
+  }
+
+  async removeGroup(groupId: string, expected: RemovalCounts): Promise<boolean> {
+    if (!groupId) return false;
+    return this.runInTransaction(async () => {
+      if (!this.inTransaction) throw new Error('Group removal requires a transaction');
+      if (!canRemoveGroup(await this.inspectGroup(groupId), expected)) return false;
+      // No lazy schema repair here. MySQL DDL would implicitly commit a partial removal.
+      for (const table of Object.values(removalTables).flat()) {
+        await this.exec(`DELETE FROM ${table} WHERE ${exactGroup}`, [groupId, groupId]);
+      }
+      return true;
+    });
+  }
 
   async clearData(groupIds?: string[] | null): Promise<void> {
     const tables = [

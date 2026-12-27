@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { RemovalCounts } from '../../../src/types/group-removal.js';
 import {
   ArrowRight,
   BookOpen,
@@ -10,6 +11,8 @@ import {
 } from 'lucide-react';
 import {
   api,
+  type AccountQuota,
+  quotaLabel,
   type GraphSnapshotDTO,
   type LearningStatsDTO,
   type StatusPayload,
@@ -17,6 +20,7 @@ import {
 import { getGroupColor } from './GraphCanvas';
 
 interface WorkspaceHomeProps {
+  accountUsage?: AccountQuota;
   status: StatusPayload | null;
   snapshot: GraphSnapshotDTO | null;
   learningStats: LearningStatsDTO | null;
@@ -25,12 +29,78 @@ interface WorkspaceHomeProps {
   dbConfiguredHint?: boolean;
   onQuickSearch: (query: string) => void;
   onEnterSector: (groupId: string) => void;
+  onGroupRemoved?: (groupId: string) => void;
   onNavigate: (page: 'graph' | 'learning' | 'search' | 'ingest' | 'settings') => void;
   onMutated: () => Promise<void>;
   onNotify: (kind: 'ok' | 'error', text: string, payload?: unknown) => void;
 }
 
+function GroupRemovalDialog({ id, cancel, removed }: {
+  id: string; cancel: () => void; removed: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [counts, setCounts] = useState<RemovalCounts>();
+  const [confirm, setConfirm] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    const el = dialog.current!;
+    el.showModal();
+    api.previewGroupRemoval(id).then(result => {
+      if (current) setCounts(result.counts);
+    }).catch((err: unknown) => {
+      if (current) setError(err instanceof Error ? err.message : '分区统计读取失败');
+    });
+    return () => { current = false; el.close(); };
+  }, [id]);
+
+  const ready = counts && !counts.active_jobs && !busy && !error && confirm === id;
+  const remove = async () => {
+    if (!ready || !counts) return;
+    setBusy(true);
+    try {
+      await api.removeGroup(id, confirm, counts);
+      removed();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除失败，请重新核对');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <dialog ref={dialog} className="group-removal" aria-labelledby="remove-title"
+      onCancel={event => { event.preventDefault(); if (!busy) cancel(); }}>
+      <h2 id="remove-title">删除分区 · {id}</h2>
+      {!counts && !error && <p role="status">正在核对分区内容…</p>}
+      {counts && <>
+        <p>图谱记录 {counts.graph} · 技能 {counts.skills} · 画像 {counts.profiles} · 会话 {counts.sessions}</p>
+        <p>避坑 {counts.pitfalls} · 蓝图 {counts.blueprints} · 本体 {counts.ontologies} · 任务 {counts.jobs}</p>
+        {counts.active_jobs > 0 ? (
+          <p role="alert">有 {counts.active_jobs} 个任务在排队或执行，请结束后重试。</p>
+        ) : <>
+          <p>以上记录将永久删除，无法撤销。图片归档保留。</p>
+          <label className="field">
+            <span className="field-label">输入完整分区名「{id}」确认</span>
+            <input className="input mono" value={confirm} autoComplete="off" spellCheck={false}
+              disabled={busy || Boolean(error)} onChange={e => setConfirm(e.target.value)} />
+          </label>
+        </>}
+      </>}
+      {error && <p role="alert">{error}</p>}
+      <div className="input-row">
+        <button type="button" className="btn-ghost" disabled={busy} onClick={cancel}>取消</button>
+        <button type="button" className="btn-danger" disabled={!ready} onClick={() => void remove()}>
+          {busy ? '正在删除…' : '确认删除'}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
+  accountUsage,
   status,
   snapshot,
   learningStats,
@@ -39,11 +109,13 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
   dbConfiguredHint = false,
   onQuickSearch,
   onEnterSector,
+  onGroupRemoved,
   onNavigate,
   onMutated,
   onNotify,
 }) => {
   const [quickQuery, setQuickQuery] = useState('');
+  const [removing, setRemoving] = useState<string | null>(null);
   const [busyUuid, setBusyUuid] = useState<string | null>(null);
 
   const dbState: 'connecting' | 'online' | 'offline' =
@@ -86,8 +158,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
     (learningStats?.active_pitfalls ?? 0) +
     (learningStats?.active_blueprints ?? 0);
 
-  const quota = status?.workers_ai_quota;
-  const quotaPct = quota ? Math.max(0, Math.min(100, quota.remaining_percent)) : 100;
+  const quota = accountUsage?.state === 'ready' ? accountUsage : undefined;
 
   const handleQuickSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -206,12 +277,15 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
           </button>
 
           <button type="button" className="schale-kpi-card line-sakura" onClick={() => onNavigate('settings')}>
-            <span className="kpi-kicker">WORKERS AI · 免费算力</span>
-            <strong className="kpi-num">
-              {quotaPct === 100 ? '100%' : `${quotaPct.toFixed(1)}%`}
-            </strong>
-            <span className="kpi-meta">
-              {quota ? `今日 ${quota.calls} 次向量调用` : '10,000 Neurons / 日'}
+            <span className="kpi-kicker">WORKERS AI · 账户免费余量</span>
+            <strong className="kpi-num">{quotaLabel(accountUsage)}</strong>
+            <span className="kpi-meta quota-meta">
+              {quota ? `已用 ${quota.used_neurons.toLocaleString('en-US')} · 剩余 ${quota.remaining_neurons.toLocaleString('en-US')}` :
+                accountUsage?.state === 'forbidden' ? '仅管理员可查看账户用量' :
+                accountUsage?.state === 'failed' && accountUsage.last_success ?
+                  `上次剩余 ${accountUsage.last_success.remaining_neurons.toLocaleString('en-US')} · ${accountUsage.last_success.synced_at.slice(11, 19)} UTC` :
+                accountUsage?.state === 'unconfigured' ? '请配置账户分析读取权限' :
+                  accountUsage ? '暂时无法读取账户用量' : '正在获取今日用量…'}
             </span>
           </button>
 
@@ -244,8 +318,8 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
 
             <div className="schale-sectors-grid">
               {sectors.map((sec, idx) => (
+                <div className="sector-entry" key={sec.groupId}>
                 <button
-                  key={sec.groupId}
                   type="button"
                   className="schale-sector-card"
                   onClick={() => onEnterSector(sec.groupId)}
@@ -259,7 +333,7 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     </span>
                   </div>
 
-                  <div className="sector-title">{sec.groupId}</div>
+                  <div className="sector-title" title={sec.groupId}>{sec.groupId}</div>
 
                   <div className="sector-bar-track">
                     <div
@@ -274,8 +348,23 @@ export const WorkspaceHome: React.FC<WorkspaceHomeProps> = ({
                     />
                   </div>
                 </button>
+                {onGroupRemoved && status?.status === 'ok' &&
+                  !['main', '__all__', status.default_group_id.toLowerCase()].includes(sec.groupId.toLowerCase()) && (
+                  <button type="button" className="sector-remove" aria-label={`删除分区 ${sec.groupId}`}
+                    onClick={() => setRemoving(sec.groupId)}>
+                    <Trash2 size={13} /> 删除
+                  </button>
+                )}
+                </div>
               ))}
             </div>
+            {removing && onGroupRemoved && (
+              <GroupRemovalDialog id={removing} cancel={() => setRemoving(null)} removed={() => {
+                setRemoving(null);
+                onNotify('ok', `已删除分区「${removing}」`);
+                onGroupRemoved(removing);
+              }} />
+            )}
           </div>
 
           {/* Right: Clean Minimal Recent Memory Timeline */}

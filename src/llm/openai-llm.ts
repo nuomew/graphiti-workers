@@ -6,6 +6,7 @@
 
 import type { z } from 'zod';
 import type { Env } from '../types/env.js';
+import { WORKERS_LLM_MODELS } from '../types/ai-models.js';
 import type { ChatMessage, GenerateJsonOptions, LLMClient } from './types.js';
 
 export interface OpenAICompatibleLLMConfig {
@@ -82,6 +83,7 @@ interface ChatCompletionResponse {
 }
 
 export class OpenAICompatibleLLMClient implements LLMClient {
+  private readonly ai?: Env['AI'];
   readonly model: string;
   readonly smallModel: string;
   private readonly apiKey: string;
@@ -90,7 +92,18 @@ export class OpenAICompatibleLLMClient implements LLMClient {
   private readonly maxRetries: number;
   private readonly timeoutMs: number;
 
-  constructor(config: OpenAICompatibleLLMConfig) {
+  constructor(config: OpenAICompatibleLLMConfig | {
+    ai: NonNullable<Env['AI']>; model: string; temperature: number; maxRetries?: number;
+  }) {
+    if ('ai' in config) {
+      this.ai = config.ai;
+      this.model = this.smallModel = config.model;
+      this.temperature = config.temperature;
+      this.maxRetries = config.maxRetries ?? 2;
+      this.apiKey = this.baseUrl = '';
+      this.timeoutMs = 0;
+      return;
+    }
     if (!config.apiKey) {
       throw new Error('OPENAI_API_KEY is required for LLM operations');
     }
@@ -110,6 +123,17 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     maxTokens: number | undefined,
     useJsonObjectFormat: boolean,
   ): Promise<string> {
+    if (this.ai) {
+      const result = await this.ai.run(model, {
+        messages, temperature, max_tokens: maxTokens ?? 4096,
+        chat_template_kwargs: { enable_thinking: false },
+        response_format: { type: 'json_object' },
+      });
+      const content = result.choices?.[0]?.message?.content ?? result.response;
+      if (typeof content === 'string' && content.trim()) return content;
+      if (content && typeof content === 'object') return JSON.stringify(content);
+      throw new Error('Workers AI returned empty content');
+    }
     const body: Record<string, unknown> = {
       model,
       messages,
@@ -202,8 +226,21 @@ export class OpenAICompatibleLLMClient implements LLMClient {
   }
 }
 
-export function createLLMClientFromEnv(env: Env): LLMClient {
+export function hasLLM(env: Env): boolean {
+  return Boolean(env.LLM_PROVIDER === 'workers_ai' ? env.AI : env.OPENAI_API_KEY?.trim());
+}
+
+export function createLLMClientFromEnv(env: Env, maxRetries?: number): LLMClient {
   const temperature = Number.parseFloat(env.LLM_TEMPERATURE ?? '0.1');
+  if (env.LLM_PROVIDER === 'workers_ai') {
+    if (!env.AI) throw new Error('当前 Worker 未绑定 Workers AI');
+    return new OpenAICompatibleLLMClient({
+      ai: env.AI,
+      model: env.WORKERS_LLM_MODEL ?? WORKERS_LLM_MODELS[0],
+      temperature: Number.isFinite(temperature) ? temperature : 0.1,
+      maxRetries,
+    });
+  }
   return new OpenAICompatibleLLMClient({
     apiKey: env.OPENAI_API_KEY ?? '',
     baseUrl: env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',

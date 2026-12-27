@@ -206,7 +206,7 @@ export class GraphitiEngine {
 
   private requireLLM(): LLMClient {
     if (!this.llmClient) {
-      throw new Error('LLM client is not configured (set OPENAI_API_KEY)');
+      throw new Error('LLM client is not configured (bind Workers AI or configure an OpenAI-compatible API key)');
     }
     return this.llmClient;
   }

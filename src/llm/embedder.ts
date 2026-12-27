@@ -123,8 +123,14 @@ export class WorkersAIEmbedder implements EmbedderClient {
   }
 }
 
+export function hasEmbedder(env: Env): boolean {
+  return Boolean(env.EMBEDDER_PROVIDER === 'workers_ai' ? env.AI :
+    env.EMBEDDING_API_KEY?.trim() || env.OPENAI_API_KEY?.trim());
+}
+
 export function createEmbedderFromEnv(env: Env): EmbedderClient {
-  if (env.EMBEDDER_PROVIDER === 'workers_ai' && env.AI) {
+  if (env.EMBEDDER_PROVIDER === 'workers_ai') {
+    if (!env.AI) throw new Error('当前 Worker 未绑定 Workers AI');
     const model = env.EMBEDDING_MODEL || '@cf/baai/bge-m3';
     return new WorkersAIEmbedder(env.AI, model, getEmbeddingDim(env), (slice) =>
       recordWorkersAiUsage(env, model, slice),

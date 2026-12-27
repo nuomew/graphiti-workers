@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import {
   api,
+  type AccountQuota,
+  quotaLabel,
   ApiError,
   clearStoredPasscodeSession,
   type GraphSnapshotDTO,
@@ -265,8 +267,33 @@ export const App: React.FC = () => {
   const dbConfiguredHint = Boolean(
     status?.database.configured ?? passcodeStatus.database_configured,
   );
-  const quota = status?.workers_ai_quota;
-  const quotaPct = quota ? Math.max(0, Math.min(100, quota.remaining_percent)) : 100;
+  const [accountUsage, setAccountUsage] = useState<AccountQuota>();
+  useEffect(() => {
+    if (passcodeGate !== 'unlocked') {
+      setAccountUsage(undefined);
+      return;
+    }
+    let current = 0;
+    const readUsage = () => {
+      if (document.hidden) return;
+      const seq = ++current;
+      void api.getAccountQuota(token).then(value => {
+        if (seq === current) setAccountUsage(value);
+      }).catch((error: unknown) => {
+        if (seq === current) setAccountUsage({
+          state: error instanceof ApiError && [401, 403].includes(error.status) ? 'forbidden' : 'failed',
+        });
+      });
+    };
+    readUsage();
+    document.addEventListener('visibilitychange', readUsage);
+    return () => {
+      current++;
+      document.removeEventListener('visibilitychange', readUsage);
+    };
+  }, [passcodeGate, status, token]);
+  const quota = accountUsage?.state === 'ready' ? accountUsage : undefined;
+  const quotaPct = quota?.remaining_percent ?? 0;
 
   const navItems: Array<{
     key: NavPage;
@@ -460,8 +487,8 @@ export const App: React.FC = () => {
 
           <div className="quota-wrap sidebar-quota-box" tabIndex={0}>
             <div className="sidebar-quota-top">
-              <span>Workers AI 算力</span>
-              <strong className="mono">{quotaPct === 100 ? '100%' : `${quotaPct.toFixed(1)}%`}</strong>
+              <span>Workers AI 免费余量</span>
+              <strong className="mono">{quotaLabel(accountUsage)}</strong>
             </div>
             <div className="sidebar-quota-track">
               <div
@@ -478,10 +505,10 @@ export const App: React.FC = () => {
               />
             </div>
 
-            {quota && (
+            {quota ? (
               <div className="quota-popover sidebar-popover" role="tooltip">
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: 'var(--text-strong)' }}>
-                  <span>Workers AI 每日免费算力</span>
+                <div className="quota-row">
+                  <strong>Workers AI</strong>
                   <span className="chip sky">UTC {quota.utc_date}</span>
                 </div>
                 <div className="quota-row">
@@ -489,18 +516,26 @@ export const App: React.FC = () => {
                   <strong>{quota.daily_limit_neurons.toLocaleString('en-US')} Neurons</strong>
                 </div>
                 <div className="quota-row">
-                  <span>已消耗</span>
-                  <strong>{quota.used_neurons.toFixed(2)} Neurons</strong>
+                  <span>账户已用</span>
+                  <strong>{quota.used_neurons.toLocaleString('en-US')} Neurons</strong>
                 </div>
                 <div className="quota-row">
-                  <span>今日剩余</span>
+                  <span>免费剩余</span>
                   <strong>
-                    {quota.remaining_neurons.toFixed(1)} ({quotaPct.toFixed(1)}%)
+                    {quota.remaining_neurons.toLocaleString('en-US')}（{quotaLabel(quota)}）
                   </strong>
                 </div>
                 <div className="muted" style={{ fontSize: 11, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-                  {quota.model} · 今日 {quota.calls} 次 / {quota.used_tokens} tokens
+                  同步于 {quota.synced_at.slice(11, 19)} UTC · 每日 UTC 零点重置
                 </div>
+              </div>
+            ) : (
+              <div className="quota-popover sidebar-popover" role="tooltip">
+                {accountUsage?.state === 'forbidden' ? '仅管理员可查看账户用量' :
+                  accountUsage?.state === 'failed' && accountUsage.last_success ?
+                    `同步失败，上次记录于 ${accountUsage.last_success.synced_at.slice(11, 19)} UTC，剩余 ${accountUsage.last_success.remaining_neurons.toLocaleString('en-US')} Neurons` :
+                  accountUsage?.state === 'unconfigured' ? '请在「大模型与 Workers AI」中授权读取账户用量' :
+                  accountUsage ? '账户用量同步失败，请检查分析读取权限' : '正在读取账户用量…'}
               </div>
             )}
           </div>
@@ -556,6 +591,7 @@ export const App: React.FC = () => {
       <main className="schale-main">
         {page === 'hub' && (
           <WorkspaceHome
+            accountUsage={accountUsage}
             status={status}
             snapshot={snapshot}
             learningStats={learningStats}
@@ -566,6 +602,11 @@ export const App: React.FC = () => {
               setSearchSeedQuery(q);
               setPage('search');
             }}
+            onGroupRemoved={passcodeStatus.enabled ? (id) => {
+              setSelection(null);
+              if (selectedGroup === id) setSelectedGroup('__all__');
+              else void refreshAll();
+            } : undefined}
             onEnterSector={(g) => {
               setSelectedGroup(g);
               setSelection(null);

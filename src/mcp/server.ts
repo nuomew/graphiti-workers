@@ -1,5 +1,5 @@
 /**
- * Complete 1:1 port of `getzep/graphiti` MCP Server (1.1.5) + Hermes-style Learning Loop
+ * Complete 1:1 port of `getzep/graphiti-workers` MCP Server (1.1.5) + Hermes-style Learning Loop
  * & Engineering Compounding over stateless Web Standard Streamable HTTP (`/mcp` and `/mcp/`)
  * for Cloudflare Workers and Cloudflare Zero Trust MCP Portals.
  *
@@ -34,6 +34,7 @@ import { buildFactSearchFilters, coerceGroupIds, parseIsoTimestamp } from '../co
 import { isGroupAllowed, resolveScopedGroupFilter } from '../runtime/auth.js';
 import { isMysqlMissingTableError } from '../driver/mysql57.js';
 import { redactErrorSecrets } from '../runtime/config-store.js';
+import { accountQuota } from '../runtime/account-quota.js';
 import type { RequestServiceContext } from '../runtime/service.js';
 import type {
   BlueprintStatus,
@@ -92,7 +93,7 @@ Recommended agent workflow:
 - After deciding architecture/design: persist ADR via record_design_blueprint.
 - After applying a skill: call record_skill_feedback and refine with upsert_skill if needed; archive complex deliveries via save_session_digest.`;
 
-function jsonTextResult(payload: unknown, isError = false) {
+function serializeResult(payload: unknown, isError = false) {
   const serialized = JSON.stringify(payload, null, 2);
   return {
     isError,
@@ -118,6 +119,14 @@ export function createGraphitiMcpServer(
       instructions: GRAPHITI_MCP_INSTRUCTIONS,
     },
   );
+
+  // All tool results pass here, including reads, writes, and handled errors.
+  const jsonTextResult = async (payload: unknown, isError = false) => {
+    const quota = await accountQuota(svc.env, 'sync');
+    const visible = svc.auth.role === 'admin' && Boolean(svc.env.API_AUTH_TOKEN?.trim());
+    return serializeResult(visible && payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? { ...payload, workers_ai_quota: quota } : payload, isError);
+  };
 
   const checkWriteAllowed = (toolName: string) => {
     if (svc.auth?.role === 'readonly') {
@@ -1934,7 +1943,7 @@ export function createGraphitiMcpServer(
   // SophNet Vision Image Generation & Cloudflare R2 Storage Tools (27 - 29)
   // -------------------------------------------------------------------------
 
-  const formatImageOutcomeResponse = (
+  const formatImageOutcomeResponse = async (
     outcome: Awaited<ReturnType<typeof generateImageToR2>>,
   ) => {
     const firstInline = outcome.images.find((img) => Boolean(img.inline_base64));
@@ -1945,12 +1954,7 @@ export function createGraphitiMcpServer(
     const content: Array<
       | { type: 'text'; text: string }
       | { type: 'image'; data: string; mimeType: string }
-    > = [
-      {
-        type: 'text' as const,
-        text: JSON.stringify(cleanPayload, null, 2),
-      },
-    ];
+    > = (await jsonTextResult(cleanPayload)).content;
     if (firstInline?.inline_base64) {
       content.push({
         type: 'image' as const,

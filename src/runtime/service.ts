@@ -9,8 +9,8 @@
 import { GraphitiEngine } from '../core/graphiti.js';
 import { createDriverFromEnv } from '../driver/index.js';
 import type { GraphStorageDriver } from '../driver/interface.js';
-import { createEmbedderFromEnv } from '../llm/embedder.js';
-import { createLLMClientFromEnv } from '../llm/openai-llm.js';
+import { createEmbedderFromEnv, hasEmbedder } from '../llm/embedder.js';
+import { createLLMClientFromEnv, hasLLM } from '../llm/openai-llm.js';
 import { createRerankerFromEnv } from '../llm/reranker.js';
 import type { CrossEncoderClient, EmbedderClient, LLMClient } from '../llm/types.js';
 import type { Env, EpisodeIngestionJobParams } from '../types/env.js';
@@ -67,14 +67,14 @@ export function createRequestService(
   let llmClient: LLMClient | null = null;
   if (overrides && 'llmClient' in overrides) {
     llmClient = overrides.llmClient ?? null;
-  } else if (env.OPENAI_API_KEY) {
+  } else if (hasLLM(env)) {
     llmClient = createLLMClientFromEnv(env);
   }
 
   let embedder: EmbedderClient | null = null;
   if (overrides && 'embedder' in overrides) {
     embedder = overrides.embedder ?? null;
-  } else if ((env.EMBEDDER_PROVIDER === 'workers_ai' && env.AI) || env.EMBEDDING_API_KEY || env.OPENAI_API_KEY) {
+  } else if (hasEmbedder(env)) {
     embedder = createEmbedderFromEnv(env);
   }
 

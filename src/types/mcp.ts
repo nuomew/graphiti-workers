@@ -1,5 +1,5 @@
 /**
- * MCP response contracts — exact 1:1 schema parity with upstream `getzep/graphiti` mcp_server 1.1.5.
+ * MCP response contracts — exact 1:1 schema parity with upstream `getzep/graphiti-workers` mcp_server 1.1.5.
  */
 
 import type {

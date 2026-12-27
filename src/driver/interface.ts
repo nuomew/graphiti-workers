@@ -253,6 +253,8 @@ export interface GraphStorageDriver {
   episodeMentionsCounts(nodeUuids: string[]): Promise<Record<string, number>>;
 
   // Maintenance & bulk graph admin
+  inspectGroup(groupId: string): Promise<import('../types/group-removal.js').RemovalCounts>;
+  removeGroup(groupId: string, expected: import('../types/group-removal.js').RemovalCounts): Promise<boolean>;
   clearData(groupIds?: string[] | null): Promise<void>;
   clearGroupLearningAndOntology(groupIds: string[]): Promise<void>;
   findCrossGroupUuidConflicts(

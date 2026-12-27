@@ -48,7 +48,8 @@ export class OpenAICompatibleReranker implements CrossEncoderClient {
 
   async rank(query: string, passages: string[]): Promise<Array<[string, number]>> {
     if (passages.length === 0) return [];
-    if (!this.apiKey && !this.llmFallback) {
+    if (!this.apiKey) {
+      if (this.llmFallback) return this.rankViaJsonBatch(query, passages, this.llmFallback);
       return passages.map((p) => [p, 0.5]);
     }
 
@@ -150,7 +151,7 @@ export class OpenAICompatibleReranker implements CrossEncoderClient {
 
 export function createRerankerFromEnv(env: Env, llmFallback?: LLMClient | null): CrossEncoderClient {
   return new OpenAICompatibleReranker({
-    apiKey: env.OPENAI_API_KEY ?? '',
+    apiKey: env.LLM_PROVIDER === 'workers_ai' ? '' : env.OPENAI_API_KEY ?? '',
     baseUrl: env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
     model: env.RERANKER_MODEL || env.LLM_SMALL_MODEL || env.LLM_MODEL || 'gpt-4.1-mini',
     llmFallback,

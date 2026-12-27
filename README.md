@@ -1,14 +1,16 @@
 # Graphiti Workers — Cloudflare Workers + MySQL 5.7 时序知识图谱记忆 MCP
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/nuomew/graphiti-workers)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/getzep/graphiti)
 
-基于官方开源上游 [`getzep/graphiti`](https://github.com/getzep/graphiti)（`graphiti-core 0.32.1` + `mcp-server 1.1.5`，Apache-2.0 协议）完整移植与二次开发的 **TypeScript 原生 Cloudflare Workers 版本**：
+基于 [`getzep/graphiti-workers`](https://github.com/getzep/graphiti)（`graphiti-core 0.32.1` + `mcp-server 1.1.5`）完整移植与二次开发的 **TypeScript 原生 Cloudflare Workers 版本**：
 
 - **纯 MySQL 5.7 存储**：无需 Neo4j、FalkorDB 或任何外部向量数据库，二进制向量紧凑存入 `MEDIUMBLOB`，严格兼容 MySQL 5.7 语法与索引限制（共 **16 张表**，学习闭环与工程复利 5 张表支持按需懒建表自愈；`listGroupIds` 自动合并核心图谱表与 5 张学习表）。
 - **Cloudflare 原生全栈能力**：**Workers + Workers Static Assets (`run_worker_first`) + D1 (`CONFIG_DB`) + R2 (`IMAGE_BUCKET`) + SQLite Durable Objects + Workflows + Workers AI** 一体化部署。
 - **零命令行网页配置与边缘口令门禁**：部署完成打开浏览器即可图形化配置 MySQL 5.7、大模型与向量模型、**SophNet 视觉生图 API 与 R2 图库**、现场测试连接、一键初始化全部 16 张表；支持 **控制台访问口令（`PBKDF2-SHA256` + `HttpOnly` Cookie 1–30 天本机免验）**，未验证访问 `/` 或前端静态包会在 Worker 边缘直接返回 HTTP 401 独立门禁拦截。
 - **完整双时态图谱 + 云端自进化闭环 + 工程复利 + AI 视觉生图 R2 归档（29 个 MCP 工具 + 2 个原生 Prompt）**：完整兼容上游 13 个 Graphiti 工具，内置技能演化（支持分页、`offset`/`total`/`has_more`、反馈胜率加权排序与非破坏性历史回滚）、故障避坑本、设计架构蓝图、跨库护栏召回、用户偏好档案、跨会话记忆、异步任务查询与学习记录删除，并新增 **SophNet 生图 + Cloudflare R2 持久化工具（`generate_image` / `check_image_task` / `list_generated_images`）**，支持 **MCP 高危软锁（`mcp_block_destructive`）与作用域/只读 API 令牌（`gw_tok_...`）**，开箱对接 Antigravity、Claude Code、Cursor、Windsurf 及 Cloudflare Zero Trust MCP Portals。
-- **GRAPHITI ASTRA 中文控制台**：238px 磨砂雪白侧边栏与右斜青蓝（`#128AFA`）激活导航条、双主题（日间「晴空沙勒」/ 夜间「星夜沙勒」）、Hero 画廊 + KPI + 星区卡片总览页、星轨星座图谱画布（支持 1-hop 实体档案**手工编辑与重复实体合并**）、长文 Markdown 自动分段录入与失败任务一键重试、**零凭据 JSON 备份导出/恢复**，以及 **6 页签 11 大领域自主提取与魔导书武装库**（含技能历史 Diff/一键回滚、`SKILL.md` 拖拽解析预填与 **健康度体检清理**）。
+- **GRAPHITI ASTRA 中文控制台（v7 沙勒 OS 风格）**：238px 磨砂雪白侧边栏与右斜青蓝（`#128AFA`）激活导航条、双主题（日间「晴空沙勒」/ 夜间「星夜沙勒」）、Hero 画廊 + KPI + 星区卡片总览页、星轨星座图谱画布（支持 1-hop 实体档案**手工编辑与重复实体合并**）、长文 Markdown 自动分段录入与失败任务一键重试、**零凭据 JSON 备份导出/恢复**，以及 **6 页签 11 大领域自主提取与魔导书武装库**（含技能历史 Diff/一键回滚、`SKILL.md` 拖拽解析预填与 **健康度体检清理**）。
+
+> 原上游 Python 版本（commit `2a4f079`）完整保留在 [`legacy-python/`](./legacy-python) 目录与 `python-upstream` 分支，便于对照二次开发。历史版本变动详见 [`CHANGELOG.md`](./CHANGELOG.md)。
 
 ---
 
@@ -27,8 +29,8 @@
    - **步骤 3 · 设置访问保护令牌、高危软锁、作用域令牌与控制台访问口令（强烈建议）**：
      - 在 **「MCP 29 工具接入」** 中设置主 `API_AUTH_TOKEN`，可按需开启 **MCP 高危删除软锁（`mcp_block_destructive`）** 防止 Agent 误删数据（仅拦截 `/mcp`，不影响 Web 控制台管理员维护），或签发限定分区与读写权限的 **作用域 / 只读 API 令牌（`gw_tok_...`，创建时仅展示一次明文，支持随时吊销）**；
      - 在 **「AI 生图与 R2 存储」** 页签中可配置 SophNet API Base URL（默认 `https://www.sophnet.com/api/open-apis/projects/easyllms`）、SophNet API Key（支持控制台 D1 持久化或 `IMAGE_API_KEY` Worker Secret，永不回显明文）、默认生图模型（如 `Qwen-Image-Plus` / `Z-Image-Turbo` / `doubao-seedream-5-0-260128` / `qwen-image-2.0-pro`）及可选 R2 自定义公开访问域名（默认留空即直接使用本 Worker `/media/r2/generated/*` 永久直链，免签名永不过期），并可在线试跑生图与浏览/管理 R2 图库；
-     - 在 **「访问口令门禁」** 页签中设置控制台口令（支持 1–30 天本机 `HttpOnly` Cookie 免验，换机或清理 Cookie 后强制在 Worker 边缘重新验证）；
-     - 在 **「数据备份与恢复」** 页签中可一键导出/恢复 **零凭据、无向量体积的 `graphiti-workers-backup/v1` JSON 快照**（支持 `merge` 增量合并与 `replace_groups` 按分区重建）。
+     - 在 **「访问口令」** 页签中设置控制台口令（支持 1–30 天本机 `HttpOnly` Cookie 免验，换机或清理 Cookie 后强制在 Worker 边缘重新验证）；
+     - 在 **「备份与恢复」** 页签中可一键导出/恢复 **零凭据、无向量体积的 `graphiti-workers-backup/v1` JSON 快照**（支持 `merge` 增量合并与 `replace_groups` 按分区重建）。
 
 > **持久化与安全说明**：控制台运行时配置与口令哈希（`PBKDF2-SHA256` + 随机盐 + 可轮换 HMAC 密钥）主存于 Cloudflare D1（`CONFIG_DB`）并镜像同步到 SQLite Durable Object（`GroupSerialQueueDO`），跨设备与后台 Workflows 实时共享；接口返回与错误日志严格脱敏，永不回传明文数据库密码、口令或 API Key。
 > 也完全兼容在 Cloudflare Dashboard → **Settings → Variables and Secrets** 配置 `MYSQL_URI`、`OPENAI_API_KEY`、`IMAGE_API_KEY`、`API_AUTH_TOKEN` 或挂载 `HYPERDRIVE`（优先级：`HYPERDRIVE` 绑定 > D1/DO 控制台配置 > Worker Secrets/Vars；环境变量中的 `API_AUTH_TOKEN` 为最高安全底线）。
@@ -217,7 +219,7 @@
 ### 4. 全部 29 个 MCP 工具详解（按场景分类）
 
 > **通用参数规则**：
-> - `group_id` / `group_ids`：分区标识（建议使用小写短横线，如 `my-app`、`daily`、`backend-service`、`web-console`）；**`main` 专用于跨项目全局规则、通用偏好与通用技能**，严禁把单一项目的业务细节或日常流水账倾倒进 `main`。
+> - `group_id` / `group_ids`：分区标识（小写短横线，如 `graphiti-mcp`、`daily`、`my-web-app`、`reverse-engineering`）；**`main` 专用于跨项目全局规则、通用偏好与通用技能**，严禁把单一项目的业务细节或日常流水账倾倒进 `main`。
 > - 长度上限（严格适配 MySQL 5.7 `utf8mb4` 索引与 Zod 校验，超长会返回 `-32602`）：`slug` / `group_id` / `session_id` / `trait_key` / `superseded_by` **`<= 128` 字符**；`title` / `name` / `verify_command` / `source_note` **`<= 191` 字符**（其余图谱名称如 `add_triplet` 节点/边名、`add_memory.saga` 超过 `191` 字符时由 MySQL 5.7 驱动层自动截断）。
 > - 标 `*` 表示必填参数；学习类查询工具默认 `include_global: true`（自动合并项目分区 + `main`），图谱检索工具 `search_memory_facts` / `search_nodes` 不支持 `include_global`（仅按传入 `group_ids` 检索）；`upsert_user_profile`（`traits[].delete = true`）同样受 `mcp_block_destructive` 软锁保护。
 
@@ -282,7 +284,7 @@
 ```json
 {
   "task": "优化 MySQL 5.7 向量查询并同步前端控制台",
-  "group_ids": ["my-project"],
+  "group_ids": ["graphiti-mcp"],
   "include_global": true,
   "limit": 6
 }
@@ -291,7 +293,7 @@
 #### 示例 2：收到纠正或修完复杂 Bug 后沉淀避坑（`record_pitfall`）
 ```json
 {
-  "group_id": "my-project",
+  "group_id": "graphiti-mcp",
   "slug": "mcp-stateless-get-sse-405",
   "title": "无状态 Workers MCP 收到 GET SSE 必须直接返回 405",
   "severity": "critical",
@@ -307,7 +309,7 @@
 #### 示例 3：架构或核心设计定案（`record_design_blueprint`）
 ```json
 {
-  "group_id": "my-project",
+  "group_id": "graphiti-mcp",
   "slug": "adr-console-edge-passcode-d1",
   "title": "控制台访问口令 Worker 边缘硬拦截与 D1 持久化方案",
   "context": "需要在多台设备间共享控制台配置，并阻止未验证访客加载任何前端资源与 API",
@@ -323,34 +325,34 @@
 ```json
 {
   "group_id": "main",
-  "slug": "cf-workers-deploy-checklist",
-  "name": "Cloudflare Workers 构建验证与自动部署手册",
-  "description": "修改 Workers 项目代码后执行类型检查、单测、干跑打包并推送触发自动部署",
-  "triggers": ["部署workers", "发布检查", "构建验证"],
+  "slug": "cf-workers-graphiti-deploy",
+  "name": "Graphiti Workers 构建验证与自动部署手册",
+  "description": "修改 getzep/graphiti 后执行类型检查、单测、干跑打包并推送触发 Cloudflare 自动部署",
+  "triggers": ["部署graphiti", "推代码到workers", "graphiti发布"],
   "tags": ["步骤记录", "后台设计", "程序架构"],
   "changelog": "同步单连接聚合启动、MySQL 5.7 瘦身优化与 68 个测试用例验证命令",
   "status": "active",
-  "content": "## 步骤\n1. npm run typecheck\n2. npm test\n3. npm run build\n4. 推送主分支并核验线上 /health"
+  "content": "## 步骤\n1. npm run typecheck\n2. npm test\n3. npm run build\n4. 清理临时目录后推送 origin/main 并核验线上 /health"
 }
 ```
 使用完毕后立即调用 `record_skill_feedback`：
 ```json
 {
-  "identifier": "cf-workers-deploy-checklist",
-  "group_ids": ["my-app"],
+  "identifier": "cf-workers-graphiti-deploy",
+  "group_ids": ["graphiti-mcp"],
   "outcome": "success",
-  "note": "typecheck/test/build 全绿并成功完成部署"
+  "note": "typecheck/test/build 全绿并成功触发 Workers 自动部署"
 }
 ```
 
 #### 示例 5：精炼增量记忆入图（`add_memory`）与同步三元组（`add_triplet`）
 ```json
 {
-  "group_id": "my-app",
-  "name": "合并学习表分组发现逻辑",
+  "group_id": "graphiti-mcp",
+  "name": "新增逆向工程领域筛选与学习表分组发现",
   "source": "text",
-  "source_description": "Release Notes",
-  "episode_body": "在驱动层 listGroupIds() 中合并查询 5 张学习复利表与 4 张图谱表，使仅含学习记录的分组也可在控制台星区下拉框中自动显示，便于多项目按 group_id 独立检索与归档。"
+  "source_description": "CHANGELOG 2026-11-28",
+  "episode_body": "2026-11-28：在 src/driver/mysql57.ts 与 memory.ts 的 listGroupIds() 中合并查询 5 张学习复利表与 4 张图谱表，使仅含学习记录的分组（如 reverse-engineering）可在控制台星区下拉框显示；同时在 LearningPanel.tsx 新增第 11 个领域筛选芯片「逆向工程」。"
 }
 ```
 > **控长铁律**：单条 `episode_body` 控制在 **200–350 字**、聚焦单一主题，避免在 Workers Free（10ms CPU）下引发长文本抽图超时或实体粘连；不要整篇倾倒整份文档。
@@ -401,7 +403,7 @@
 
 `故障排查` · `步骤记录` · `程序架构` · `后台设计` · `前端设计` · `UI布局` · `二次元设计` · `3D模型` · `Blender` · `Unity` · `逆向工程`
 
-> **安全红线**：云端记忆库与 Git 仓库文档均**严禁**写入 `.env`、数据库密码、访问口令、API Key、Bearer Token 或含密码连接串。
+> **安全红线**：云端 `graphiti-memory`、Git 文档、`CHANGELOG.md` 与 `MEMORY.md` 均**严禁**写入 `.env`、数据库密码、访问口令、API Key、Bearer Token 或含密码连接串。
 
 ---
 
@@ -455,7 +457,7 @@
 
 | 角色 | 推荐配置 | 说明 |
 | --- | --- | --- |
-| 对话模型 (`LLM_MODEL` / `LLM_SMALL_MODEL`) | 任意支持结构化 JSON 的 OpenAI 兼容模型（如 `gpt-4.1-mini` / `glm-4-flash` / `deepseek-chat`） | 负责实体/事实抽取、消歧、冲突检测与摘要 |
+| 对话模型 (`LLM_MODEL` / `LLM_SMALL_MODEL`) | 任意支持结构化 JSON 的 OpenAI 兼容模型（如 `gpt-4.1-mini` / `glm-5.3-flashx` / `deepseek-chat`） | 负责实体/事实抽取、消歧、冲突检测与摘要 |
 | 向量模型 (`EMBEDDING_MODEL`) | **Cloudflare Workers AI：`@cf/baai/bge-m3`（1024 维）** | 免费约 930 万 tokens/天（超额 \$0.012/百万），免外部 Key，1024 维比 1536/2048 维更省 MySQL 空间与 Workers CPU |
 | 向量模型（第三方替代） | 独立填写标准 `/v1/embeddings` 地址与 Key（如 `BAAI/bge-m3`、`embedding-3`、`text-embedding-3-small`） | 适合超大规模单日批量灌库；注意入图后勿随意混用不同维度模型 |
 
@@ -476,7 +478,7 @@ npx wrangler hyperdrive create graphiti-mysql57 \
 
 ```text
 .
-├── LICENSE                            # Apache-2.0 开源许可证
+├── CHANGELOG.md                       # 按日期倒序维护的实质改动日志
 ├── migrations/0001_init_mysql57.sql   # 严格 MySQL 5.7 兼容的 16 张表 DDL
 ├── src/
 │   ├── types/                         # 领域模型、MCP 契约与 Worker Env 类型
@@ -486,9 +488,10 @@ npx wrangler hyperdrive create graphiti-mysql57 \
 │   ├── runtime/                       # D1+DO 配置存储、边缘 401 口令门禁 (passcode.ts)、DO 队列、Workflows、作用域鉴权与高危软锁
 │   ├── mcp/                           # 无状态 Streamable HTTP 29 个 MCP 工具 + 2 个原生 Prompt
 │   └── api/                           # Hono REST 控制台、AI 生图与 R2 图库、11 领域知识提取、备份恢复、健康度体检与实体合并 API
-├── web/                               # React 19 + Vite GRAPHITI ASTRA 中文控制台源码
+├── web/                               # React 19 + Vite GRAPHITI ASTRA v7 中文控制台源码
 │   └── src/components/                # WorkspaceHome.tsx / GraphCanvas.tsx / LearningPanel.tsx / WorkspaceViews.tsx / PasscodeGate.tsx
 ├── tests/                             # Vitest 单元测试与端到端集成测试（8 套件 / 68 用例）
+├── legacy-python/                     # 原上游 Python 仓库完整归档（只读对照）
 └── wrangler.jsonc                     # Cloudflare Workers + D1 + R2 + DO + Workflows + AI + Static Assets 配置
 ```
 
@@ -504,7 +507,3 @@ npm run deploy       # 构建并部署到 Cloudflare Workers
 > **Workers 套餐与网络提示**：
 > 1. Workers 直连 MySQL 5.7 时，目标数据库须允许公网地址访问（不可连 `127.0.0.1` 或内网私有 IP），云数据库建议在控制台勾选 TLS/SSL 加密连接。
 > 2. 纯 MySQL 5.7 向量检索在 Workers 内存中对过滤后的二进制向量做点积计算：Workers Free 套餐（10ms CPU/次）适合中小规模分组；单分组超过数千节点/边时建议使用 **Workers Paid 套餐（\$5/月，最高 5 分钟 CPU）**。
-
-## 开源致谢与许可证
-
-本项目核心双时态知识图谱引擎、提示词工程与 MCP 契约移植自开源项目 [`getzep/graphiti`](https://github.com/getzep/graphiti)，沿用 **Apache License 2.0** 协议开源（详见 [`LICENSE`](./LICENSE)）。
