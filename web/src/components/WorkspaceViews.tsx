@@ -2032,10 +2032,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         appendCursor || undefined,
       );
       if (!mountedRef.current || galleryReqIdRef.current !== reqId) return;
+      setRuntimeCfg((prev) =>
+        prev && prev.r2_bucket_bound !== res.r2_bound
+          ? { ...prev, r2_bucket_bound: res.r2_bound }
+          : prev,
+      );
       if (!res.r2_bound) {
         setR2Images([]);
         setR2NextCursor(null);
-        setR2GalleryError(res.message || '尚未挂载 R2 桶绑定 (IMAGE_BUCKET)');
+        setR2GalleryError(res.message || 'R2 存储默认关闭（未绑定 IMAGE_BUCKET）');
         return;
       }
       setR2GalleryError(null);
@@ -2455,10 +2460,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         image_model: imageModel.trim() || undefined,
         image_r2_public_base_url: imageR2PublicBaseUrl.trim(),
       });
+      setRuntimeCfg((prev) =>
+        prev && prev.r2_bucket_bound !== res.r2.bound
+          ? { ...prev, r2_bucket_bound: res.r2.bound }
+          : prev,
+      );
       const lines = [
         res.r2.ok
           ? `✔ R2 存储桶 [IMAGE_BUCKET] 可访问（${res.r2.latency_ms} ms）`
-          : `✘ R2 存储桶异常：${res.r2.error ?? '未知错误'}`,
+          : res.r2.bound
+            ? `✘ R2 存储桶异常：${res.r2.error ?? '未知错误'}`
+            : `ⓘ ${res.r2.error ?? 'R2 存储默认关闭（尚未绑定 IMAGE_BUCKET）'}`,
         res.sophnet.ok
           ? `✔ SophNet 生图配置 [${res.sophnet.model}] 就绪（出图模式：${
               res.public_url_mode === 'r2_public_domain' ? 'R2 自定义公开域' : 'Worker 永久直链 (/media/r2/*)'
@@ -2918,7 +2930,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         : runtimeCfg.has_image_api_key && runtimeCfg.r2_bucket_bound
           ? '就绪'
           : !runtimeCfg.r2_bucket_bound
-            ? '缺R2'
+            ? runtimeCfg.has_image_api_key
+              ? '缺R2'
+              : '可选'
             : '待配',
       icon: ImageIcon,
     },
@@ -3710,10 +3724,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <span
                         className={`chip ${
-                          !runtimeCfg ? '' : runtimeCfg.r2_bucket_bound ? 'mint' : 'rose'
+                          !runtimeCfg ? '' : runtimeCfg.r2_bucket_bound ? 'mint' : 'amber'
                         }`}
                       >
-                        {!runtimeCfg ? '读取中' : runtimeCfg.r2_bucket_bound ? 'R2 已绑定' : '未绑定 R2'}
+                        {!runtimeCfg ? '读取中' : runtimeCfg.r2_bucket_bound ? 'R2 已绑定' : 'R2 未绑定（可选）'}
                       </span>
                       <span
                         className={`chip ${
@@ -3724,6 +3738,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </span>
                     </div>
                   </div>
+
+                  {runtimeCfg && !runtimeCfg.r2_bucket_bound && (
+                    <div className="feedback-box loading" role="note">
+                      <div>
+                        <strong>R2 图片存储默认关闭（不影响知识图谱与核心 MCP 记忆）。</strong>
+                      </div>
+                      <div>
+                        如需开启 AI 生图与图库持久化：请在 Cloudflare Dashboard 自建任意 R2 存储桶，然后进入当前 Worker 的{' '}
+                        <code>Settings → Bindings → Add → R2 bucket</code>，将变量名设为 <code>IMAGE_BUCKET</code>。
+                        绑定后此处会自动检测生效，且后续 Git / Workers Builds 二次重建部署会自动保留该绑定。
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid-2">
                     <div className="field">
@@ -4240,6 +4267,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {r2GalleryLoading ? (
                     <div className="muted" style={{ fontSize: 12.5, padding: '8px 0' }} role="status" aria-live="polite">
                       正在加载 Cloudflare R2 图片列表...
+                    </div>
+                  ) : runtimeCfg && !runtimeCfg.r2_bucket_bound ? (
+                    <div className="empty-box" style={{ padding: '20px 14px', display: 'grid', gap: 8, justifyItems: 'center' }}>
+                      <div className="card-title" style={{ fontSize: 14 }}>R2 图片存储默认关闭（未绑定 IMAGE_BUCKET）</div>
+                      <div className="muted" style={{ fontSize: 12, maxWidth: 560, textAlign: 'center' }}>
+                        {r2GalleryError ||
+                          '如需使用图库与生图存档，请在 Cloudflare Dashboard 自建 R2 存储桶并绑定至本 Worker（变量名 IMAGE_BUCKET），绑定后点击重新检测即可立即生效。'}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() => void refreshR2Images(galleryScope)}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" /> 重新检测 R2 绑定
+                      </button>
                     </div>
                   ) : r2GalleryError ? (
                     <div className="feedback-box error" role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
@@ -2476,5 +2478,142 @@ describe('SophNet Vision Image Generation & Cloudflare R2 Storage', () => {
     } finally {
       (globalThis as { FixedLengthStream?: unknown }).FixedLengthStream = origFLS;
     }
+  });
+
+  it('keeps R2 disabled by default in wrangler.jsonc, preserves Dashboard bindings across rebuilds via keep_bindings, and auto-detects IMAGE_BUCKET at runtime', async () => {
+    // 1. Parse wrangler.jsonc (strip comments outside string literals) and check default-off R2 + keep_bindings
+    const rawConfig = readFileSync(resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
+    let stripped = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < rawConfig.length; i++) {
+      const ch = rawConfig[i]!;
+      const next = rawConfig[i + 1];
+      if (inString) {
+        stripped += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        stripped += ch;
+      } else if (ch === '/' && next === '/') {
+        while (i < rawConfig.length && rawConfig[i] !== '\n') i++;
+        stripped += '\n';
+      } else if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < rawConfig.length && !(rawConfig[i] === '*' && rawConfig[i + 1] === '/')) i++;
+        i++;
+      } else {
+        stripped += ch;
+      }
+    }
+    const parsedConfig = JSON.parse(stripped) as {
+      r2_buckets?: unknown[];
+      unsafe?: { metadata?: { keep_bindings?: string[] } };
+    };
+    expect(parsedConfig.r2_buckets ?? []).toHaveLength(0);
+    expect(parsedConfig.unsafe?.metadata?.keep_bindings).toEqual(
+      expect.arrayContaining(['secret_text', 'secret_key', 'r2_bucket', 'hyperdrive']),
+    );
+
+    // 2. Runtime behavior without IMAGE_BUCKET (default-off state)
+    const driver = new InMemoryMySQL57Driver();
+    const configStore = new InMemoryRuntimeConfigStore();
+    const app = createApp({ driver, configStore });
+    const envWithoutR2: Env = { DEFAULT_GROUP_ID: 'main' };
+
+    const statusOff = await app.fetch(new Request('https://worker.example.com/api/status'), envWithoutR2);
+    expect(statusOff.status).toBe(200);
+    const statusOffJson = (await statusOff.json()) as { r2_bound: boolean; image_gen_configured: boolean };
+    expect(statusOffJson.r2_bound).toBe(false);
+    expect(statusOffJson.image_gen_configured).toBe(false);
+
+    const cfgOff = await app.fetch(new Request('https://worker.example.com/api/config'), envWithoutR2);
+    expect(cfgOff.status).toBe(200);
+    const cfgOffJson = (await cfgOff.json()) as { r2_bucket_bound: boolean };
+    expect(cfgOffJson.r2_bucket_bound).toBe(false);
+
+    const imagesOff = await app.fetch(new Request('https://worker.example.com/api/images'), envWithoutR2);
+    expect(imagesOff.status).toBe(200);
+    const imagesOffJson = (await imagesOff.json()) as { r2_bound: boolean; images: unknown[]; message?: string };
+    expect(imagesOffJson.r2_bound).toBe(false);
+    expect(imagesOffJson.images).toEqual([]);
+    expect(imagesOffJson.message).toContain('IMAGE_BUCKET');
+
+    const probeOff = await app.fetch(
+      new Request('https://worker.example.com/api/config/test-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_api_key: 'sk-test-probe-only' }),
+      }),
+      envWithoutR2,
+    );
+    expect(probeOff.status).toBe(200);
+    const probeOffJson = (await probeOff.json()) as {
+      ok: boolean;
+      r2: { bound: boolean; ok: boolean; error?: string };
+      sophnet: { ok: boolean };
+    };
+    expect(probeOffJson.ok).toBe(false);
+    expect(probeOffJson.r2.bound).toBe(false);
+    expect(probeOffJson.r2.ok).toBe(false);
+    expect(probeOffJson.r2.error).toContain('IMAGE_BUCKET');
+    expect(probeOffJson.sophnet.ok).toBe(true);
+
+    const refOff = await app.fetch(
+      new Request('https://worker.example.com/api/images/reference?group_id=main', {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: SAMPLE_PNG_BYTES,
+      }),
+      envWithoutR2,
+    );
+    expect(refOff.status).toBe(503);
+
+    // 3. Once user binds IMAGE_BUCKET in Dashboard (and rebuilds preserve it), runtime auto-detects it immediately
+    const bucket = new InMemoryR2Bucket();
+    const envWithR2: Env = {
+      DEFAULT_GROUP_ID: 'main',
+      IMAGE_BUCKET: bucket,
+      IMAGE_API_KEY: 'sk-test-probe-only',
+    };
+
+    const statusOn = await app.fetch(new Request('https://worker.example.com/api/status'), envWithR2);
+    expect(statusOn.status).toBe(200);
+    const statusOnJson = (await statusOn.json()) as { r2_bound: boolean; image_gen_configured: boolean };
+    expect(statusOnJson.r2_bound).toBe(true);
+    expect(statusOnJson.image_gen_configured).toBe(true);
+
+    const cfgOn = await app.fetch(new Request('https://worker.example.com/api/config'), envWithR2);
+    expect(cfgOn.status).toBe(200);
+    const cfgOnJson = (await cfgOn.json()) as { r2_bucket_bound: boolean };
+    expect(cfgOnJson.r2_bucket_bound).toBe(true);
+
+    const imagesOn = await app.fetch(new Request('https://worker.example.com/api/images'), envWithR2);
+    expect(imagesOn.status).toBe(200);
+    const imagesOnJson = (await imagesOn.json()) as { r2_bound: boolean; images: unknown[] };
+    expect(imagesOnJson.r2_bound).toBe(true);
+    expect(imagesOnJson.images).toEqual([]);
+
+    const probeOn = await app.fetch(
+      new Request('https://worker.example.com/api/config/test-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+      envWithR2,
+    );
+    expect(probeOn.status).toBe(200);
+    const probeOnJson = (await probeOn.json()) as { ok: boolean; r2: { bound: boolean; ok: boolean } };
+    expect(probeOnJson.ok).toBe(true);
+    expect(probeOnJson.r2.bound).toBe(true);
+    expect(probeOnJson.r2.ok).toBe(true);
   });
 });

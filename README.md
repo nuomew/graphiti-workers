@@ -5,7 +5,7 @@
 基于 [`getzep/graphiti-workers`](https://github.com/getzep/graphiti)（`graphiti-core 0.32.1` + `mcp-server 1.1.5`）完整移植与二次开发的 **TypeScript 原生 Cloudflare Workers 版本**：
 
 - **纯 MySQL 5.7 存储**：无需 Neo4j、FalkorDB 或任何外部向量数据库，二进制向量紧凑存入 `MEDIUMBLOB`，严格兼容 MySQL 5.7 语法与索引限制（共 **16 张表**，学习闭环与工程复利 5 张表支持按需懒建表自愈；`listGroupIds` 自动合并核心图谱表与 5 张学习表）。
-- **Cloudflare 原生全栈能力**：**Workers + Workers Static Assets (`run_worker_first`) + D1 (`CONFIG_DB`) + R2 (`IMAGE_BUCKET`) + SQLite Durable Objects + Workflows + Workers AI** 一体化部署。
+- **Cloudflare 原生全栈能力**：**Workers + Workers Static Assets (`run_worker_first`) + D1 (`CONFIG_DB`) + 可选 R2 (`IMAGE_BUCKET`，默认关闭) + SQLite Durable Objects + Workflows + Workers AI** 一体化部署。
 - **零命令行网页配置与边缘口令门禁**：部署完成打开浏览器即可图形化配置 MySQL 5.7、大模型与向量模型、**SophNet 视觉生图 API 与 R2 图库**、现场测试连接、一键初始化全部 16 张表；支持 **控制台访问口令（`PBKDF2-SHA256` + `HttpOnly` Cookie 1–30 天本机免验）**，未验证访问 `/` 或前端静态包会在 Worker 边缘直接返回 HTTP 401 独立门禁拦截。
 - **完整双时态图谱 + 云端自进化闭环 + 工程复利 + AI 视觉生图 R2 归档（29 个 MCP 工具 + 2 个原生 Prompt）**：完整兼容上游 13 个 Graphiti 工具，内置技能演化（支持分页、`offset`/`total`/`has_more`、反馈胜率加权排序与非破坏性历史回滚）、故障避坑本、设计架构蓝图、跨库护栏召回、用户偏好档案、跨会话记忆、异步任务查询与学习记录删除，并新增 **SophNet 生图 + Cloudflare R2 持久化工具（`generate_image` / `check_image_task` / `list_generated_images`）**，支持 **MCP 高危软锁（`mcp_block_destructive`）与作用域/只读 API 令牌（`gw_tok_...`）**，开箱对接 Antigravity、Claude Code、Cursor、Windsurf 及 Cloudflare Zero Trust MCP Portals。
 - **GRAPHITI ASTRA 中文控制台（v7 沙勒 OS 风格）**：238px 磨砂雪白侧边栏与右斜青蓝（`#128AFA`）激活导航条、双主题（日间「晴空沙勒」/ 夜间「星夜沙勒」）、Hero 画廊 + KPI + 星区卡片总览页、星轨星座图谱画布（支持 1-hop 实体档案**手工编辑与重复实体合并**）、长文 Markdown 自动分段录入与失败任务一键重试、**零凭据 JSON 备份导出/恢复**，以及 **6 页签 11 大领域自主提取与魔导书武装库**（含技能历史 Diff/一键回滚、`SKILL.md` 拖拽解析预填与 **健康度体检清理**）。
@@ -17,7 +17,8 @@
 ## 一、一键部署到 Cloudflare Workers（零命令行）
 
 1. 点击上方 **Deploy to Cloudflare** 按钮（或在 Cloudflare Dashboard → **Workers & Pages → 导入 Git 仓库** 关联本仓库）。
-   - [`wrangler.jsonc`](./wrangler.jsonc) 已配置 `"build": { "command": "npm run build:web" }` 与原生绑定（`CONFIG_DB` D1、`IMAGE_BUCKET` R2、`GROUP_QUEUE_DO`、`EPISODE_WORKFLOW`、`COMMUNITY_WORKFLOW`、`AI`、`ASSETS`），部署时自动创建 D1 并编译中文控制台一键上线（若账号首次使用 R2，请先在 Cloudflare Dashboard 开通 R2 并创建或关联 `graphiti-generated-images` 存储桶）。
+   - [`wrangler.jsonc`](./wrangler.jsonc) 已配置 `"build": { "command": "npm run build:web" }` 与原生绑定（`CONFIG_DB` D1、`GROUP_QUEUE_DO`、`EPISODE_WORKFLOW`、`COMMUNITY_WORKFLOW`、`AI`、`ASSETS`），部署时自动创建 D1 并编译中文控制台一键上线。
+   - **R2 图片存储默认关闭**：首次部署无需开通 Cloudflare R2 或提前建桶即可成功上线。如需启用 AI 生图持久化，请在 Cloudflare Dashboard 自行创建任意 R2 存储桶，然后进入当前 Worker 的 **Settings → Bindings → Add → R2 bucket**，将变量名设为 `IMAGE_BUCKET`（或在 [`wrangler.jsonc`](./wrangler.jsonc) 中取消 `r2_buckets` 注释）；绑定后运行期会自动检测生效，且 [`wrangler.jsonc`](./wrangler.jsonc) 已配置 `keep_bindings`（`r2_bucket` / `hyperdrive` / `secret_text` / `secret_key`），后续 Git / Workers Builds 二次重建部署会自动保留已绑定的 R2 存储桶与 Secrets，不会覆盖丢失。
 2. 部署完成后，直接打开分配好的 Worker 网址 `/`（或 `/admin`）：
    - **步骤 1 · 配置 MySQL 5.7 数据库**：首次打开未连库时，前往 **「系统设置」** 填写 **主机 / 端口（默认 `3306`）/ 数据库名 / 用户名 / 密码 / TLS 加密开关**（或直接粘贴 `mysql://用户名:密码@主机:3306/数据库名` 点击 **解析填充**）→ 点击 **「测试连接」** 核验 MySQL 版本与延迟 → 点击 **「保存数据库配置」** → 点击 **「一键初始化 MySQL 5.7 表结构（16 张表）」**（也可手动导入 [`migrations/0001_init_mysql57.sql`](./migrations/0001_init_mysql57.sql)）。
    - **步骤 2 · 配置大模型与向量模型**：
@@ -28,12 +29,12 @@
      - 点击 **「测试模型」** 同时验证对话模型与向量模型（自动探测并校准向量维度）→ 双绿后点击 **「保存模型配置」**。
    - **步骤 3 · 设置访问保护令牌、高危软锁、作用域令牌与控制台访问口令（强烈建议）**：
      - 在 **「MCP 29 工具接入」** 中设置主 `API_AUTH_TOKEN`，可按需开启 **MCP 高危删除软锁（`mcp_block_destructive`）** 防止 Agent 误删数据（仅拦截 `/mcp`，不影响 Web 控制台管理员维护），或签发限定分区与读写权限的 **作用域 / 只读 API 令牌（`gw_tok_...`，创建时仅展示一次明文，支持随时吊销）**；
-     - 在 **「AI 生图与 R2 存储」** 页签中可配置 SophNet API Base URL（默认 `https://www.sophnet.com/api/open-apis/projects/easyllms`）、SophNet API Key（支持控制台 D1 持久化或 `IMAGE_API_KEY` Worker Secret，永不回显明文）、默认生图模型（如 `Qwen-Image-Plus` / `Z-Image-Turbo` / `doubao-seedream-5-0-260128` / `qwen-image-2.0-pro`）及可选 R2 自定义公开访问域名（默认留空即直接使用本 Worker `/media/r2/generated/*` 永久直链，免签名永不过期），并可在线试跑生图与浏览/管理 R2 图库；
+     - 在 **「AI 生图与 R2 存储」** 页签中可查看 R2 自动检测状态（默认关闭，按需在 Dashboard 绑定 `IMAGE_BUCKET` 后自动识别且二次重建不丢失），并配置 SophNet API Base URL（默认 `https://www.sophnet.com/api/open-apis/projects/easyllms`）、SophNet API Key（支持控制台 D1 持久化或 `IMAGE_API_KEY` Worker Secret，永不回显明文）、默认生图模型（如 `Qwen-Image-Plus` / `Z-Image-Turbo` / `doubao-seedream-5-0-260128` / `qwen-image-2.0-pro`）及可选 R2 自定义公开访问域名（默认留空即直接使用本 Worker `/media/r2/generated/*` 永久直链，免签名永不过期），并可在线试跑生图与浏览/管理 R2 图库；
      - 在 **「访问口令」** 页签中设置控制台口令（支持 1–30 天本机 `HttpOnly` Cookie 免验，换机或清理 Cookie 后强制在 Worker 边缘重新验证）；
      - 在 **「备份与恢复」** 页签中可一键导出/恢复 **零凭据、无向量体积的 `graphiti-workers-backup/v1` JSON 快照**（支持 `merge` 增量合并与 `replace_groups` 按分区重建）。
 
 > **持久化与安全说明**：控制台运行时配置与口令哈希（`PBKDF2-SHA256` + 随机盐 + 可轮换 HMAC 密钥）主存于 Cloudflare D1（`CONFIG_DB`）并镜像同步到 SQLite Durable Object（`GroupSerialQueueDO`），跨设备与后台 Workflows 实时共享；接口返回与错误日志严格脱敏，永不回传明文数据库密码、口令或 API Key。
-> 也完全兼容在 Cloudflare Dashboard → **Settings → Variables and Secrets** 配置 `MYSQL_URI`、`OPENAI_API_KEY`、`IMAGE_API_KEY`、`API_AUTH_TOKEN` 或挂载 `HYPERDRIVE`（优先级：`HYPERDRIVE` 绑定 > D1/DO 控制台配置 > Worker Secrets/Vars；环境变量中的 `API_AUTH_TOKEN` 为最高安全底线）。
+> 也完全兼容在 Cloudflare Dashboard → **Settings → Variables and Secrets / Bindings** 配置 `MYSQL_URI`、`OPENAI_API_KEY`、`IMAGE_API_KEY`、`API_AUTH_TOKEN` 或手动绑定 `IMAGE_BUCKET`（R2）/ `HYPERDRIVE`（优先级：`HYPERDRIVE` 绑定 > D1/DO 控制台配置 > Worker Secrets/Vars；环境变量中的 `API_AUTH_TOKEN` 为最高安全底线；后续二次重建自动保留已绑定的 Secrets、R2 与 Hyperdrive）。
 
 ---
 
@@ -492,7 +493,7 @@ npx wrangler hyperdrive create graphiti-mysql57 \
 │   └── src/components/                # WorkspaceHome.tsx / GraphCanvas.tsx / LearningPanel.tsx / WorkspaceViews.tsx / PasscodeGate.tsx
 ├── tests/                             # Vitest 单元测试与端到端集成测试（8 套件 / 68 用例）
 ├── legacy-python/                     # 原上游 Python 仓库完整归档（只读对照）
-└── wrangler.jsonc                     # Cloudflare Workers + D1 + R2 + DO + Workflows + AI + Static Assets 配置
+└── wrangler.jsonc                     # Cloudflare Workers + D1 + DO + Workflows + AI + Static Assets 配置（R2 默认关闭，支持重建自动保留 Dashboard 绑定）
 ```
 
 常用工程命令：

@@ -1192,7 +1192,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
           bound: false,
           ok: false,
           latency_ms: 0,
-          error: '未绑定 R2 存储桶 (IMAGE_BUCKET)，请确认已在 Cloudflare 开通 R2 并配置 wrangler.jsonc r2_buckets',
+          error:
+            'R2 存储默认关闭（尚未绑定 IMAGE_BUCKET）。如需启用图片存储，请先在 Cloudflare Dashboard 自建 R2 存储桶，并在当前 Worker 的「Settings → Bindings」绑定为 IMAGE_BUCKET（绑定后自动检测生效，且后续重建部署会自动保留）',
         };
       }
       const start = Date.now();
@@ -1246,7 +1247,9 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     const parts: string[] = [
       r2Probe.ok
         ? `R2 存储桶 [IMAGE_BUCKET] 正常（${r2Probe.latency_ms} ms）`
-        : `R2 存储桶异常：${r2Probe.error}`,
+        : r2Probe.bound
+          ? `R2 存储桶异常：${r2Probe.error}`
+          : `R2 未绑定（默认关闭）：${r2Probe.error}`,
       sophnetOk
         ? `SophNet 生图配置 [${model}] 就绪（不消耗生图额度）`
         : `SophNet 生图配置未就绪：${sophnetError}`,
@@ -1298,7 +1301,8 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
         images: [],
         truncated: false,
         cursor: null,
-        message: '尚未挂载 R2 桶绑定 (IMAGE_BUCKET)',
+        message:
+          'R2 存储默认关闭（未绑定 IMAGE_BUCKET）。如需启用图库存储，请在 Cloudflare Dashboard 自建 R2 桶并绑定为 IMAGE_BUCKET，绑定后会自动检测生效且重建不丢失',
       });
     }
 
@@ -1353,7 +1357,13 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
     if (denied) return denied;
 
     if (!resolved.env.IMAGE_BUCKET) {
-      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+      return c.json(
+        {
+          error:
+            'R2 存储默认关闭（当前 Worker 未绑定 IMAGE_BUCKET）。请先在 Cloudflare Dashboard 自建 R2 存储桶并绑定为 IMAGE_BUCKET',
+        },
+        503,
+      );
     }
 
     const declaredMime = (c.req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
