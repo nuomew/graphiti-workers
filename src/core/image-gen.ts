@@ -1137,7 +1137,7 @@ async function verifyAndPersistImageStreamToR2(params: {
 function requireImageBucket(env: Env): R2BucketLike {
   if (!env.IMAGE_BUCKET) {
     throw new Error(
-      'R2 storage is disabled by default (`IMAGE_BUCKET` is not bound). Create an R2 bucket in Cloudflare Dashboard and bind it to this Worker under Settings → Bindings as `IMAGE_BUCKET` (auto-detected at runtime and preserved across rebuilds), or uncomment `r2_buckets` in wrangler.jsonc.',
+      'R2 bucket binding `IMAGE_BUCKET` is not attached. Ensure R2 is enabled on your Cloudflare account and deploy with `r2_buckets` in wrangler.jsonc, or bind an R2 bucket as `IMAGE_BUCKET` in Cloudflare Dashboard (Settings → Bindings).',
     );
   }
   return env.IMAGE_BUCKET;

@@ -2480,8 +2480,8 @@ describe('SophNet Vision Image Generation & Cloudflare R2 Storage', () => {
     }
   });
 
-  it('keeps R2 disabled by default in wrangler.jsonc, preserves Dashboard bindings across rebuilds via keep_bindings, and auto-detects IMAGE_BUCKET at runtime', async () => {
-    // 1. Parse wrangler.jsonc (strip comments outside string literals) and check default-off R2 + keep_bindings
+  it('configures IMAGE_BUCKET in wrangler.jsonc for R2 auto-deploy, preserves Dashboard bindings across rebuilds via keep_bindings, and auto-detects IMAGE_BUCKET at runtime', async () => {
+    // 1. Parse wrangler.jsonc (strip comments outside string literals) and check R2 auto-deploy + keep_bindings
     const rawConfig = readFileSync(resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
     let stripped = '';
     let inString = false;
@@ -2515,10 +2515,19 @@ describe('SophNet Vision Image Generation & Cloudflare R2 Storage', () => {
       }
     }
     const parsedConfig = JSON.parse(stripped) as {
-      r2_buckets?: unknown[];
+      name?: string;
+      r2_buckets?: Array<{ binding?: string; bucket_name?: string }>;
       unsafe?: { metadata?: { keep_bindings?: string[] } };
     };
-    expect(parsedConfig.r2_buckets ?? []).toHaveLength(0);
+    expect(parsedConfig.name).toBe('graphiti-workers');
+    expect(parsedConfig.r2_buckets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          binding: 'IMAGE_BUCKET',
+          bucket_name: 'graphiti-generated-images',
+        }),
+      ]),
+    );
     expect(parsedConfig.unsafe?.metadata?.keep_bindings).toEqual(
       expect.arrayContaining(['secret_text', 'secret_key', 'r2_bucket', 'hyperdrive']),
     );

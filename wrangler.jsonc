@@ -24,19 +24,16 @@
       "database_name": "graphiti-console-config"
     }
   ],
-  // Optional: Cloudflare R2 bucket for SophNet AI-generated image archiving (disabled by default
-  // so first-time deploys succeed even when R2 is not enabled on the Cloudflare account).
-  // To enable image storage later, either:
-  //   1. Create any R2 bucket in Cloudflare Dashboard and bind it to this Worker under
-  //      Settings -> Bindings -> Add -> R2 bucket with variable name "IMAGE_BUCKET"
-  //      (detected automatically at runtime and preserved across future rebuilds via keep_bindings), or
-  //   2. Uncomment the block below and set your bucket_name before deploying.
-  // "r2_buckets": [
-  //   {
-  //     "binding": "IMAGE_BUCKET",
-  //     "bucket_name": "graphiti-generated-images"
-  //   }
-  // ],
+  // Cloudflare R2 bucket storing AI-generated images from SophNet vision API.
+  // Wrangler Automatic Resource Provisioning will auto-create this bucket on deploy when R2 is
+  // enabled on the Cloudflare account (or attach/inherit the existing bucket on subsequent deploys).
+  // If deploying to an account without R2 enabled, comment out this block to deploy without R2.
+  "r2_buckets": [
+    {
+      "binding": "IMAGE_BUCKET",
+      "bucket_name": "graphiti-generated-images"
+    }
+  ],
   "vars": {
     "DEFAULT_GROUP_ID": "main",
     "OPENAI_BASE_URL": "https://api.openai.com/v1",

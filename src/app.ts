@@ -281,7 +281,7 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
     }
 
     if (!c.env.IMAGE_BUCKET) {
-      return c.json({ error: 'R2 存储默认关闭（当前 Worker 未绑定 IMAGE_BUCKET）' }, 503);
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
     }
 
     const obj = await c.env.IMAGE_BUCKET.get(rawKey);

@@ -2040,7 +2040,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (!res.r2_bound) {
         setR2Images([]);
         setR2NextCursor(null);
-        setR2GalleryError(res.message || 'R2 存储默认关闭（未绑定 IMAGE_BUCKET）');
+        setR2GalleryError(res.message || '尚未挂载 R2 桶绑定 (IMAGE_BUCKET)');
         return;
       }
       setR2GalleryError(null);
@@ -2470,7 +2470,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           ? `✔ R2 存储桶 [IMAGE_BUCKET] 可访问（${res.r2.latency_ms} ms）`
           : res.r2.bound
             ? `✘ R2 存储桶异常：${res.r2.error ?? '未知错误'}`
-            : `ⓘ ${res.r2.error ?? 'R2 存储默认关闭（尚未绑定 IMAGE_BUCKET）'}`,
+            : `ⓘ ${res.r2.error ?? '尚未绑定 R2 存储桶 (IMAGE_BUCKET)'}`,
         res.sophnet.ok
           ? `✔ SophNet 生图配置 [${res.sophnet.model}] 就绪（出图模式：${
               res.public_url_mode === 'r2_public_domain' ? 'R2 自定义公开域' : 'Worker 永久直链 (/media/r2/*)'
@@ -3742,12 +3742,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {runtimeCfg && !runtimeCfg.r2_bucket_bound && (
                     <div className="feedback-box loading" role="note">
                       <div>
-                        <strong>R2 图片存储默认关闭（不影响知识图谱与核心 MCP 记忆）。</strong>
+                        <strong>当前尚未检测到 R2 桶绑定（不影响知识图谱与核心 MCP 记忆）。</strong>
                       </div>
                       <div>
-                        如需开启 AI 生图与图库持久化：请在 Cloudflare Dashboard 自建任意 R2 存储桶，然后进入当前 Worker 的{' '}
-                        <code>Settings → Bindings → Add → R2 bucket</code>，将变量名设为 <code>IMAGE_BUCKET</code>。
-                        绑定后此处会自动检测生效，且后续 Git / Workers Builds 二次重建部署会自动保留该绑定。
+                        请确认已在 Cloudflare 开通 R2 并通过 <code>wrangler.jsonc</code> 自动部署，或在当前 Worker 的{' '}
+                        <code>Settings → Bindings → Add → R2 bucket</code> 手动绑定变量名 <code>IMAGE_BUCKET</code>
+                        （绑定后此处自动检测生效，且后续重建部署会自动保留）。
                       </div>
                     </div>
                   )}
@@ -4270,10 +4270,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   ) : runtimeCfg && !runtimeCfg.r2_bucket_bound ? (
                     <div className="empty-box" style={{ padding: '20px 14px', display: 'grid', gap: 8, justifyItems: 'center' }}>
-                      <div className="card-title" style={{ fontSize: 14 }}>R2 图片存储默认关闭（未绑定 IMAGE_BUCKET）</div>
+                      <div className="card-title" style={{ fontSize: 14 }}>尚未绑定 R2 存储桶（IMAGE_BUCKET）</div>
                       <div className="muted" style={{ fontSize: 12, maxWidth: 560, textAlign: 'center' }}>
                         {r2GalleryError ||
-                          '如需使用图库与生图存档，请在 Cloudflare Dashboard 自建 R2 存储桶并绑定至本 Worker（变量名 IMAGE_BUCKET），绑定后点击重新检测即可立即生效。'}
+                          '请确认已开通 Cloudflare R2 并通过 wrangler.jsonc 自动部署，或在 Cloudflare Dashboard 绑定变量名 IMAGE_BUCKET 后点击重新检测。'}
                       </div>
                       <button
                         type="button"
