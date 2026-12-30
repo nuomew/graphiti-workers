@@ -4509,4 +4509,71 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(tableExists).toBe(true);
     expect(d1Sqls.some((s) => s.includes('CREATE TABLE IF NOT EXISTS runtime_config'))).toBe(true);
   });
+
+  it('clears forgotten console passcode once per CONSOLE_PASSCODE_RESET_TOKEN without affecting subsequent new passcodes or other settings', async () => {
+    const driver = new InMemoryMySQL57Driver();
+    const store = new InMemoryRuntimeConfigStore();
+    await store.save({
+      mysql_host: 'db.keep-me.internal',
+      mysql_port: 3306,
+      mysql_database: 'graphiti',
+      mysql_user: 'admin',
+      mysql_password: 'secret-pw',
+    });
+
+    const app = createApp({ driver, configStore: store });
+    const baseEnv: Env = { DEFAULT_GROUP_ID: 'main' };
+
+    // 1. Enable passcode and confirm edge HTML + API are locked (401)
+    const setRes = await app.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'forgotten-pass-1', remember_days: 7 }),
+      }),
+      baseEnv,
+    );
+    expect(setRes.status).toBe(200);
+
+    const lockedRoot = await app.fetch(new Request('http://localhost/'), baseEnv);
+    expect(lockedRoot.status).toBe(401);
+    const lockedCfg = await app.fetch(new Request('http://localhost/api/config'), baseEnv);
+    expect(lockedCfg.status).toBe(401);
+
+    // 2. Deploy with CONSOLE_PASSCODE_RESET_TOKEN -> first visit clears passcode once & preserves MySQL settings
+    const resetEnv1: Env = { ...baseEnv, CONSOLE_PASSCODE_RESET_TOKEN: 'reset-v1' };
+    const unlockedRoot = await app.fetch(new Request('http://localhost/'), resetEnv1);
+    expect(unlockedRoot.status).toBe(200);
+
+    const cfgAfterReset = await app.fetch(new Request('http://localhost/api/config'), resetEnv1);
+    expect(cfgAfterReset.status).toBe(200);
+    const cfgJson = (await cfgAfterReset.json()) as {
+      has_console_passcode: boolean;
+      mysql_host: string;
+    };
+    expect(cfgJson.has_console_passcode).toBe(false);
+    expect(cfgJson.mysql_host).toBe('db.keep-me.internal');
+
+    // 3. Setting a brand-new passcode while the same reset token remains in env MUST stay locked
+    const setRes2 = await app.fetch(
+      new Request('http://localhost/api/passcode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'brand-new-pass-2', remember_days: 7 }),
+      }),
+      resetEnv1,
+    );
+    expect(setRes2.status).toBe(200);
+
+    const stillLockedRoot = await app.fetch(new Request('http://localhost/'), resetEnv1);
+    expect(stillLockedRoot.status).toBe(401);
+    const stillLockedCfg = await app.fetch(new Request('http://localhost/api/config'), resetEnv1);
+    expect(stillLockedCfg.status).toBe(401);
+
+    // 4. Rotating CONSOLE_PASSCODE_RESET_TOKEN to a new value clears the new passcode once again
+    const resetEnv2: Env = { ...baseEnv, CONSOLE_PASSCODE_RESET_TOKEN: 'reset-v2' };
+    const unlockedAgain = await app.fetch(new Request('http://localhost/api/config'), resetEnv2);
+    expect(unlockedAgain.status).toBe(200);
+    expect(((await unlockedAgain.json()) as { has_console_passcode: boolean }).has_console_passcode).toBe(false);
+  });
 });

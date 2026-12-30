@@ -103,6 +103,7 @@ export interface StoredRuntimeConfig {
   console_passcode_secret?: string;
   console_passcode_remember_days?: number;
   console_passcode_updated_at?: string;
+  console_passcode_reset_applied?: string;
 
   updated_at?: string;
 }
@@ -239,6 +240,7 @@ export const StoredRuntimeConfigSnapshotSchema = z.object({
   console_passcode_secret: z.string().max(256).optional(),
   console_passcode_remember_days: z.number().int().optional(),
   console_passcode_updated_at: z.string().max(64).optional(),
+  console_passcode_reset_applied: z.string().max(128).optional(),
   updated_at: z.string().max(64).optional(),
 });
 
@@ -258,6 +260,7 @@ export const PasscodeConfigPatchSchema = z.object({
     .max(MAX_PASSCODE_REMEMBER_DAYS)
     .optional(),
   clear_console_passcode: z.boolean().optional(),
+  console_passcode_reset_applied: z.string().min(1).max(128).optional(),
 });
 
 export type PasscodeConfigPatch = z.infer<typeof PasscodeConfigPatchSchema>;
@@ -275,15 +278,32 @@ export function mergeStoredPasscodeConfig(
     delete next.console_passcode_secret;
     next.console_passcode_updated_at = nowIso;
   } else {
-    if (patch.console_passcode_hash) next.console_passcode_hash = patch.console_passcode_hash;
-    if (patch.console_passcode_salt) next.console_passcode_salt = patch.console_passcode_salt;
-    if (patch.console_passcode_secret) next.console_passcode_secret = patch.console_passcode_secret;
+    let passcodeChanged = false;
+    if (patch.console_passcode_hash) {
+      next.console_passcode_hash = patch.console_passcode_hash;
+      passcodeChanged = true;
+    }
+    if (patch.console_passcode_salt) {
+      next.console_passcode_salt = patch.console_passcode_salt;
+      passcodeChanged = true;
+    }
+    if (patch.console_passcode_secret) {
+      next.console_passcode_secret = patch.console_passcode_secret;
+      passcodeChanged = true;
+    }
     if (patch.console_passcode_remember_days !== undefined) {
       next.console_passcode_remember_days = clampPasscodeRememberDays(
         patch.console_passcode_remember_days,
       );
+      passcodeChanged = true;
     }
-    next.console_passcode_updated_at = nowIso;
+    if (passcodeChanged) {
+      next.console_passcode_updated_at = nowIso;
+    }
+  }
+
+  if (patch.console_passcode_reset_applied) {
+    next.console_passcode_reset_applied = patch.console_passcode_reset_applied;
   }
 
   next.updated_at = nowIso;
@@ -1592,10 +1612,31 @@ export async function resolveEffectiveEnv(
   baseEnv: Env,
   overrideStore?: RuntimeConfigStore,
 ): Promise<EffectiveEnvResolution> {
-  const { stored, persistentStoreAvailable, configStoreBackend } = await readRuntimeConfig(
+  let { stored, persistentStoreAvailable, configStoreBackend } = await readRuntimeConfig(
     baseEnv,
     overrideStore,
   );
+  const resetToken = baseEnv.CONSOLE_PASSCODE_RESET_TOKEN?.trim().slice(0, 128);
+  if (resetToken && stored.console_passcode_reset_applied !== resetToken) {
+    const hasStoredPasscode = Boolean(
+      stored.console_passcode_hash ||
+        stored.console_passcode_salt ||
+        stored.console_passcode_secret,
+    );
+    const patch: PasscodeConfigPatch = hasStoredPasscode
+      ? { clear_console_passcode: true, console_passcode_reset_applied: resetToken }
+      : { console_passcode_reset_applied: resetToken };
+    if (persistentStoreAvailable) {
+      try {
+        stored = await savePasscodeConfig(baseEnv, patch, overrideStore);
+      } catch (err) {
+        console.warn('[config-store] Failed to persist one-shot console passcode reset:', err);
+        stored = mergeStoredPasscodeConfig(stored, patch);
+      }
+    } else {
+      stored = mergeStoredPasscodeConfig(stored, patch);
+    }
+  }
   return mergeRuntimeConfigWithEnv(baseEnv, stored, persistentStoreAvailable, configStoreBackend);
 }
 

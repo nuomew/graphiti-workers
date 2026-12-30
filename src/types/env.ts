@@ -126,6 +126,8 @@ export interface Env {
 
   // Optional auth token protecting /mcp and /api/*
   API_AUTH_TOKEN?: string;
+  // Optional one-shot console passcode reset marker (clears stored passcode once per distinct value)
+  CONSOLE_PASSCODE_RESET_TOKEN?: string;
 
   // Default namespace
   DEFAULT_GROUP_ID?: string;
