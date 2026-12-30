@@ -4510,7 +4510,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(d1Sqls.some((s) => s.includes('CREATE TABLE IF NOT EXISTS runtime_config'))).toBe(true);
   });
 
-  it('clears forgotten console passcode once per CONSOLE_PASSCODE_RESET_TOKEN without affecting subsequent new passcodes or other settings', async () => {
+  it('clears forgotten console passcode and console-stored API tokens once per CONSOLE_PASSCODE_RESET_TOKEN without affecting subsequent new credentials or other settings', async () => {
     const driver = new InMemoryMySQL57Driver();
     const store = new InMemoryRuntimeConfigStore();
     await store.save({
@@ -4519,16 +4519,27 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
       mysql_database: 'graphiti',
       mysql_user: 'admin',
       mysql_password: 'secret-pw',
+      api_auth_token: 'forgotten-api-token-1',
+      add_scoped_token: {
+        label: 'old-scoped',
+        role: 'readonly',
+        allowed_groups: ['main'],
+        block_destructive: true,
+        token: 'gw_tok_oldscopedtoken123456789012',
+      },
     });
 
     const app = createApp({ driver, configStore: store });
     const baseEnv: Env = { DEFAULT_GROUP_ID: 'main' };
 
-    // 1. Enable passcode and confirm edge HTML + API are locked (401)
+    // 1. Enable passcode (authorized with primary token first) and confirm edge HTML + API are locked (401)
     const setRes = await app.fetch(
       new Request('http://localhost/api/passcode', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer forgotten-api-token-1',
+        },
         body: JSON.stringify({ passcode: 'forgotten-pass-1', remember_days: 7 }),
       }),
       baseEnv,
@@ -4540,7 +4551,7 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     const lockedCfg = await app.fetch(new Request('http://localhost/api/config'), baseEnv);
     expect(lockedCfg.status).toBe(401);
 
-    // 2. Deploy with CONSOLE_PASSCODE_RESET_TOKEN -> first visit clears passcode once & preserves MySQL settings
+    // 2. Deploy with CONSOLE_PASSCODE_RESET_TOKEN -> first visit clears passcode + stored API tokens & preserves MySQL settings
     const resetEnv1: Env = { ...baseEnv, CONSOLE_PASSCODE_RESET_TOKEN: 'reset-v1' };
     const unlockedRoot = await app.fetch(new Request('http://localhost/'), resetEnv1);
     expect(unlockedRoot.status).toBe(200);
@@ -4549,16 +4560,33 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     expect(cfgAfterReset.status).toBe(200);
     const cfgJson = (await cfgAfterReset.json()) as {
       has_console_passcode: boolean;
+      has_api_auth_token: boolean;
+      scoped_api_tokens: unknown[];
       mysql_host: string;
     };
     expect(cfgJson.has_console_passcode).toBe(false);
+    expect(cfgJson.has_api_auth_token).toBe(false);
+    expect(cfgJson.scoped_api_tokens).toEqual([]);
     expect(cfgJson.mysql_host).toBe('db.keep-me.internal');
 
-    // 3. Setting a brand-new passcode while the same reset token remains in env MUST stay locked
+    // 3. Setting a brand-new passcode and API token while the same reset token remains in env MUST stay active
+    const setTokenRes = await app.fetch(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_auth_token: 'brand-new-api-token-2' }),
+      }),
+      resetEnv1,
+    );
+    expect(setTokenRes.status).toBe(200);
+
     const setRes2 = await app.fetch(
       new Request('http://localhost/api/passcode', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer brand-new-api-token-2',
+        },
         body: JSON.stringify({ passcode: 'brand-new-pass-2', remember_days: 7 }),
       }),
       resetEnv1,
@@ -4570,10 +4598,15 @@ describe('All 29 MCP Tools (Streamable HTTP), REST API & Auth Boundary', () => {
     const stillLockedCfg = await app.fetch(new Request('http://localhost/api/config'), resetEnv1);
     expect(stillLockedCfg.status).toBe(401);
 
-    // 4. Rotating CONSOLE_PASSCODE_RESET_TOKEN to a new value clears the new passcode once again
+    // 4. Rotating CONSOLE_PASSCODE_RESET_TOKEN to a new value clears both the new passcode and API token once again
     const resetEnv2: Env = { ...baseEnv, CONSOLE_PASSCODE_RESET_TOKEN: 'reset-v2' };
     const unlockedAgain = await app.fetch(new Request('http://localhost/api/config'), resetEnv2);
     expect(unlockedAgain.status).toBe(200);
-    expect(((await unlockedAgain.json()) as { has_console_passcode: boolean }).has_console_passcode).toBe(false);
+    const unlockedJson = (await unlockedAgain.json()) as {
+      has_console_passcode: boolean;
+      has_api_auth_token: boolean;
+    };
+    expect(unlockedJson.has_console_passcode).toBe(false);
+    expect(unlockedJson.has_api_auth_token).toBe(false);
   });
 });

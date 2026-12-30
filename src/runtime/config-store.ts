@@ -260,6 +260,7 @@ export const PasscodeConfigPatchSchema = z.object({
     .max(MAX_PASSCODE_REMEMBER_DAYS)
     .optional(),
   clear_console_passcode: z.boolean().optional(),
+  clear_api_auth_tokens: z.boolean().optional(),
   console_passcode_reset_applied: z.string().min(1).max(128).optional(),
 });
 
@@ -300,6 +301,11 @@ export function mergeStoredPasscodeConfig(
     if (passcodeChanged) {
       next.console_passcode_updated_at = nowIso;
     }
+  }
+
+  if (patch.clear_api_auth_tokens) {
+    delete next.api_auth_token;
+    delete next.scoped_api_tokens;
   }
 
   if (patch.console_passcode_reset_applied) {
@@ -1623,14 +1629,19 @@ export async function resolveEffectiveEnv(
         stored.console_passcode_salt ||
         stored.console_passcode_secret,
     );
-    const patch: PasscodeConfigPatch = hasStoredPasscode
-      ? { clear_console_passcode: true, console_passcode_reset_applied: resetToken }
-      : { console_passcode_reset_applied: resetToken };
+    const hasStoredApiTokens = Boolean(
+      stored.api_auth_token?.trim() || (stored.scoped_api_tokens?.length ?? 0) > 0,
+    );
+    const patch: PasscodeConfigPatch = {
+      ...(hasStoredPasscode ? { clear_console_passcode: true } : {}),
+      ...(hasStoredApiTokens ? { clear_api_auth_tokens: true } : {}),
+      console_passcode_reset_applied: resetToken,
+    };
     if (persistentStoreAvailable) {
       try {
         stored = await savePasscodeConfig(baseEnv, patch, overrideStore);
       } catch (err) {
-        console.warn('[config-store] Failed to persist one-shot console passcode reset:', err);
+        console.warn('[config-store] Failed to persist one-shot console auth reset:', err);
         stored = mergeStoredPasscodeConfig(stored, patch);
       }
     } else {
