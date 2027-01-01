@@ -30,7 +30,7 @@ interface WorkspaceHomeProps {
   onQuickSearch: (query: string) => void;
   onEnterSector: (groupId: string) => void;
   onGroupRemoved?: (groupId: string) => void;
-  onNavigate: (page: 'graph' | 'learning' | 'search' | 'ingest' | 'settings') => void;
+  onNavigate: (page: 'graph' | 'learning' | 'search' | 'ingest' | 'files' | 'settings') => void;
   onMutated: () => Promise<void>;
   onNotify: (kind: 'ok' | 'error', text: string, payload?: unknown) => void;
 }

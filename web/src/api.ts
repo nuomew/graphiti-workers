@@ -90,6 +90,37 @@ export interface OAuthGrantDTO {
   last_used_at: string | null;
 }
 
+export interface R2FileDTO {
+  r2_key: string;
+  group_id: string;
+  path: string;
+  name: string;
+  folder: string;
+  content_type: string;
+  size_bytes: number;
+  etag: string | null;
+  sha256: string | null;
+  mtime_ms: number | null;
+  uploaded_at: string | null;
+  source: 'upload' | 'sync' | 'move' | 'r2';
+}
+
+export interface R2FilePartitionSummaryDTO {
+  group_id: string;
+  file_count: number;
+  total_bytes: number;
+  latest_uploaded_at: string | null;
+}
+
+export interface ListR2FilesResponseDTO {
+  r2_bound: boolean;
+  group_id: string;
+  files: R2FileDTO[];
+  truncated: boolean;
+  cursor: string | null;
+  total_bytes: number;
+}
+
 export interface RuntimeConfigDTO {
   database_source: 'hyperdrive' | 'console' | 'env' | 'none';
   database_configured: boolean;
@@ -735,7 +766,7 @@ export function clearStoredPasscodeSession(): void {
   saveStoredPasscodeSession(null);
 }
 
-async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
+async function apiFetchRaw(path: string, init: RequestInit = {}, token?: string): Promise<Response> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -749,12 +780,12 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
     headers.set(PASSCODE_SESSION_HEADER, passcodeSession.token);
   }
   const res = await fetch(path, { credentials: 'same-origin', ...init, headers });
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    code?: string;
-    details?: Array<{ path?: string; message?: string }>;
-  } & T;
   if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      code?: string;
+      details?: Array<{ path?: string; message?: string }>;
+    };
     if (res.status === 401 && data.code === 'PASSCODE_REQUIRED') {
       clearStoredPasscodeSession();
       onPasscodeRequiredCallback?.('passcode');
@@ -769,7 +800,12 @@ async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string)
       data.code,
     );
   }
-  return data;
+  return res;
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
+  const res = await apiFetchRaw(path, init, token);
+  return (await res.json().catch(() => ({}))) as T;
 }
 
 export const api = {
@@ -1168,6 +1204,76 @@ export const api = {
     apiFetch<{ status: string; revoked: boolean }>(
       `/api/oauth/grants/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
+      token,
+    ),
+  listFilePartitions: (token?: string) =>
+    apiFetch<{ r2_bound: boolean; partitions: R2FilePartitionSummaryDTO[] }>(
+      '/api/files/partitions',
+      {},
+      token,
+    ),
+  listFiles: (
+    groupId: string,
+    opts?: { prefix?: string; limit?: number; cursor?: string; all?: boolean },
+    token?: string,
+  ) => {
+    const qs = new URLSearchParams({ group_id: groupId });
+    if (opts?.prefix) qs.set('prefix', opts.prefix);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    if (opts?.cursor) qs.set('cursor', opts.cursor);
+    if (opts?.all) qs.set('all', '1');
+    return apiFetch<ListR2FilesResponseDTO>(`/api/files?${qs.toString()}`, {}, token);
+  },
+  uploadFile: (
+    groupId: string,
+    path: string,
+    file: File | Blob,
+    opts?: { sha256?: string; mtimeMs?: number; source?: 'upload' | 'sync' },
+    token?: string,
+  ) => {
+    const qs = new URLSearchParams({ group_id: groupId, path });
+    if (opts?.source) qs.set('source', opts.source);
+    const headers: Record<string, string> = {
+      'Content-Type': file.type || 'application/octet-stream',
+    };
+    if (opts?.sha256) headers['X-File-Sha256'] = opts.sha256;
+    if (opts?.mtimeMs && Number.isFinite(opts.mtimeMs)) {
+      headers['X-File-Mtime'] = String(Math.floor(opts.mtimeMs));
+    }
+    return apiFetch<{ status: string; file: R2FileDTO }>(
+      `/api/files/upload?${qs.toString()}`,
+      { method: 'PUT', headers, body: file },
+      token,
+    );
+  },
+  fetchFileContent: async (
+    groupId: string,
+    path: string,
+    download = false,
+    token?: string,
+  ): Promise<{ blob: Blob; contentType: string }> => {
+    const qs = new URLSearchParams({ group_id: groupId, path });
+    if (download) qs.set('download', '1');
+    const res = await apiFetchRaw(`/api/files/content?${qs.toString()}`, {}, token);
+    const blob = await res.blob();
+    return {
+      blob,
+      contentType: res.headers.get('content-type') || blob.type || 'application/octet-stream',
+    };
+  },
+  moveFile: (
+    payload: { group_id: string; from_path: string; to_path: string; overwrite?: boolean },
+    token?: string,
+  ) =>
+    apiFetch<{ status: string; file: R2FileDTO }>(
+      '/api/files/move',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token,
+    ),
+  deleteFiles: (groupId: string, paths: string[], token?: string) =>
+    apiFetch<{ status: string; group_id: string; deleted: string[]; count: number }>(
+      '/api/files',
+      { method: 'DELETE', body: JSON.stringify({ group_id: groupId, paths }) },
       token,
     ),
 };

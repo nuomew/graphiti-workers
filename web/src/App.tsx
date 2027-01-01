@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  FolderOpen,
   LayoutDashboard,
   Lock,
   Menu,
@@ -26,6 +27,7 @@ import {
   loadStoredToken,
   setPasscodeRequiredHandler,
 } from './api';
+import { FilesView } from './components/FilesView';
 import { GraphCanvas, type SelectionTarget } from './components/GraphCanvas';
 import { LearningPanel } from './components/LearningPanel';
 import { PasscodeGate } from './components/PasscodeGate';
@@ -37,7 +39,7 @@ import {
   SettingsView,
 } from './components/WorkspaceViews';
 
-type NavPage = 'hub' | 'graph' | 'learning' | 'search' | 'ingest' | 'settings';
+type NavPage = 'hub' | 'graph' | 'learning' | 'search' | 'ingest' | 'files' | 'settings';
 type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'graphiti_astra_theme_v7';
@@ -306,6 +308,7 @@ export const App: React.FC = () => {
     { key: 'learning', en: 'Grimoire', zh: '技能与避坑', icon: BookOpen },
     { key: 'search', en: 'Search', zh: '混合检索', icon: Search },
     { key: 'ingest', en: 'Ingest', zh: '记忆录入', icon: PenLine },
+    { key: 'files', en: 'Files', zh: '文件管理', icon: FolderOpen },
     { key: 'settings', en: 'Settings', zh: '系统设置', icon: Settings },
   ];
 
@@ -696,6 +699,21 @@ export const App: React.FC = () => {
             activeGroup={activeGroup}
             workflowsEnabled={Boolean(status?.workflows_enabled)}
             onMutated={refreshAll}
+            onNotify={notify}
+          />
+        )}
+
+        {page === 'files' && (
+          <FilesView
+            groups={groups}
+            activeGroup={activeGroup}
+            selectedGroup={selectedGroup}
+            defaultGroupId={status?.default_group_id || 'main'}
+            r2Bound={Boolean(status?.r2_bound)}
+            onSelectGroup={(g) => {
+              setSelectedGroup(g);
+              setSelection(null);
+            }}
             onNotify={notify}
           />
         )}

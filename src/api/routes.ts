@@ -24,6 +24,19 @@ import {
   uploadReferenceImageToR2,
 } from '../core/image-gen.js';
 import {
+  buildContentDispositionHeader,
+  deleteR2Files,
+  getR2FileObject,
+  isSafeInlinePreviewMime,
+  listR2FilePartitions,
+  listR2FilesInGroup,
+  MAX_R2_DELETE_BATCH,
+  MAX_R2_FILE_BYTES,
+  moveR2File,
+  uploadR2File,
+  validateR2FileGroupId,
+} from '../core/r2-files.js';
+import {
   buildBlueprintSearchDocument,
   buildFeedbackNudge,
   buildGuardrailWarnings,
@@ -262,6 +275,18 @@ const CheckImageTaskApiBodySchema = z.object({
   prompt: z.string().trim().max(4000).optional(),
   size: z.string().trim().max(32).optional(),
   generation_mode: z.enum(['text_to_image', 'image_to_image']).optional(),
+});
+
+const MoveR2FileBodySchema = z.object({
+  group_id: z.string().trim().min(1).max(128),
+  from_path: z.string().trim().min(1).max(1024),
+  to_path: z.string().trim().min(1).max(1024),
+  overwrite: z.boolean().optional().default(false),
+});
+
+const DeleteR2FilesBodySchema = z.object({
+  group_id: z.string().trim().min(1).max(128),
+  paths: z.array(z.string().trim().min(1).max(1024)).min(1).max(MAX_R2_DELETE_BATCH),
 });
 
 const VerifyPasscodeBodySchema = z.object({
@@ -1573,6 +1598,292 @@ export function createApiRouter(
       const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
       const status = msg.startsWith('Permission denied:') ? 403 : 400;
       return c.json({ error: msg }, status);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Per-memory-partition Cloudflare R2 file vault (`/api/files/*`)
+  // ---------------------------------------------------------------------------
+
+  api.get('/files/partitions', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    c.header('Cache-Control', 'no-store, private');
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ r2_bound: false, partitions: [] });
+    }
+    try {
+      const partitions = await listR2FilePartitions({
+        env: resolved.env,
+        allowedGroups: auth?.allowedGroups ?? null,
+      });
+      return c.json({ r2_bound: true, partitions });
+    } catch (err) {
+      return c.json({ error: sanitizeSecretError(err, resolved.env.IMAGE_API_KEY) }, 500);
+    }
+  });
+
+  api.get('/files', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    c.header('Cache-Control', 'no-store, private');
+    const rawGroup =
+      c.req.query('group_id')?.trim() ||
+      (auth?.allowedGroups?.length === 1 ? auth.allowedGroups[0]! : getDefaultGroupId(resolved.env));
+    let groupId: string;
+    try {
+      groupId = validateR2FileGroupId(rawGroup);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : '非法的记忆分区名' }, 400);
+    }
+    const denied = ensureGroupAccess(c, groupId);
+    if (denied) return denied;
+
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({
+        r2_bound: false,
+        group_id: groupId,
+        files: [],
+        truncated: false,
+        cursor: null,
+        total_bytes: 0,
+      });
+    }
+
+    const prefix = c.req.query('prefix') ?? null;
+    const allFlag = c.req.query('all');
+    const all = allFlag === '1' || allFlag === 'true';
+    const limit = Math.min(
+      1000,
+      Math.max(1, Number.parseInt(c.req.query('limit') ?? '200', 10) || 200),
+    );
+    const cursor = c.req.query('cursor')?.trim() || undefined;
+
+    try {
+      const result = await listR2FilesInGroup({
+        env: resolved.env,
+        groupId,
+        prefix,
+        allowedGroups: auth?.allowedGroups ?? null,
+        limit,
+        cursor,
+        all,
+      });
+      return c.json({
+        r2_bound: true,
+        group_id: groupId,
+        ...result,
+      });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      const status = msg.startsWith('Permission denied:') ? 403 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  api.on(['PUT', 'POST'], '/files/upload', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const auth = c.get('auth');
+    c.header('Cache-Control', 'no-store, private');
+    const rawGroup =
+      c.req.query('group_id')?.trim() ||
+      (auth?.allowedGroups?.length === 1 ? auth.allowedGroups[0]! : getDefaultGroupId(resolved.env));
+    let groupId: string;
+    try {
+      groupId = validateR2FileGroupId(rawGroup);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : '非法的记忆分区名' }, 400);
+    }
+    const denied = ensureGroupAccess(c, groupId);
+    if (denied) return denied;
+
+    const rawPath = c.req.query('path') ?? '';
+    if (!rawPath.trim()) {
+      return c.json({ error: '缺少上传目标路径 path' }, 400);
+    }
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+
+    const contentEncoding = (c.req.header('content-encoding') ?? '').trim().toLowerCase();
+    const contentLengthHeader =
+      contentEncoding && contentEncoding !== 'identity' ? null : c.req.header('content-length');
+    if (contentLengthHeader) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_R2_FILE_BYTES) {
+        return c.json(
+          { error: `文件大小超过上限（单文件最大 ${Math.round(MAX_R2_FILE_BYTES / 1024 / 1024)} MiB）` },
+          413,
+        );
+      }
+    }
+
+    const rawMtime = c.req.header('x-file-mtime');
+    const mtimeMs = rawMtime ? Number.parseInt(rawMtime, 10) : null;
+    const source = c.req.query('source') === 'sync' ? 'sync' : 'upload';
+
+    try {
+      const file = await uploadR2File({
+        env: resolved.env,
+        groupId,
+        path: rawPath,
+        body: c.req.raw.body,
+        fallbackArrayBuffer: () => c.req.raw.arrayBuffer(),
+        contentLengthHeader,
+        contentEncoding,
+        contentType: c.req.header('content-type') ?? null,
+        sha256: c.req.header('x-file-sha256') ?? null,
+        mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : null,
+        source,
+      });
+      return c.json({ status: 'ok', file });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      const status = msg.includes('safety limit') ? 413 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  api.get('/files/content', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const rawGroup = c.req.query('group_id')?.trim() || '';
+    const rawPath = c.req.query('path') ?? '';
+    let groupId: string;
+    try {
+      groupId = validateR2FileGroupId(rawGroup);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : '非法的记忆分区名' }, 400);
+    }
+    const denied = ensureGroupAccess(c, groupId);
+    if (denied) return denied;
+    if (!rawPath.trim()) {
+      return c.json({ error: '缺少文件路径 path' }, 400);
+    }
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+
+    let found: Awaited<ReturnType<typeof getR2FileObject>>;
+    try {
+      found = await getR2FileObject({ env: resolved.env, groupId, path: rawPath });
+    } catch (err) {
+      return c.json({ error: sanitizeSecretError(err, resolved.env.IMAGE_API_KEY) }, 400);
+    }
+    if (!found) {
+      return c.json({ error: '文件不存在或已被删除' }, 404);
+    }
+
+    const { object, meta } = found;
+    const downloadParam = c.req.query('download');
+    const forceDownload =
+      downloadParam === '1' ||
+      downloadParam === 'true' ||
+      !isSafeInlinePreviewMime(meta.content_type);
+
+    const headers = new Headers({
+      'Content-Type': meta.content_type,
+      'Content-Length': String(object.size),
+      'Content-Disposition': buildContentDispositionHeader(meta.name, forceDownload),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'no-store, private',
+    });
+    if (meta.etag) {
+      headers.set('ETag', meta.etag);
+      const ifNoneMatch = c.req.header('if-none-match');
+      if (ifNoneMatch && ifNoneMatch === meta.etag) {
+        await object.body?.cancel().catch(() => undefined);
+        return new Response(null, { status: 304, headers });
+      }
+    }
+
+    const body = object.body ?? (await object.arrayBuffer());
+    return new Response(body, { status: 200, headers });
+  });
+
+  api.post('/files/move', async (c) => {
+    const resolved = c.get('resolvedEnv');
+    const body = MoveR2FileBodySchema.parse(await c.req.json());
+    let groupId: string;
+    try {
+      groupId = validateR2FileGroupId(body.group_id);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : '非法的记忆分区名' }, 400);
+    }
+    const denied = ensureGroupAccess(c, groupId);
+    if (denied) return denied;
+    if (body.overwrite) {
+      const destructiveDenied = requireNonDestructive(c);
+      if (destructiveDenied) return destructiveDenied;
+    }
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+    try {
+      const file = await moveR2File({
+        env: resolved.env,
+        groupId,
+        fromPath: body.from_path,
+        toPath: body.to_path,
+        overwrite: body.overwrite,
+      });
+      return c.json({ status: 'ok', file });
+    } catch (err) {
+      const msg = sanitizeSecretError(err, resolved.env.IMAGE_API_KEY);
+      if (msg === 'Source file not found') return c.json({ error: '源文件不存在' }, 404);
+      if (msg === 'Target path already exists') return c.json({ error: '目标路径已存在同名文件' }, 409);
+      return c.json({ error: msg }, 400);
+    }
+  });
+
+  api.delete('/files', async (c) => {
+    const destructiveDenied = requireNonDestructive(c);
+    if (destructiveDenied) return destructiveDenied;
+    const resolved = c.get('resolvedEnv');
+    const rawQueryGroup = c.req.query('group_id')?.trim();
+    const rawQueryPath = c.req.query('path')?.trim();
+
+    let groupIdRaw = rawQueryGroup ?? '';
+    let paths: string[] = rawQueryPath ? [rawQueryPath] : [];
+
+    if (!groupIdRaw || paths.length === 0) {
+      const rawJson = await c.req.json().catch(() => null);
+      if (rawJson) {
+        const parsed = DeleteR2FilesBodySchema.parse(rawJson);
+        groupIdRaw = parsed.group_id;
+        paths = parsed.paths;
+      }
+    }
+
+    if (!groupIdRaw || paths.length === 0) {
+      return c.json({ error: '缺少要删除的分区名或文件路径' }, 400);
+    }
+
+    let groupId: string;
+    try {
+      groupId = validateR2FileGroupId(groupIdRaw);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : '非法的记忆分区名' }, 400);
+    }
+    const denied = ensureGroupAccess(c, groupId);
+    if (denied) return denied;
+    if (!resolved.env.IMAGE_BUCKET) {
+      return c.json({ error: '当前 Worker 未挂载 R2 桶绑定 (IMAGE_BUCKET)' }, 503);
+    }
+
+    try {
+      const result = await deleteR2Files({
+        env: resolved.env,
+        groupId,
+        paths,
+      });
+      return c.json({
+        status: 'ok',
+        group_id: groupId,
+        ...result,
+      });
+    } catch (err) {
+      return c.json({ error: sanitizeSecretError(err, resolved.env.IMAGE_API_KEY) }, 400);
     }
   });
 

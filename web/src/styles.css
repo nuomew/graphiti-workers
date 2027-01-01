@@ -2964,8 +2964,426 @@ label.btn-ghost:focus-within,
   white-space: nowrap;
 }
 
+/* Per-Partition R2 File Manager */
+.r2-partition-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.r2-new-partition-form {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.r2-file-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.r2-file-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 16px 14px;
+  border-radius: 12px;
+  border: 1.5px dashed var(--border);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: center;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+.r2-file-dropzone.dragging {
+  border-color: var(--azure);
+  background: var(--sky-soft);
+  color: var(--azure);
+}
+
+.r2-file-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--sky-soft);
+  border: 1px solid var(--border);
+}
+
+.r2-file-progress-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.r2-file-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--azure);
+}
+
+.r2-file-sync-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
+.r2-file-sync-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.r2-sync-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.r2-sync-preview {
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.r2-sync-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.r2-sync-item.add { color: var(--mint); }
+.r2-sync-item.mod { color: var(--azure); }
+.r2-sync-item.cloud { color: #7c3aed; }
+
+.r2-sync-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.r2-sync-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.r2-file-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.r2-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.r2-breadcrumb .btn-ghost.active {
+  background: var(--sky-soft);
+  color: var(--azure);
+}
+
+.r2-file-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.r2-batch-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--sky-soft);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+/* Responsive File Table (Modern Web Guidance container-query stacked table) */
+.r2-file-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(560px, 72vh);
+  container-type: inline-size;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+}
+
+.r2-file-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+}
+
+.r2-file-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+}
+
+.r2-file-table th,
+.r2-file-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.r2-file-table thead th {
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-weight: 700;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.r2-file-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+  font-weight: 600;
+  max-width: 320px;
+}
+
+.r2-file-table tbody tr:hover td,
+.r2-file-table tbody tr:hover th {
+  background: var(--surface-hover);
+}
+
+.r2-file-table .col-check {
+  width: 36px;
+  text-align: center;
+}
+
+.r2-file-name-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: var(--text-strong);
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.r2-file-name-btn:hover {
+  color: var(--azure);
+}
+
+.r2-file-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.r2-inline-move-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.r2-inline-move-form .input {
+  min-width: 160px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.r2-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+@container (width < 640px) {
+  .r2-file-table,
+  .r2-file-table thead,
+  .r2-file-table tbody,
+  .r2-file-table tr,
+  .r2-file-table th,
+  .r2-file-table td {
+    display: block;
+  }
+
+  .r2-file-table thead {
+    display: none;
+  }
+
+  .r2-file-table tbody tr {
+    margin-block-end: 10px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--surface);
+  }
+
+  .r2-file-table .col-check {
+    width: auto;
+    text-align: left;
+    padding: 6px 12px 0;
+    border-bottom: none;
+  }
+
+  .r2-file-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    max-width: none;
+    background: var(--bg-input);
+  }
+
+  .r2-file-table td {
+    padding: 6px 12px;
+    border-bottom: none;
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .r2-file-table td:nth-child(3)::before { content: "大小："; color: var(--text-secondary); font-weight: 600; }
+  .r2-file-table td:nth-child(4)::before { content: "类型："; color: var(--text-secondary); font-weight: 600; }
+  .r2-file-table td:nth-child(5)::before { content: "更新时间："; color: var(--text-secondary); font-weight: 600; }
+  .r2-file-table td:nth-child(6)::before { content: "校验："; color: var(--text-secondary); font-weight: 600; }
+  .r2-file-table td:nth-child(7)::before { content: "操作："; color: var(--text-secondary); font-weight: 600; }
+
+  .r2-file-table td:last-child {
+    padding-bottom: 10px;
+  }
+
+  .r2-row-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+/* Native <dialog> Preview Modal (Modern Web Guidance compliant) */
+dialog.r2-preview-dialog {
+  width: min(860px, 94vw);
+  max-height: 90vh;
+  padding: 0;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: 0 28px 64px -20px rgba(15, 52, 96, 0.35);
+}
+
+dialog.r2-preview-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.r2-preview-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.r2-preview-dialog::backdrop {
+  background: rgba(15, 27, 45, 0.56);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.r2-preview-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.r2-preview-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.r2-preview-body {
+  padding: 16px 20px 20px;
+  overflow: auto;
+  flex: 1;
+  min-height: 160px;
+}
+
+.r2-preview-img {
+  max-width: 100%;
+  max-height: 68vh;
+  display: block;
+  margin: 0 auto;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.r2-preview-iframe {
+  width: 100%;
+  height: 68vh;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: #ffffff;
+}
+
+.r2-preview-pre {
+  margin: 0;
+  max-height: 66vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 @media (max-width: 900px) {
   .r2-studio-actions {
+    justify-content: flex-start;
+  }
+  .r2-sync-btns {
     justify-content: flex-start;
   }
 }
@@ -2988,6 +3406,11 @@ label.btn-ghost:focus-within,
   .r2-image-thumb-wrap,
   .r2-ref-panel,
   .r2-ref-chip,
+  .r2-new-partition-form,
+  .r2-file-dropzone,
+  .r2-file-sync-panel,
+  .r2-file-table-wrap,
+  dialog.r2-preview-dialog,
   .btn-primary,
   .btn-candy-sky,
   .btn-ghost,
