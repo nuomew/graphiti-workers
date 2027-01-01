@@ -57,6 +57,7 @@ import {
   saveRuntimeConfig,
   toPublicRuntimeConfig,
 } from '../runtime/config-store.js';
+import { type McpOAuthStore, resolveMcpOAuthStore } from '../runtime/oauth.js';
 import {
   buildPasscodeClearCookieHeader,
   buildPasscodeSetCookieHeader,
@@ -344,7 +345,11 @@ function dbNotConfiguredResponse(c: Context<ApiAppEnv>) {
   );
 }
 
-export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
+export function createApiRouter(
+  overrides?: ServiceOverrides,
+  getOAuthStore: (env: Env) => McpOAuthStore | null = (env) =>
+    resolveMcpOAuthStore(env, overrides?.oauthStore),
+): Hono<ApiAppEnv> {
   const api = new Hono<ApiAppEnv>();
   const passcodeLocks = new Map<string, Promise<unknown>>();
   const withKeyLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
@@ -363,6 +368,34 @@ export function createApiRouter(overrides?: ServiceOverrides): Hono<ApiAppEnv> {
   // ---------------------------------------------------------------------------
   // Runtime configuration endpoints (always available even before DB setup)
   // ---------------------------------------------------------------------------
+
+  api.get('/oauth/grants', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    c.header('Cache-Control', 'no-store, private');
+    const store = getOAuthStore(c.env);
+    if (!store) {
+      return c.json({ grants: [] });
+    }
+    const grants = await store.listActiveTokens();
+    return c.json({ grants });
+  });
+
+  api.delete('/oauth/grants/:id', async (c) => {
+    const adminDenied = requireAdmin(c);
+    if (adminDenied) return adminDenied;
+    c.header('Cache-Control', 'no-store, private');
+    const id = c.req.param('id').trim();
+    if (!id) {
+      return c.json({ error: '缺少授权记录 ID' }, 400);
+    }
+    const store = getOAuthStore(c.env);
+    if (!store) {
+      return c.json({ status: 'ok', revoked: false });
+    }
+    const revoked = await store.revokeTokenById(id);
+    return c.json({ status: 'ok', revoked });
+  });
 
   api.get('/account-quota', async (c) => {
     c.header('Cache-Control', 'no-store, private');

@@ -25,6 +25,14 @@ import {
   resolveEffectiveEnv,
 } from './runtime/config-store.js';
 import {
+  getRequestOrigin,
+  InMemoryMcpOAuthStore,
+  OAUTH_ACCESS_TOKEN_PREFIX,
+  registerMcpOAuthRoutes,
+  resolveMcpOAuthStore,
+  verifyOAuthAccessToken,
+} from './runtime/oauth.js';
+import {
   buildPasscodeClearCookieHeader,
   clampPasscodeRememberDays,
   DEFAULT_PASSCODE_REMEMBER_DAYS,
@@ -52,12 +60,16 @@ export interface AppBindings {
 
 export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
+  const fallbackOAuthStore =
+    overrides?.configStore && !overrides?.oauthStore ? new InMemoryMcpOAuthStore() : undefined;
+  const getOAuthStore = (env: Env) =>
+    resolveMcpOAuthStore(env, overrides?.oauthStore, fallbackOAuthStore);
 
   app.use(
     '*',
     cors({
       origin: '*',
-      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'HEAD', 'OPTIONS'],
       allowHeaders: [
         'Content-Type',
         'Authorization',
@@ -68,7 +80,7 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
         'Last-Event-ID',
         'MCP-Protocol-Version',
       ],
-      exposeHeaders: ['Mcp-Session-Id'],
+      exposeHeaders: ['Mcp-Session-Id', 'WWW-Authenticate'],
     }),
   );
 
@@ -95,6 +107,10 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
       database: 'mysql-5.7',
     }),
   );
+
+  // Built-in standard MCP OAuth 2.1 metadata, DCR, consent, token & revocation endpoints.
+  // Registered before passcode gate & SPA fallback so Gemini/ChatGPT/Claude can discover & connect.
+  registerMcpOAuthRoutes(app, getOAuthStore, overrides);
 
   const normalizeMatchedPath = (rawPath: string): string => {
     const collapsed = rawPath.replace(/\/{2,}/g, '/');
@@ -194,11 +210,13 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
         pathname.startsWith('/api/config/') ||
         pathname === '/api/passcode' ||
         pathname.startsWith('/api/passcode/') ||
+        pathname === '/api/oauth/grants' ||
+        pathname.startsWith('/api/oauth/grants/') ||
         pathname === '/api/init-schema' ||
         pathname === '/api/jobs/reset';
       if (isAdminOnlyRoute) {
         return c.json(
-          { error: '当前作用域令牌无权访问系统配置、口令管理或全局重置接口', code: 'TOKEN_FORBIDDEN' },
+          { error: '当前作用域令牌无权访问系统配置、口令管理、OAuth 授权管理或全局重置接口', code: 'TOKEN_FORBIDDEN' },
           403,
         );
       }
@@ -231,14 +249,43 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
     await attachServiceAndRun(c, next, resolved, auth);
   };
 
-  // Dedicated MCP auth middleware (governed solely by API_AUTH_TOKEN & scoped API tokens)
+  // Dedicated MCP auth middleware (supports both OAuth 2.1 Bearer access tokens and static API tokens)
   const mcpAuthMiddleware: MiddlewareHandler<AppBindings> = async (c, next) => {
     if (c.req.method === 'OPTIONS') {
       return c.body(null, 204);
     }
     const resolved = await resolveEffectiveEnv(c.env, overrides?.configStore);
+    const resourceMetadataUrl = `${getRequestOrigin(c.req.raw)}/.well-known/oauth-protected-resource/mcp`;
+    const authHeader = c.req.header('authorization') ?? '';
+    const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const bearerToken = bearerMatch?.[1]?.trim() ?? '';
+
+    if (bearerToken.startsWith(OAUTH_ACCESS_TOKEN_PREFIX)) {
+      const oauthAuth = await verifyOAuthAccessToken(
+        c.req.raw,
+        bearerToken,
+        getOAuthStore(c.env),
+        resolved.stored,
+      );
+      if (!oauthAuth.authorized) {
+        c.header(
+          'WWW-Authenticate',
+          `Bearer realm="graphiti-mcp", resource_metadata="${resourceMetadataUrl}", error="invalid_token", error_description="Access token is invalid or expired"`,
+        );
+        c.header('Cache-Control', 'no-store');
+        return c.json({ error: oauthAuth.reason ?? 'Unauthorized' }, 401);
+      }
+      await attachServiceAndRun(c, next, resolved, oauthAuth);
+      return;
+    }
+
     const auth = verifyRequestAuth(c.req.raw, resolved.env, resolved.stored, 'mcp');
     if (!auth.authorized) {
+      c.header(
+        'WWW-Authenticate',
+        `Bearer realm="graphiti-mcp", resource_metadata="${resourceMetadataUrl}", scope="mcp"`,
+      );
+      c.header('Cache-Control', 'no-store');
       return c.json({ error: auth.reason ?? 'Unauthorized' }, 401);
     }
     await attachServiceAndRun(c, next, resolved, auth);
@@ -262,7 +309,7 @@ export function createApp(overrides?: ServiceOverrides): Hono<AppBindings> {
   app.all('/mcp/', mcpRouteHandler);
 
   // REST API for Web Management Console (including runtime config endpoints that work before DB setup)
-  app.route('/api', createApiRouter(overrides));
+  app.route('/api', createApiRouter(overrides, getOAuthStore));
 
   // Direct permanent Worker R2 media delivery (`/media/r2/generated/...` & `/media/r2/references/...`).
   // Listing, deleting, uploading references, and generating images remain strictly protected behind

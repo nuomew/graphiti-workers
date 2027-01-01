@@ -44,8 +44,17 @@
 
 - **MCP 端点**：`https://<your-worker>.workers.dev/mcp`（同时兼容 `/mcp/`）
 - **传输协议**：无状态 Streamable HTTP（仅支持 `POST` JSON-RPC 2.0；`GET` 与 `DELETE` 固定返回 `405 Method Not Allowed` + `Allow: POST`，防止客户端反复重试无意义 SSE 长连接导致挂死）
-- **鉴权方式**：请求头携带 `Authorization: Bearer <YOUR_API_AUTH_TOKEN>`（未配置令牌时可省略）
+- **鉴权方式**：同时支持 **标准 OAuth 2.1（DCR + PKCE S256 + 持久化 Refresh Token）** 与静态 `Authorization: Bearer <YOUR_API_AUTH_TOKEN>`（未配置令牌时可省略）
 - **公开健康探针**：`GET /health`（免鉴权，用于监控探活）
+
+#### Google Gemini / ChatGPT / Claude（标准 OAuth 2.1 免配 Client ID）
+- 服务端已内置完整 RFC 9728（`/.well-known/oauth-protected-resource/mcp`）、RFC 8414（`/.well-known/oauth-authorization-server`）、RFC 7591 动态客户端注册（`POST /oauth/register`）、PKCE `S256`、`iss`（RFC 9207）、非轮换持久化 `refresh_token` 及 RFC 7009 令牌吊销（`POST /oauth/revoke`）。
+- **Google Gemini（`gemini.google.com` → 关联应用 → `+ 自定义`）**：
+  1. 服务器 URL 填写 `https://<your-worker>.workers.dev/mcp`；
+  2. Client ID / Client Secret 留空（自动触发 DCR）；
+  3. 跳转授权页后，输入 **控制台访问口令** 或 **主 `API_AUTH_TOKEN`** 点击「允许授权」（若当前浏览器已登录控制台免验会话，可直接一键授权），支持选择完整 29 工具或仅只读（`mcp:read`）；
+  4. 可在 Web 控制台 → **「MCP 29 工具接入」** 页面随时查看与一键断开已授权应用。
+- **推荐**：为防止公网未授权访问并让 Gemini 正常触发标准 OAuth 流程，建议先在控制台设置 `API_AUTH_TOKEN`。
 
 #### Antigravity / Claude Code / Cursor / 通用 Streamable HTTP 客户端
 ```json

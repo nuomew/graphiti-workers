@@ -41,6 +41,7 @@ import {
   type GeneratedImageDTO,
   type GraphSnapshotDTO,
   type JobDTO,
+  type OAuthGrantDTO,
   type OntologyConfigDTO,
   type PasscodeStatusDTO,
   type RuntimeConfigDTO,
@@ -1945,6 +1946,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [createdScopedToken, setCreatedScopedToken] = useState<CreatedScopedTokenDTO | null>(null);
   const [confirmRevokeTokenId, setConfirmRevokeTokenId] = useState<string | null>(null);
 
+  // Connected OAuth 2.1 apps (Gemini / ChatGPT / Claude) state
+  const [oauthGrants, setOAuthGrants] = useState<OAuthGrantDTO[]>([]);
+  const [oauthGrantsLoading, setOAuthGrantsLoading] = useState(false);
+  const [oauthGrantsError, setOAuthGrantsError] = useState<string | null>(null);
+  const [confirmRevokeOAuthId, setConfirmRevokeOAuthId] = useState<string | null>(null);
+
   // Portable JSON backup export/restore state
   const [exportScope, setExportScope] = useState<'active' | 'all'>('all');
   const [backupFileName, setBackupFileName] = useState('');
@@ -1961,6 +1968,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [backupFeedback, setBackupFeedback] = useState<{ kind: 'loading' | 'ok' | 'error'; lines: string[] } | null>(null);
   const settingsExtraId = useId();
 
+  const loadOAuthGrants = async () => {
+    setOAuthGrantsLoading(true);
+    setOAuthGrantsError(null);
+    try {
+      const res = await api.listOAuthGrants();
+      setOAuthGrants(res.grants ?? []);
+    } catch (err) {
+      setOAuthGrantsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOAuthGrantsLoading(false);
+    }
+  };
+
   useEffect(() => {
     setConfirmClearGroup(false);
     setConfirmClearDb(false);
@@ -1968,11 +1988,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setConfirmDisablePasscode(false);
     setCreatedScopedToken(null);
     setConfirmRevokeTokenId(null);
+    setConfirmRevokeOAuthId(null);
     setConfirmImportBackup(false);
     setConfirmClearImageKey(false);
     setConfirmDeleteImageKey(null);
     if (section !== 'image') {
       setImageApiKey('');
+    }
+    if (section === 'mcp') {
+      void loadOAuthGrants();
     }
   }, [activeGroup, section]);
 
@@ -4661,6 +4685,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {section === 'mcp' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               <div className="moe-subcard">
                 <div className="moe-subcard-head">
                   <div>
@@ -5085,6 +5110,142 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   )}
                 </div>
+              </div>
+
+              <div className="moe-subcard">
+                <div className="moe-subcard-head">
+                  <div>
+                    <div className="card-title">OAuth 2.1 关联应用接入（Gemini / ChatGPT / Claude）</div>
+                    <div className="card-sub">
+                      已内置 RFC 9728 / RFC 8414 发现元数据、RFC 7591 动态客户端注册（DCR）、PKCE S256 与非轮换持久化 Refresh Token。
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span className="chip mint">OAUTH 2.1 READY</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      disabled={oauthGrantsLoading}
+                      onClick={() => void loadOAuthGrants()}
+                    >
+                      <RefreshCw size={12} /> 刷新
+                    </button>
+                  </div>
+                </div>
+
+                <div className="list-tile" style={{ gap: 6, fontSize: 12.5, lineHeight: 1.65 }}>
+                  <strong style={{ color: 'var(--text-strong)', fontSize: 13 }}>
+                    Google Gemini 接入步骤（gemini.google.com → 关联应用 → + 自定义）
+                  </strong>
+                  <div>
+                    1. 服务器 URL 填写 <code className="mono">{mcpUrl}</code>（无需修改，直接粘贴）；
+                  </div>
+                  <div>
+                    2. <strong>Client ID / Client Secret 留空</strong>（自动通过 DCR 注册客户端）；
+                  </div>
+                  <div>
+                    3. 跳转授权页后输入 <strong>控制台访问口令</strong> 或 <strong>主 API_AUTH_TOKEN</strong> 点击「允许授权」即可完成绑定（当前浏览器若已登录控制台免验会话，可一键授权）；
+                  </div>
+                  {!runtimeCfg?.has_api_auth_token && !runtimeCfg?.has_console_passcode && (
+                    <div style={{ color: 'var(--rose)', fontSize: 12, marginTop: 2 }}>
+                      提示：当前尚未配置 API_AUTH_TOKEN 或控制台口令，建议先在上方设置主令牌，以保护公网 /mcp 端点并让 Gemini 正常触发 OAuth 授权流程。
+                    </div>
+                  )}
+                </div>
+
+                {oauthGrantsError && (
+                  <div className="feedback-box error" role="alert">
+                    <div>读取已授权应用失败：{oauthGrantsError}</div>
+                  </div>
+                )}
+
+                {oauthGrantsLoading ? (
+                  <div className="muted" style={{ fontSize: 12 }}>正在加载已授权的 OAuth 应用...</div>
+                ) : oauthGrants.length === 0 ? (
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    暂无活跃的 OAuth 2.1 授权连接；在 Gemini / ChatGPT / Claude 中完成授权后会显示在这里，支持随时断开。
+                  </div>
+                ) : (
+                  <div className="token-table-wrap">
+                    <table className="token-table">
+                      <thead>
+                        <tr>
+                          <th>应用</th>
+                          <th>客户端标识</th>
+                          <th>权限范围</th>
+                          <th>最近使用</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {oauthGrants.map((grant) => (
+                          <tr key={grant.id}>
+                            <td>
+                              <strong>{grant.app_label}</strong>
+                              {grant.client_name && grant.client_name !== grant.app_label && (
+                                <div className="muted" style={{ fontSize: 11 }}>{grant.client_name}</div>
+                              )}
+                            </td>
+                            <td className="mono" style={{ fontSize: 11.5 }}>{grant.client_id}</td>
+                            <td>
+                              <span className={`chip ${grant.role === 'readonly' ? 'sky' : 'violet'}`}>
+                                {grant.role === 'readonly' ? '只读 (mcp:read)' : '完整 (mcp)'}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 11.5 }}>
+                              {grant.last_used_at
+                                ? new Date(grant.last_used_at).toLocaleString('zh-CN', { hour12: false })
+                                : '尚未调用'}
+                            </td>
+                            <td>
+                              {confirmRevokeOAuthId !== grant.id ? (
+                                <button
+                                  type="button"
+                                  className="btn-danger btn-sm"
+                                  disabled={busy}
+                                  onClick={() => setConfirmRevokeOAuthId(grant.id)}
+                                >
+                                  断开授权
+                                </button>
+                              ) : (
+                                <div style={{ display: 'flex', gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="btn-danger btn-sm"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      setBusy(true);
+                                      try {
+                                        await api.revokeOAuthGrant(grant.id);
+                                        setConfirmRevokeOAuthId(null);
+                                        onNotify('ok', `已断开「${grant.app_label}」的 OAuth 授权`);
+                                        await loadOAuthGrants();
+                                      } catch (err) {
+                                        onNotify('error', err instanceof Error ? err.message : String(err));
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }}
+                                  >
+                                    确认断开
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-sm"
+                                    onClick={() => setConfirmRevokeOAuthId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
               </div>
             )}
 

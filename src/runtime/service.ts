@@ -22,6 +22,7 @@ import {
   type RuntimeConfigStore,
   type StoredRuntimeConfig,
 } from './config-store.js';
+import type { McpOAuthStore } from './oauth.js';
 
 export interface RequestServiceContext {
   env: Env;
@@ -47,6 +48,7 @@ export interface ServiceOverrides {
   embedder?: EmbedderClient | null;
   crossEncoder?: CrossEncoderClient | null;
   configStore?: RuntimeConfigStore;
+  oauthStore?: McpOAuthStore;
   imageFetch?: typeof fetch;
   imageSleep?: (ms: number) => Promise<void>;
   allowInsecureImageUrl?: boolean;

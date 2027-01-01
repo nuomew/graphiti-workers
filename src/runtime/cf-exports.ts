@@ -41,6 +41,10 @@ import {
   GroupSerialQueueController,
 } from './group-queue.js';
 import {
+  DurableObjectSqlOAuthStore,
+  type OAuthDoRpcPayload,
+} from './oauth.js';
+import {
   runCommunityWorkflowSteps,
   runEpisodeWorkflowSteps,
   type WorkflowRuntimeDeps,
@@ -49,6 +53,7 @@ import {
 export class GroupSerialQueueDO extends DurableObject<Env> {
   private readonly controller: GroupSerialQueueController;
   private readonly configStore: DurableObjectSqlConfigStore;
+  private readonly oauthStore: DurableObjectSqlOAuthStore;
   private readonly quota: AccountQuotaStore;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -57,6 +62,7 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
     const sql = ctx.storage.sql as unknown as CfSqlStorageLike;
     const store = new DurableObjectSqlQueueStore(sql);
     this.configStore = new DurableObjectSqlConfigStore(sql);
+    this.oauthStore = new DurableObjectSqlOAuthStore(sql);
     this.controller = new GroupSerialQueueController(store, {
       startEpisodeWorkflow: async (params: EpisodeIngestionJobParams) => {
         if (!env.EPISODE_WORKFLOW) {
@@ -135,6 +141,11 @@ export class GroupSerialQueueDO extends DurableObject<Env> {
           payload.maxAttempts,
         );
         return Response.json(result);
+      }
+
+      if (request.method === 'POST' && url.pathname === '/oauth-store') {
+        const payload = (await request.json()) as OAuthDoRpcPayload;
+        return Response.json(this.oauthStore.handleRpcSync(payload));
       }
 
       if (request.method === 'POST' && url.pathname === '/enqueue') {

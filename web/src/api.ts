@@ -76,6 +76,20 @@ export interface CreatedScopedTokenDTO {
   token: string;
 }
 
+export interface OAuthGrantDTO {
+  id: string;
+  client_id: string;
+  client_name: string;
+  app_label: string;
+  scope: string;
+  role: 'admin' | 'readonly';
+  resource: string;
+  access_expires_at: string;
+  refresh_expires_at: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
 export interface RuntimeConfigDTO {
   database_source: 'hyperdrive' | 'console' | 'env' | 'none';
   database_configured: boolean;
@@ -1146,6 +1160,14 @@ export const api = {
     apiFetch<{ action: string; affected_count: number; message: string }>(
       '/api/health-audit/cleanup',
       { method: 'POST', body: JSON.stringify({ action, uuids }) },
+      token,
+    ),
+  listOAuthGrants: (token?: string) =>
+    apiFetch<{ grants: OAuthGrantDTO[] }>('/api/oauth/grants', {}, token),
+  revokeOAuthGrant: (id: string, token?: string) =>
+    apiFetch<{ status: string; revoked: boolean }>(
+      `/api/oauth/grants/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
       token,
     ),
 };

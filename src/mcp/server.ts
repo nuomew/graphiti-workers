@@ -2383,6 +2383,17 @@ export async function handleMcpHttpRequest(
   request: Request,
   svc: RequestServiceContext,
 ): Promise<Response> {
+  if (request.method === 'HEAD') {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        Allow: 'POST, HEAD',
+        'MCP-Protocol-Version': '2025-06-18',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
   if (request.method === 'GET' || request.method === 'DELETE') {
     return new Response(
       JSON.stringify({
@@ -2403,9 +2414,21 @@ export async function handleMcpHttpRequest(
     );
   }
 
+  let normalizedRequest = request;
+  if (request.method === 'POST') {
+    const rawAccept = (request.headers.get('accept') ?? '').trim().toLowerCase();
+    const hasJson = rawAccept.includes('application/json');
+    const hasSse = rawAccept.includes('text/event-stream');
+    if (!rawAccept || rawAccept === '*/*' || (hasJson && !hasSse)) {
+      const nextHeaders = new Headers(request.headers);
+      nextHeaders.set('Accept', 'application/json, text/event-stream');
+      normalizedRequest = new Request(request, { headers: nextHeaders });
+    }
+  }
+
   let requestOrigin: string | undefined;
   try {
-    requestOrigin = new URL(request.url).origin;
+    requestOrigin = new URL(normalizedRequest.url).origin;
   } catch {
     requestOrigin = undefined;
   }
@@ -2418,7 +2441,7 @@ export async function handleMcpHttpRequest(
 
   try {
     await server.connect(transport);
-    return await transport.handleRequest(request);
+    return await transport.handleRequest(normalizedRequest);
   } finally {
     await transport.close().catch(() => undefined);
     await server.close().catch(() => undefined);
